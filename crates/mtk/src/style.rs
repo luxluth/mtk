@@ -447,6 +447,9 @@ impl StyleFlags {
     pub const GRID_TEMPLATE_ROWS: Self = Self(1 << 52);
     pub const GRID_AUTO_COLUMNS: Self = Self(1 << 53);
     pub const GRID_AUTO_ROWS: Self = Self(1 << 54);
+    /// Scrollbar visibility was set explicitly (`scrollbar`, `scrollbar_visibility`,
+    /// `no_scrollbar`). Separate from `SCROLLBAR`, which cosmetic setters also record.
+    pub const SCROLLBAR_VISIBLE: Self = Self(1 << 55);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -751,6 +754,9 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::SELECTION_BG) {
                 self.base_text_style.selection_bg = other.base_text_style.selection_bg;
+            }
+            if other.flags.contains(StyleFlags::SCROLLBAR_VISIBLE) {
+                self.base_constraints.scrollbar_visible = other.base_constraints.scrollbar_visible;
             }
             self.flags |= other.flags;
         }
@@ -1389,11 +1395,10 @@ impl Style {
     }
 
     pub fn scrollbar(mut self, style: ScrollbarStyle) -> Self {
-        if style.visibility == ScrollbarVisibility::Never {
-            self.base_constraints.scrollbar_visible = false;
-        }
+        self.base_constraints.scrollbar_visible = style.visibility != ScrollbarVisibility::Never;
         self.scrollbar = Some(Box::new(style));
-        self.flags.insert(StyleFlags::SCROLLBAR);
+        self.flags
+            .insert(StyleFlags::SCROLLBAR | StyleFlags::SCROLLBAR_VISIBLE);
         self
     }
 
@@ -1458,7 +1463,8 @@ impl Style {
         sb.visibility = visibility;
         self.base_constraints.scrollbar_visible = visibility != ScrollbarVisibility::Never;
         self.scrollbar = Some(Box::new(sb));
-        self.flags.insert(StyleFlags::SCROLLBAR);
+        self.flags
+            .insert(StyleFlags::SCROLLBAR | StyleFlags::SCROLLBAR_VISIBLE);
         self
     }
 
@@ -1467,7 +1473,8 @@ impl Style {
         sb.visibility = ScrollbarVisibility::Never;
         self.scrollbar = Some(Box::new(sb));
         self.base_constraints.scrollbar_visible = false;
-        self.flags.insert(StyleFlags::SCROLLBAR);
+        self.flags
+            .insert(StyleFlags::SCROLLBAR | StyleFlags::SCROLLBAR_VISIBLE);
         self
     }
 }
@@ -2203,5 +2210,20 @@ pub(crate) mod tests {
 
         Style::new().apply_to_node(&mut ctx, node);
         assert!(ctx.layout.get_grid(node.0).is_none());
+    }
+
+    #[test]
+    fn test_scrollbar_visibility_can_be_restored_by_merge() {
+        let hidden = Style::new().no_scrollbar();
+        assert!(!hidden.base_constraints.scrollbar_visible);
+
+        let shown = hidden
+            .clone()
+            .merge(Style::new().scrollbar_visibility(ScrollbarVisibility::Auto));
+        assert!(shown.base_constraints.scrollbar_visible);
+
+        // A cosmetic scrollbar change must not re-show a hidden scrollbar.
+        let still_hidden = hidden.merge(Style::new().scrollbar_width(4.0));
+        assert!(!still_hidden.base_constraints.scrollbar_visible);
     }
 }
