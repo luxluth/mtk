@@ -155,7 +155,8 @@ pub struct WindowAttributes {
     pub min_size: Option<WindowDimension>,
     pub max_size: Option<WindowDimension>,
     pub title: String,
-    #[cfg(target_os = "linux")]
+    /// Application id (Wayland `app_id`), used by compositors to match desktop
+    /// entries and window rules. Ignored on platforms without an equivalent.
     pub app_id: String,
 }
 
@@ -204,13 +205,6 @@ impl WindowAttributes {
         self
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "dragonfly"
-    ))]
     attr_fn_string!(with_app_id, app_id);
 }
 
@@ -227,13 +221,6 @@ impl Default for WindowAttributes {
             blur: false,
             decorations: false,
 
-            #[cfg(any(
-                target_os = "linux",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            ))]
             app_id: "".to_string(),
         }
     }
