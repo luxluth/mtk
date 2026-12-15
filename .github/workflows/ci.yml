@@ -7,6 +7,10 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The repo's .cargo/config.toml targets a local setup (sccache, mold) that the
+  # runners don't have. An empty RUSTC_WRAPPER disables the configured wrapper, and
+  # RUSTFLAGS takes priority over the config's target rustflags, so mold is not used.
+  RUSTC_WRAPPER: ""
   RUSTFLAGS: -D warnings
 
 jobs:
