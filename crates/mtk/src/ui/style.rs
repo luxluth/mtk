@@ -20,12 +20,15 @@ pub trait ViewStyleExt: Sized {
     /// Attaches a [`Style`] configuration to this view.
     ///
     /// # Examples
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::Edges;
     /// use mtk::style::Style;
     /// use mtk::ui::ViewStyleExt;
     /// use mtk::ui::widgets::text;
     ///
     /// let styled_text = text("Hello").style(Style::new().padding(Edges::all(10.0)));
+    /// # fn check<V: mtk::ui::View<(), Message = ()>>(_: &V) {}
+    /// # check(&styled_text);
     /// ```
     fn style(self, style: Style) -> StyledView<Self>;
 

@@ -110,8 +110,15 @@ pub struct Checkbox<Msg, F = fn(bool) -> Msg> {
 /// Creates a new `Checkbox` widget with the given checked state.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { ToggleDone(bool) }
+/// # struct AppState { is_completed: bool }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
 /// checkbox(state.is_completed).on_toggle(|checked| AppMsg::ToggleDone(checked))
+/// # }
 /// ```
 #[track_caller]
 pub fn checkbox<Msg>(checked: bool) -> Checkbox<Msg, fn(bool) -> Msg> {

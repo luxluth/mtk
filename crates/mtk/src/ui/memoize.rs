@@ -23,12 +23,14 @@ pub struct Memoize<T, F> {
 /// - `T` must implement [`PartialEq`] and [`Clone`].
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
 /// use mtk::ui::memoize::memoize;
 /// use mtk::ui::widgets::text;
 ///
 /// let name = "Alice".to_string();
 /// let view = memoize(name, |data| text(format!("Hello, {data}")));
+/// # fn check<V: mtk::ui::View<(), Message = ()>>(_: &V) {}
+/// # check(&view);
 /// ```
 pub fn memoize<T, V, F>(data: T, builder: F) -> Memoize<T, F>
 where

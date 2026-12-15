@@ -31,9 +31,17 @@ pub struct Router<Key, V, Msg> {
 /// animates the outgoing view out, and animates the new view in.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Copy, PartialEq)] enum Page { Home }
+/// # struct AppState { current_page: Page }
+/// # fn render_page(_page: Page, _state: &AppState) -> Text<()> { text("Page") }
+/// # fn _doc(state: &AppState) -> impl View<(), Message = ()> {
 /// router(state.current_page, render_page(state.current_page, state))
 ///     .transition(PageTransition::push())
+/// # }
 /// ```
 #[track_caller]
 pub fn router<Key, V, Msg>(key: Key, view: V) -> Router<Key, V, Msg>

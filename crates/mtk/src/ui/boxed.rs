@@ -182,7 +182,16 @@ where
 ///
 /// # Examples
 ///
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Copy, PartialEq)] enum Page { Home, Settings, Profile }
+/// # struct AppState { current_page: Page }
+/// # #[derive(Clone, Debug)] enum AppMsg {}
+/// # fn home_view(_: &AppState) -> Text<AppMsg> { text("Home") }
+/// # fn settings_view(_: &AppState) -> Text<AppMsg> { text("Settings") }
+/// # fn profile_view(_: &AppState) -> Text<AppMsg> { text("Profile") }
 /// fn render_page(state: &AppState) -> BoxedView<AppState, AppMsg> {
 ///     match state.current_page {
 ///         Page::Home => home_view(state).boxed(),

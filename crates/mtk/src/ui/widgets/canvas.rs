@@ -411,11 +411,16 @@ pub struct Canvas<State, Msg> {
 /// Creates a new software pixel canvas driven by a [`PixelPainter`] or closure `FnMut(&mut PixelBuffer)`.
 ///
 /// # Examples
-/// ```rust,ignore
-/// pixel_canvas(|buf| {
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn _doc() -> impl View<(), Message = ()> {
+/// pixel_canvas(|buf: &mut PixelBuffer| {
 ///     buf.fill(0xFF181825);
 ///     buf.set_pixel(10, 10, 0xFFFFFFFF);
 /// })
+/// # }
 /// ```
 #[track_caller]
 pub fn pixel_canvas<P, State, Msg>(painter: P) -> Canvas<State, Msg>
@@ -433,12 +438,17 @@ where
 /// Creates a new GPU canvas driven by a [`WgpuPainter`] or closure `FnMut(&mut PaintContext)`.
 ///
 /// # Examples
-/// ```rust,ignore
-/// wgpu_canvas(|ctx| {
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn _doc() -> impl View<(), Message = ()> {
+/// wgpu_canvas(|ctx: &mut PaintContext| {
 ///     let _pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
 ///         label: Some("Canvas Pass"),
 ///         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
 ///             view: ctx.target,
+///             depth_slice: None,
 ///             resolve_target: None,
 ///             ops: wgpu::Operations {
 ///                 load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
@@ -448,8 +458,10 @@ where
 ///         depth_stencil_attachment: None,
 ///         timestamp_writes: None,
 ///         occlusion_query_set: None,
+///         multiview_mask: None,
 ///     });
 /// })
+/// # }
 /// ```
 #[track_caller]
 pub fn wgpu_canvas<P, State, Msg>(painter: P) -> Canvas<State, Msg>

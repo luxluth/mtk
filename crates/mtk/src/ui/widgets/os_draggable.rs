@@ -35,12 +35,14 @@ pub struct OsDraggableElement<VEl> {
 /// child elements initiates an OS-level window drag. Double-clicking toggles window maximization.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # fn _doc() -> impl mtk::ui::View<(), Message = ()> {
 /// use mtk::ui::widgets::{os_draggable, row, text};
 ///
 /// os_draggable(row((
 ///     text("Custom Window Titlebar"),
 /// )))
+/// # }
 /// ```
 #[track_caller]
 pub fn os_draggable<State, V: View<State>>(inner: V) -> OsDraggable<State, V> {

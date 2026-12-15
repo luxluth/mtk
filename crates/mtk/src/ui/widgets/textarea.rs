@@ -23,12 +23,19 @@ pub struct TextArea {
 /// Creates a new `TextArea` widget.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Lens)] struct AppState { bio: String }
+/// # #[derive(Clone, Debug)] enum AppMsg { UpdateBio(String) }
+/// # fn _doc() -> impl View<AppState, Message = AppMsg> {
 /// adapt(
 ///     text_area().style(Style::new().width(Size::Fixed(400)).height(Size::Fixed(200))),
 ///     AppState::bio,
 ///     AppMsg::UpdateBio,
 /// )
+/// # }
 /// ```
 #[track_caller]
 pub fn text_area() -> TextArea {

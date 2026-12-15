@@ -6,7 +6,14 @@ use crate::ui::transition::Transition;
 /// Creates a new `Modal` overlay dialog surface wrapping a main view and a dialog view.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { Confirm, CloseDialog }
+/// # struct AppState { is_dialog_open: bool }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
+/// # let main_content_view = text("Main");
 /// modal(
 ///     state.is_dialog_open,
 ///     main_content_view,
@@ -15,6 +22,7 @@ use crate::ui::transition::Transition;
 ///         button("OK").on_click(AppMsg::Confirm),
 ///     )).style(Style::new().bg_color(clr!(white)).padding(Edges::all(20.0)).corner_radius(12.0)),
 /// ).on_close(|| AppMsg::CloseDialog)
+/// # }
 /// ```
 #[track_caller]
 pub fn modal<MainV, DialogV, Msg>(

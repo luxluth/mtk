@@ -141,12 +141,19 @@ impl<A: Default, B> Default for Either<A, B> {
 /// If `condition` is `true`, returns [`Either::Left`]. Otherwise returns [`Either::Right`].
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn spinner() -> Text<()> { text("spinner") }
+/// # fn user_profile() -> Text<()> { text("user_profile") }
+/// # fn _doc(is_loading: bool) -> impl View<(), Message = ()> {
 /// either(
 ///     is_loading,
 ///     spinner(),
 ///     user_profile(),
 /// )
+/// # }
 /// ```
 #[inline]
 pub fn either<A, B>(condition: bool, true_view: A, false_view: B) -> Either<A, B> {
@@ -497,7 +504,16 @@ macro_rules! __either_wrap {
 /// # Examples
 ///
 /// ### Match Syntax
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Copy, PartialEq)] enum Tab { Home, Profile, Settings }
+/// # struct AppState { tab: Tab }
+/// # fn home_view() -> Text<()> { text("home_view") }
+/// # fn profile_view() -> Text<()> { text("profile_view") }
+/// # fn settings_view() -> Text<()> { text("settings_view") }
+/// # fn _doc(state: &AppState) -> impl View<(), Message = ()> {
 /// switch! {
 ///     match state.tab {
 ///         Tab::Home => home_view(),
@@ -505,25 +521,44 @@ macro_rules! __either_wrap {
 ///         Tab::Settings => settings_view(),
 ///     }
 /// }
+/// # }
 /// ```
 ///
 /// ### Shorthand Match Syntax
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # enum Status { Loading, Error(String), Success(String) }
+/// # struct AppState { status: Status }
+/// # fn error_banner(e: String) -> Text<()> { text(e) }
+/// # fn content_view(data: String) -> Text<()> { text(data) }
+/// # fn spinner() -> Text<()> { text("spinner") }
+/// # fn _doc(state: AppState) -> impl View<(), Message = ()> {
 /// switch! {
 ///     state.status,
 ///     Status::Loading => spinner(),
 ///     Status::Error(e) => error_banner(e),
 ///     Status::Success(data) => content_view(data),
 /// }
+/// # }
 /// ```
 ///
 /// ### If / Else If / Else Syntax
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn spinner() -> Text<()> { text("spinner") }
+/// # fn error_view() -> Text<()> { text("error_view") }
+/// # fn content_view() -> Text<()> { text("content_view") }
+/// # fn _doc(is_loading: bool, has_error: bool) -> impl View<(), Message = ()> {
 /// switch! {
 ///     if is_loading => spinner(),
 ///     else if has_error => error_view(),
 ///     else => content_view(),
 /// }
+/// # }
 /// ```
 #[macro_export]
 macro_rules! switch {

@@ -24,12 +24,19 @@ pub struct InputText {
 /// Creates a new `InputText` widget.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Lens)] struct AppState { username: String }
+/// # #[derive(Clone, Debug)] enum AppMsg { UpdateUsername(String) }
+/// # fn _doc() -> impl View<AppState, Message = AppMsg> {
 /// adapt(
 ///     input_text().placeholder("Search...").style(Style::new().width(Size::Fixed(300))),
 ///     AppState::username,
 ///     AppMsg::UpdateUsername,
 /// )
+/// # }
 /// ```
 #[track_caller]
 pub fn input_text() -> InputText {

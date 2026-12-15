@@ -131,9 +131,14 @@ impl<Msg: Clone> ActionButtons<Msg> {
     /// Sets the list of buttons to display and their order (maximum of 3 buttons).
     ///
     /// # Examples
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
+    /// # use mtk::ui::*;
+    /// # use mtk::ui::widgets::*;
+    /// # fn _doc() -> impl View<(), Message = ()> {
     /// // Only show Close and Minimize:
     /// action_buttons().buttons(&[ActionButton::Hide, ActionButton::Close])
+    /// # }
     /// ```
     pub fn buttons(mut self, buttons: &[ActionButton]) -> Self {
         self.buttons = buttons.iter().copied().take(3).collect();
@@ -429,7 +434,9 @@ pub struct CsdFrame<V> {
 /// Wraps `inner` in a fully stylable CSD window frame with non-clipped drop shadows and resize borders.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # fn _doc() -> impl mtk::ui::View<(), Message = ()> {
+/// # let app_body = mtk::ui::widgets::text("App");
 /// use mtk::ui::widgets::csd_frame;
 /// use mtk::{BoxShadow, Style, rgb, rgba};
 ///
@@ -437,6 +444,7 @@ pub struct CsdFrame<V> {
 ///     .corner_radius(12.0)
 ///     .border(1.0, rgba!(255, 255, 255, 20))
 ///     .shadow(BoxShadow::drop(rgba!(0, 0, 0, 160)).offset(0.0, 8.0).blur(24.0))
+/// # }
 /// ```
 #[track_caller]
 pub fn csd_frame<V>(inner: V) -> CsdFrame<V> {

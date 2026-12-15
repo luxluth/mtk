@@ -20,8 +20,13 @@ pub struct Badge<Msg> {
 /// Creates a new `Badge` with the given text.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn _doc() -> impl View<(), Message = ()> {
 /// badge("Active").success()
+/// # }
 /// ```
 #[track_caller]
 pub fn badge<Msg>(text: impl Into<String>) -> Badge<Msg> {

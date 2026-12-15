@@ -10,6 +10,8 @@ use syn::{Data, DeriveInput, Fields, parse_macro_input};
 ///    that provides a static reference to the lens.
 ///
 /// # Example
+///
+/// (Not compiled here: a proc-macro crate cannot depend on `mtk` itself.)
 /// ```ignore
 /// use mtk::Lens;
 ///

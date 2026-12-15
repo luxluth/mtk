@@ -37,10 +37,17 @@ pub struct Presence<V, Msg> {
 /// smoothly playing enter and exit animations when visibility changes.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # struct AppState { show_banner: bool }
+/// # fn _doc(state: &AppState) -> impl View<(), Message = ()> {
+/// # let banner_view = text("New version available");
 /// presence(state.show_banner, banner_view)
 ///     .enter(Motion::slide_in_top().combined(Motion::fade_in()))
 ///     .exit(Motion::slide_out_top().combined(Motion::fade_out()))
+/// # }
 /// ```
 #[track_caller]
 pub fn presence<V, Msg>(is_visible: bool, view: V) -> Presence<V, Msg> {

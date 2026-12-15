@@ -69,10 +69,15 @@ pub struct Tooltip<V> {
 /// Wraps a view with a hover tooltip.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn _doc() -> impl View<(), Message = ()> {
 /// tooltip(button("Save"), "Saves current changes to disk")
 ///     .placement(TooltipPlacement::Bottom)
 ///     .delay_ms(150)
+/// # }
 /// ```
 #[track_caller]
 pub fn tooltip<V>(inner: V, text: impl Into<String>) -> Tooltip<V> {

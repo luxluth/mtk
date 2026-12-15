@@ -23,8 +23,15 @@ pub struct Slider<Msg, F = fn(f32) -> Msg> {
 /// Creates a new `Slider` widget bound to the current value within the `[min, max]` range.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { SetVolume(f32) }
+/// # struct AppState { volume: f32 }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
 /// slider(state.volume, 0.0, 100.0).on_change(|val| AppMsg::SetVolume(val))
+/// # }
 /// ```
 #[track_caller]
 pub fn slider<Msg>(value: f32, min: f32, max: f32) -> Slider<Msg, fn(f32) -> Msg> {

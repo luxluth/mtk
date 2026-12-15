@@ -18,10 +18,16 @@ pub struct Keyed<K, V> {
 /// Constructs a new [`Keyed`] item pairing a stable key with a view.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # struct Item { id: u64, title: String }
+/// # fn _doc(items: &[Item]) -> impl View<(), Message = ()> {
 /// column(keyed_sequence(items.iter().map(|item| {
 ///     keyed(item.id, text(&item.title))
 /// })))
+/// # }
 /// ```
 pub fn keyed<K, V>(key: K, view: V) -> Keyed<K, V> {
     Keyed { key, view }

@@ -146,9 +146,15 @@ pub struct Morphable<Id, V> {
 /// Wraps a view to mark it as a shared morphable element across page transitions.
 ///
 /// # Examples
-/// ```rust,ignore
-/// morphable("avatar", image("profile.png"))
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # use mtk::animation::Spring;
+/// # fn _doc() -> impl View<(), Message = ()> {
+/// morphable("avatar", async_image("profile.png"))
 ///     .spring(Spring::bouncy())
+/// # }
 /// ```
 #[track_caller]
 pub fn morphable<Id: Into<MorphId>, V>(id: Id, view: V) -> Morphable<MorphId, V> {

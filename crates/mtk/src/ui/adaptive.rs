@@ -26,7 +26,14 @@ pub struct Adaptive<F, State, Msg> {
 /// width `.w`, height `.h`, etc.) and returns the corresponding child view.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn sidebar() -> Text<()> { text("sidebar") }
+/// # fn main_panel() -> Text<()> { text("main_panel") }
+/// # fn mobile_nav() -> Text<()> { text("mobile_nav") }
+/// # fn _doc() -> impl View<(), Message = ()> {
 /// adaptive(|bounds| {
 ///     if bounds.w > 600.0 {
 ///         Either::Left(row((sidebar(), main_panel())))
@@ -34,6 +41,7 @@ pub struct Adaptive<F, State, Msg> {
 ///         Either::Right(column((mobile_nav(), main_panel())))
 ///     }
 /// })
+/// # }
 /// ```
 #[track_caller]
 pub fn adaptive<F, V, State>(builder: F) -> Adaptive<F, State, V::Message>

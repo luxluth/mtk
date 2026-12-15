@@ -1059,7 +1059,8 @@ pub mod macros {
     /// * **AA**: Alpha (00-FF, where FF is opaque)
     ///
     /// # Examples
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
     /// clr!(red);           // Named color
     /// clr!(0xFF0000FF);    // Opaque Red
     /// clr!(0x00FF0080);    // Semi-transparent Green
@@ -1079,8 +1080,11 @@ pub mod macros {
     /// Arguments should be `u8` (0-255). Alpha is set to 255 (Opaque).
     ///
     /// # Example
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
+    /// # let _c: Color =
     /// rgb!(255, 0, 0) // Red
+    /// # ;
     /// ```
     #[macro_export]
     macro_rules! rgb {
@@ -1099,8 +1103,11 @@ pub mod macros {
     /// Arguments should be `u8` (0-255).
     ///
     /// # Example
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
+    /// # let _c: Color =
     /// rgba!(255, 0, 0, 128) // 50% transparent Red
+    /// # ;
     /// ```
     #[macro_export]
     macro_rules! rgba {
@@ -1122,7 +1129,8 @@ pub mod macros {
     /// * `l` - Lightness (0.0 - 1.0)
     ///
     /// # Example
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
     /// let red = hsl!(0, 1.0, 0.5);
     /// let pastel_blue = hsl!(200, 0.7, 0.8);
     /// ```
@@ -1142,7 +1150,8 @@ pub mod macros {
     /// * `a` - Alpha (0.0 - 1.0)
     ///
     /// # Example
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
     /// let transparent_red = hsla!(0, 1.0, 0.5, 0.5);
     /// ```
     #[macro_export]

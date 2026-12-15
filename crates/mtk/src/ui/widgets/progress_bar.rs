@@ -22,8 +22,14 @@ pub struct ProgressBar<Msg> {
 /// Creates a new `ProgressBar` widget with a progress value from `0.0` to `1.0`.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # struct AppState { download_percent: f32 }
+/// # fn _doc(state: &AppState) -> impl View<(), Message = ()> {
 /// progress_bar(state.download_percent / 100.0)
+/// # }
 /// ```
 #[track_caller]
 pub fn progress_bar<Msg>(progress: f32) -> ProgressBar<Msg> {

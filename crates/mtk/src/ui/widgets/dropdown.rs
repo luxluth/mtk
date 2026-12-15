@@ -29,9 +29,16 @@ pub struct Dropdown<Msg, F = fn(usize) -> Msg> {
 /// Creates a new `Dropdown` select widget.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { SetTheme(usize) }
+/// # struct AppState { theme_index: usize }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
 /// dropdown(Some(state.theme_index), vec!["Light".into(), "Dark".into(), "System".into()])
 ///     .on_select(|idx| AppMsg::SetTheme(idx))
+/// # }
 /// ```
 #[track_caller]
 pub fn dropdown<Msg>(

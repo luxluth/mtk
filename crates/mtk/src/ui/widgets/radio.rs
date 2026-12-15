@@ -106,10 +106,18 @@ pub struct Radio<Msg, F = fn() -> Msg> {
 /// Creates a new `Radio` button widget.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { SetDaily }
+/// # #[derive(PartialEq)] enum Frequency { Daily, Weekly }
+/// # struct AppState { frequency: Frequency }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
 /// radio(state.frequency == Frequency::Daily)
 ///     .label("Daily Summary")
-///     .on_select(AppMsg::SetDaily)
+///     .on_select(|| AppMsg::SetDaily)
+/// # }
 /// ```
 #[track_caller]
 pub fn radio<Msg>(is_selected: bool) -> Radio<Msg, fn() -> Msg> {
@@ -498,10 +506,18 @@ pub struct RadioGroupElement {
 /// Creates a group of selectable radio buttons.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { SelectOption(usize) }
+/// # struct AppState { selected_option: usize }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
+/// # let options = vec!["Small".to_string(), "Large".to_string()];
 /// radio_group(state.selected_option, options, AppMsg::SelectOption)
 ///     .active_color(rgb!(16, 185, 129))
 ///     .horizontal()
+/// # }
 /// ```
 #[track_caller]
 pub fn radio_group<Msg, F>(

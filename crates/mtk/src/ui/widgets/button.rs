@@ -22,8 +22,14 @@ pub struct Button<Msg> {
 /// Creates a new `Button` widget with the provided text label.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { SubmitForm }
+/// # fn _doc() -> impl View<(), Message = AppMsg> {
 /// button("Submit").on_click(AppMsg::SubmitForm)
+/// # }
 /// ```
 #[track_caller]
 pub fn button<S: ToString, Msg>(label: S) -> Button<Msg> {

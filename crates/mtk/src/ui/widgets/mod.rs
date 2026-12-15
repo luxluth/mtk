@@ -14,7 +14,12 @@
 //! Widgets are typically constructed in your application's `app` function and often wrapped
 //! in `adapt` if they need to map local widget states to global application states.
 //!
-//! ```rust,ignore
+//! ```no_run
+//! # use mtk::*;
+//! # use mtk::ui::*;
+//! # use mtk::ui::widgets::*;
+//! # #[derive(Lens)] struct AppState { username: String }
+//! # #[derive(Clone, Debug)] enum AppMsg { UpdateUsername(String) }
 //! fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
 //!     column((
 //!         text("Welcome to MTK!"),
@@ -99,9 +104,17 @@ pub struct Text<Msg> {
 /// Creates a new `Text` widget displaying the provided label.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # struct AppState { count: u32 }
+/// # fn _a() -> Text<()> {
 /// text("Hello, World!")
+/// # }
+/// # fn _b(state: &AppState) -> Text<()> {
 /// text(format!("Counter: {}", state.count))
+/// # }
 /// ```
 #[track_caller]
 pub fn text<S: ToString, Msg>(label: S) -> Text<Msg> {
@@ -181,11 +194,16 @@ pub fn container<Children>(children: Children) -> Container<Children> {
 /// Children provided to `column` will be stacked vertically from top to bottom.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn _doc() -> impl View<(), Message = ()> {
 /// column((
 ///     text("Top"),
 ///     text("Bottom"),
 /// ))
+/// # }
 /// ```
 #[track_caller]
 pub fn column<Children>(children: Children) -> Container<Children> {
@@ -201,11 +219,16 @@ pub fn column<Children>(children: Children) -> Container<Children> {
 /// Children provided to `row` will be stacked horizontally from left to right.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # fn _doc() -> impl View<(), Message = ()> {
 /// row((
 ///     text("Left"),
 ///     text("Right"),
 /// ))
+/// # }
 /// ```
 #[track_caller]
 pub fn row<Children>(children: Children) -> Container<Children> {

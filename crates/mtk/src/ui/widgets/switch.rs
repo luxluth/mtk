@@ -115,11 +115,18 @@ pub struct Switch<Msg, F = fn(bool) -> Msg> {
 /// Creates a new `Switch` widget with the given boolean toggle state.
 ///
 /// # Examples
-/// ```rust,ignore
+/// ```no_run
+/// # use mtk::*;
+/// # use mtk::ui::*;
+/// # use mtk::ui::widgets::*;
+/// # #[derive(Clone, Debug)] enum AppMsg { SetNotifications(bool) }
+/// # struct AppState { notifications_enabled: bool }
+/// # fn _doc(state: &AppState) -> impl View<AppState, Message = AppMsg> {
 /// switch(state.notifications_enabled)
 ///     .label("Notifications")
 ///     .active_color(rgb!(16, 185, 129))
 ///     .on_toggle(|on| AppMsg::SetNotifications(on))
+/// # }
 /// ```
 #[track_caller]
 pub fn switch<Msg>(is_on: bool) -> Switch<Msg, fn(bool) -> Msg> {

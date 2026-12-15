@@ -100,7 +100,7 @@ pub struct ClipboardState {
 ///
 /// # Examples
 ///
-/// ```rust,ignore
+/// ```no_run
 /// use mtk::{Context, Rect};
 ///
 /// let mut ctx = Context::new();
@@ -580,7 +580,9 @@ impl Context {
     /// via the windowing data transfer pipeline.
     ///
     /// # Examples
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
+    /// # let ctx = Context::new();
     /// ctx.clipboard_copy(ClipboardData::Text("Hello, World!".to_string()));
     /// ```
     pub fn clipboard_copy(&self, data: ClipboardData) {
@@ -603,7 +605,9 @@ impl Context {
     /// the clipboard cache is empty.
     ///
     /// # Examples
-    /// ```rust,ignore
+    /// ```no_run
+    /// # use mtk::*;
+    /// # let ctx = Context::new();
     /// if let Some(ClipboardData::Text(text)) = ctx.clipboard_get() {
     ///     println!("Pasted: {text}");
     /// }
