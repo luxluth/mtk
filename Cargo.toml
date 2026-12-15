@@ -10,6 +10,16 @@ license = "MPL-2.0"
 repository = "https://github.com/luxluth/mtk"
 categories = ["gui", "graphics"]
 
+# Keep the build footprint small: dependencies carry no debug info, workspace
+# crates keep line tables (file:line in backtraces), and debug info stays in the
+# object files instead of being copied into every example and test binary.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
 [workspace.lints.clippy]
 # Internal solver and renderer entry points pass many plain values on purpose.
 too_many_arguments = "allow"
