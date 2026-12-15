@@ -138,6 +138,7 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         });
 
         node.set_effects(ctx, self.style.base_effects.clone());
+        self.style.sync_grid_template(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -467,6 +468,9 @@ impl<V> StyledView<V> {
         } else {
             node.set_effects(ctx, active_style.base_effects.clone());
         }
+
+        // The constraints above may make the node a grid: give it the template.
+        active_style.sync_grid_template(ctx, node);
 
         // Apply scrollbar style
         if let Some(sb) = &active_style.scrollbar {
@@ -1233,5 +1237,41 @@ mod tests {
         } else {
             panic!("Expected Size::Fixed during interpolation");
         }
+    }
+
+    /// A view styled with `.style(...)` gets the style's grid template, which
+    /// follows the style on rebuild and is removed when the style drops it.
+    #[test]
+    fn test_styled_view_syncs_grid_template() {
+        use crate::style::GridTrack;
+        use crate::ui::widgets::container;
+
+        let grid_view = |columns: Option<Vec<GridTrack>>| {
+            let style = match columns {
+                Some(columns) => Style::new().grid_columns(columns).column_gap(10.0),
+                None => Style::new(),
+            };
+            container((text::<_, ()>("A"), text::<_, ()>("B"))).style(style)
+        };
+
+        let mut ctx = Context::new();
+        let two = grid_view(Some(GridTrack::repeat(2, GridTrack::Fr(1.0))));
+        let mut el = View::<()>::build(&two, &mut ctx);
+        let node = View::<()>::get_node(&two, &el);
+        assert_eq!(
+            ctx.layout.get_grid(node.0).map(|g| g.columns.clone()),
+            Some(GridTrack::repeat(2, GridTrack::Fr(1.0)))
+        );
+
+        let three = grid_view(Some(GridTrack::repeat(3, GridTrack::Fr(1.0))));
+        View::<()>::rebuild(&three, &two, &mut ctx, &mut el);
+        assert_eq!(
+            ctx.layout.get_grid(node.0).map(|g| g.columns.clone()),
+            Some(GridTrack::repeat(3, GridTrack::Fr(1.0)))
+        );
+
+        let none = grid_view(None);
+        View::<()>::rebuild(&none, &three, &mut ctx, &mut el);
+        assert!(ctx.layout.get_grid(node.0).is_none());
     }
 }
