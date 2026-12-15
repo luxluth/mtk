@@ -308,7 +308,68 @@ impl std::fmt::Debug for SvgData {
 /// System fonts for `<text>` in SVGs, shared by every parse. The font database is
 /// only loaded the first time an SVG actually contains text.
 static SVG_FONTS: std::sync::LazyLock<resvg::usvg::FontdbResolver> =
-    std::sync::LazyLock::new(resvg::usvg::FontdbResolver::system);
+    std::sync::LazyLock::new(|| resvg::usvg::FontdbResolver::new(load_svg_font_db));
+
+/// Loads the system fonts and maps the CSS generic families to installed ones.
+///
+/// fontdb maps `serif`, `sans-serif` and `monospace` to Times New Roman, Arial
+/// and Courier New, which most Linux systems lack. A generic family that matches
+/// nothing makes usvg drop the text, and since usvg falls back to `serif` for any
+/// unknown family, a missing `serif` loses every `<text>` element.
+fn load_svg_font_db() -> resvg::usvg::fontdb::Database {
+    let mut db = resvg::usvg::fontdb::Database::new();
+    db.load_system_fonts();
+
+    let installed: std::collections::HashSet<String> = db
+        .faces()
+        .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+        .collect();
+    // Last resort: any installed family, so text still shows up.
+    let any = db
+        .faces()
+        .find_map(|face| face.families.first().map(|(name, _)| name.clone()));
+    let pick = |candidates: &[&str]| {
+        candidates
+            .iter()
+            .find(|name| installed.contains(**name))
+            .map(|name| name.to_string())
+            .or_else(|| any.clone())
+    };
+
+    if let Some(name) = pick(&[
+        "Times New Roman",
+        "Times",
+        "Liberation Serif",
+        "DejaVu Serif",
+        "Noto Serif",
+        "FreeSerif",
+    ]) {
+        db.set_serif_family(name);
+    }
+    if let Some(name) = pick(&[
+        "Arial",
+        "Helvetica",
+        "Liberation Sans",
+        "DejaVu Sans",
+        "Noto Sans",
+        "Cantarell",
+        "FreeSans",
+    ]) {
+        db.set_sans_serif_family(name);
+    }
+    if let Some(name) = pick(&[
+        "Courier New",
+        "Menlo",
+        "Consolas",
+        "Liberation Mono",
+        "DejaVu Sans Mono",
+        "Noto Sans Mono",
+        "FreeMono",
+    ]) {
+        db.set_monospace_family(name);
+    }
+    db
+}
 
 impl std::str::FromStr for SvgData {
     type Err = String;
