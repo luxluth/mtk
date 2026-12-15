@@ -346,7 +346,7 @@ impl SvgData {
         bytes: &[u8],
         opt: resvg::usvg::Options,
     ) -> Result<Self, String> {
-        let tree = resvg::usvg::Tree::from_data(bytes, &opt)
+        let tree = resvg::usvg::Tree::from_data(bytes, &opt, &resvg::usvg::Resolvers::default())
             .map_err(|e| format!("Failed to parse SVG data: {e:?}"))?;
 
         let size = tree.size();

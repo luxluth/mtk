@@ -12,14 +12,14 @@ categories = ["gui", "graphics"]
 
 [workspace.dependencies]
 bytemuck = "1.25"
-parley = { version = "0.13.0", features = ["complex-scripts"] }
+parley = { version = "0.14.0", features = ["complex-scripts"] }
 pollster = "1"
-resvg = "0.50.0"
+resvg = "0.51.0"
 swash = "0.2.10"
-wgpu = "30.0.1"
+wgpu = "31.0.1"
 winit = { path = "/home/luxluth/Code/contrib/rust-windowing/winit/winit" }
 zune-image = "0.5"
 zune-core = "0.5"
 accesskit = "0.25.2"
-hashbrown = "0.17.1"
+hashbrown = "0.17.2"
 smol_str = "0.3.7"

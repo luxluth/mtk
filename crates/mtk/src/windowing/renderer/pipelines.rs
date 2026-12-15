@@ -161,6 +161,7 @@ impl Pipelines {
             format: config.format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let dummy_solid_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
