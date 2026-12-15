@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 pub use mtk_layout::{
     AbsoluteBuilder, AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap,
-    GridAutoFlow, GridPlacement, GridTemplate, GridTrack, IntoPositionStrategy, JustifyContent,
-    LayoutMode, Overflow, PositionStrategy, Rect, Size, Vector2,
+    GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax, IntoPositionStrategy,
+    JustifyContent, LayoutMode, Overflow, PositionStrategy, Rect, Size, Vector2,
 };
 
 use crate::animation::Curve;

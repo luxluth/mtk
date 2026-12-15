@@ -186,13 +186,51 @@ pub enum LayoutMode {
     None,
 }
 
+/// Sizing function of one grid track (a column or a row).
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum GridTrack {
+    /// A fixed size in logical pixels.
     Fixed(f32),
+    /// A share of the free space, weighted against the other `fr` tracks.
     Fr(f32),
+    /// A fraction (0.0 to 1.0) of the container's inner size.
     Percent(f32),
+    /// Sized to the items it contains.
     #[default]
     Auto,
+    /// At least the minimum (logical pixels), and at most the maximum, like CSS `minmax()`.
+    MinMax(f32, GridTrackMax),
+}
+
+/// Maximum of a [`GridTrack::MinMax`] track.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GridTrackMax {
+    /// Grows with its items up to this size in logical pixels.
+    Fixed(f32),
+    /// Takes a weighted share of the free space, never shrinking below the minimum.
+    Fr(f32),
+    /// Grows with its items without limit.
+    Auto,
+}
+
+impl GridTrack {
+    /// A track of at least `min` logical pixels and at most `max`, like CSS `minmax()`.
+    pub fn minmax(min: f32, max: GridTrackMax) -> Self {
+        Self::MinMax(min, max)
+    }
+
+    /// `count` copies of `track`, like CSS `repeat()`.
+    pub fn repeat(count: usize, track: GridTrack) -> Vec<GridTrack> {
+        vec![track; count]
+    }
+
+    /// Whether the track takes a share of the free space (`fr`).
+    pub fn is_flexible(self) -> bool {
+        matches!(
+            self,
+            GridTrack::Fr(_) | GridTrack::MinMax(_, GridTrackMax::Fr(_))
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

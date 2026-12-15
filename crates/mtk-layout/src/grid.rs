@@ -2,8 +2,8 @@ use super::engine::LayoutEngine;
 use super::flex::{effective_align, justify_offsets, place_absolute_child};
 use super::sparse_set::NodeId;
 use super::types::{
-    AlignItems, Computed, Constraints, GridAutoFlow, GridTemplate, GridTrack, LayoutMode, Overflow,
-    PositionStrategy, Size, TextMetrics,
+    AlignItems, Computed, Constraints, GridAutoFlow, GridTemplate, GridTrack, GridTrackMax,
+    LayoutMode, Overflow, PositionStrategy, Size, TextMetrics,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -293,6 +293,98 @@ fn place_grid_items(
     (num_cols, num_rows)
 }
 
+/// How a track definition behaves during track sizing.
+#[derive(Clone, Copy)]
+struct TrackSpec {
+    /// Minimum size (fixed size for non-growing tracks).
+    base: f32,
+    /// Grows to fit the items placed in it (`auto`, `minmax(_, auto | px)`).
+    intrinsic: bool,
+    /// Growth limit for intrinsic tracks.
+    cap: f32,
+    /// Takes a share of the free space (`fr`, `minmax(_, fr)`).
+    flexible: bool,
+    /// Weight of a flexible track.
+    flex: f32,
+}
+
+fn track_spec(def: GridTrack, avail: f32) -> TrackSpec {
+    let fixed = |base: f32| TrackSpec {
+        base,
+        intrinsic: false,
+        cap: f32::INFINITY,
+        flexible: false,
+        flex: 0.0,
+    };
+    match def {
+        GridTrack::Fixed(px) => fixed(px.max(0.0)),
+        GridTrack::Percent(p) => fixed(if avail.is_finite() {
+            (avail * p).max(0.0)
+        } else {
+            0.0
+        }),
+        GridTrack::Auto => TrackSpec {
+            intrinsic: true,
+            ..fixed(0.0)
+        },
+        GridTrack::Fr(w) => TrackSpec {
+            flexible: true,
+            flex: w.max(0.0),
+            ..fixed(0.0)
+        },
+        GridTrack::MinMax(min, max) => {
+            let min = min.max(0.0);
+            match max {
+                GridTrackMax::Fixed(px) => TrackSpec {
+                    intrinsic: true,
+                    cap: px.max(min),
+                    ..fixed(min)
+                },
+                GridTrackMax::Auto => TrackSpec {
+                    intrinsic: true,
+                    ..fixed(min)
+                },
+                GridTrackMax::Fr(w) => TrackSpec {
+                    flexible: true,
+                    flex: w.max(0.0),
+                    ..fixed(min)
+                },
+            }
+        }
+    }
+}
+
+/// Spreads `extra` evenly over `tracks`, never growing a track past its cap.
+fn grow_tracks(sizes: &mut [f32], specs: &[TrackSpec], tracks: &[usize], mut extra: f32) {
+    while extra > 1e-4 {
+        let growable = tracks.iter().filter(|&&i| sizes[i] < specs[i].cap).count();
+        if growable == 0 {
+            break;
+        }
+        let share = extra / growable as f32;
+        let mut used = 0.0;
+        for &i in tracks {
+            let room = specs[i].cap - sizes[i];
+            if room > 0.0 {
+                let add = share.min(room);
+                sizes[i] += add;
+                used += add;
+            }
+        }
+        if used <= 1e-4 {
+            break;
+        }
+        extra -= used;
+    }
+}
+
+/// Resolves track sizes along one axis and returns their total, gaps included.
+///
+/// Follows the CSS grid track sizing algorithm in simplified form: fixed and
+/// percentage tracks first, then intrinsic tracks from the items placed in them
+/// (items spanning a flexible track are left to the flexible step), then
+/// flexible tracks, either from the free space (definite size) or from the
+/// items in them (indefinite size).
 fn resolve_tracks(
     engine: &LayoutEngine,
     explicit: &[GridTrack],
@@ -305,103 +397,134 @@ fn resolve_tracks(
     out_sizes: &mut Vec<f32>,
 ) -> f32 {
     out_sizes.clear();
-    out_sizes.resize(count, 0.0);
-
     if count == 0 {
         return 0.0;
     }
 
-    let get_def = |i: usize| explicit.get(i).copied().unwrap_or(auto_track);
-    let mut total_fr = 0.0f32;
+    let specs: Vec<TrackSpec> = (0..count)
+        .map(|i| track_spec(explicit.get(i).copied().unwrap_or(auto_track), avail))
+        .collect();
+    out_sizes.extend(specs.iter().map(|t| t.base));
 
-    for (i, size) in out_sizes.iter_mut().enumerate() {
-        match get_def(i) {
-            GridTrack::Fixed(px) => *size = px.max(0.0),
-            GridTrack::Percent(p) => {
-                *size = if avail.is_finite() {
-                    (avail * p).max(0.0)
+    let item_span = |item: &GridItemPlacement| {
+        let (start, span) = if is_col {
+            (item.col, item.col_span)
+        } else {
+            (item.row, item.row_span)
+        };
+        (start.min(count), (start + span).min(count))
+    };
+    let item_size = |item: &GridItemPlacement| {
+        engine
+            .computed
+            .get(item.node)
+            .map(|c| if is_col { c.w } else { c.h })
+    };
+    let spans_flexible = |start: usize, end: usize| specs[start..end].iter().any(|t| t.flexible);
+
+    // Intrinsic tracks: single-span items first.
+    for item in items {
+        let (start, end) = item_span(item);
+        if end - start != 1 || !specs[start].intrinsic {
+            continue;
+        }
+        if let Some(size) = item_size(item) {
+            let t = specs[start];
+            out_sizes[start] = out_sizes[start].max(size.min(t.cap)).max(t.base);
+        }
+    }
+
+    // Intrinsic tracks: items spanning several tracks, none of them flexible.
+    let mut grow = Vec::new();
+    for item in items {
+        let (start, end) = item_span(item);
+        if end - start <= 1 || spans_flexible(start, end) {
+            continue;
+        }
+        let Some(size) = item_size(item) else {
+            continue;
+        };
+        let current: f32 =
+            out_sizes[start..end].iter().sum::<f32>() + gap * (end - start - 1) as f32;
+        if size > current {
+            grow.clear();
+            grow.extend((start..end).filter(|&i| specs[i].intrinsic));
+            grow_tracks(out_sizes, &specs, &grow, size - current);
+        }
+    }
+
+    let total_gaps = gap * (count - 1) as f32;
+
+    // Flexible tracks.
+    if specs.iter().any(|t| t.flexible) {
+        if avail.is_finite() {
+            // Share the free space by weight. A track whose share falls below its
+            // minimum is frozen at that minimum and the rest is shared again.
+            let non_flex: f32 = (0..count)
+                .filter(|&i| !specs[i].flexible)
+                .map(|i| out_sizes[i])
+                .sum();
+            let mut free = avail - non_flex - total_gaps;
+            let mut frozen: Vec<bool> = specs.iter().map(|t| !t.flexible).collect();
+            loop {
+                let weight: f32 = (0..count)
+                    .filter(|&i| !frozen[i])
+                    .map(|i| specs[i].flex)
+                    .sum();
+                let fr = if weight > 0.0 {
+                    (free / weight).max(0.0)
                 } else {
                     0.0
+                };
+                let mut froze_any = false;
+                for i in 0..count {
+                    if !frozen[i] && fr * specs[i].flex < specs[i].base {
+                        frozen[i] = true;
+                        out_sizes[i] = specs[i].base;
+                        free -= specs[i].base;
+                        froze_any = true;
+                    }
+                }
+                if !froze_any {
+                    for i in 0..count {
+                        if !frozen[i] {
+                            out_sizes[i] = fr * specs[i].flex;
+                        }
+                    }
+                    break;
                 }
             }
-            GridTrack::Auto => {}
-            GridTrack::Fr(w) => total_fr += w.max(0.0),
-        }
-    }
-
-    // Size Auto tracks (and Fr tracks when avail is unbounded) from single-span items first
-    let treat_fr_as_auto = !avail.is_finite();
-    for item in items {
-        let (start, span) = if is_col {
-            (item.col, item.col_span)
         } else {
-            (item.row, item.row_span)
-        };
-        if span != 1 {
-            continue;
-        }
-        let def = get_def(start);
-        let is_intrinsic =
-            matches!(def, GridTrack::Auto) || (treat_fr_as_auto && matches!(def, GridTrack::Fr(_)));
-        if is_intrinsic && let Some(c_comp) = engine.computed.get(item.node) {
-            let item_size = if is_col { c_comp.w } else { c_comp.h };
-            out_sizes[start] = out_sizes[start].max(item_size);
-        }
-    }
-
-    // Distribute multi-span item deficits across Auto tracks in their span
-    for item in items {
-        let (start, span) = if is_col {
-            (item.col, item.col_span)
-        } else {
-            (item.row, item.row_span)
-        };
-        if span <= 1 {
-            continue;
-        }
-        let Some(c_comp) = engine.computed.get(item.node) else {
-            continue;
-        };
-        let item_size = if is_col { c_comp.w } else { c_comp.h };
-        let end = (start + span).min(count);
-
-        let mut current_span_size = gap * (end.saturating_sub(start).saturating_sub(1)) as f32;
-        let mut auto_count = 0usize;
-        for (i, &s) in out_sizes.iter().enumerate().take(end).skip(start) {
-            current_span_size += s;
-            let def = get_def(i);
-            if matches!(def, GridTrack::Auto)
-                || (treat_fr_as_auto && matches!(def, GridTrack::Fr(_)))
-            {
-                auto_count += 1;
-            }
-        }
-
-        if item_size > current_span_size && auto_count > 0 {
-            let extra = (item_size - current_span_size) / auto_count as f32;
-            for (i, s) in out_sizes.iter_mut().enumerate().take(end).skip(start) {
-                let def = get_def(i);
-                if matches!(def, GridTrack::Auto)
-                    || (treat_fr_as_auto && matches!(def, GridTrack::Fr(_)))
-                {
-                    *s += extra;
+            // Indefinite size: one `fr` is the largest size any item needs per
+            // unit of weight, so tracks keep their proportions.
+            let mut fr = specs
+                .iter()
+                .filter(|t| t.flexible && t.flex > 0.0)
+                .map(|t| t.base / t.flex)
+                .fold(0.0f32, f32::max);
+            for item in items {
+                let (start, end) = item_span(item);
+                if start == end || !spans_flexible(start, end) {
+                    continue;
                 }
+                let Some(size) = item_size(item) else {
+                    continue;
+                };
+                let weight: f32 = specs[start..end].iter().map(|t| t.flex).sum();
+                if weight <= 0.0 {
+                    continue;
+                }
+                let fixed_part: f32 = (start..end)
+                    .filter(|&i| !specs[i].flexible)
+                    .map(|i| out_sizes[i])
+                    .sum::<f32>()
+                    + gap * (end - start - 1) as f32;
+                fr = fr.max((size - fixed_part).max(0.0) / weight);
             }
-        }
-    }
-
-    let total_gaps = if count > 1 {
-        gap * (count - 1) as f32
-    } else {
-        0.0
-    };
-
-    if avail.is_finite() && total_fr > 0.0 {
-        let non_fr_sum: f32 = out_sizes.iter().sum();
-        let remaining = (avail - non_fr_sum - total_gaps).max(0.0);
-        for (i, s) in out_sizes.iter_mut().enumerate() {
-            if let GridTrack::Fr(w) = get_def(i) {
-                *s = remaining * (w.max(0.0) / total_fr);
+            for (size, t) in out_sizes.iter_mut().zip(&specs) {
+                if t.flexible {
+                    *size = (fr * t.flex).max(t.base);
+                }
             }
         }
     }
@@ -504,7 +627,7 @@ pub(crate) fn distribute_space<F>(
         && template
             .columns
             .iter()
-            .all(|t| !matches!(t, GridTrack::Fr(_) | GridTrack::Percent(_)))
+            .all(|t| !t.is_flexible() && !matches!(t, GridTrack::Percent(_)))
     {
         f32::INFINITY
     } else {
@@ -598,7 +721,7 @@ pub(crate) fn distribute_space<F>(
         && template
             .rows
             .iter()
-            .all(|t| !matches!(t, GridTrack::Fr(_) | GridTrack::Percent(_)))
+            .all(|t| !t.is_flexible() && !matches!(t, GridTrack::Percent(_)))
     {
         f32::INFINITY
     } else {
@@ -1209,5 +1332,208 @@ mod tests {
 
         let ca = engine.get_computed(a).unwrap();
         assert_eq!((ca.x, ca.w), (50.0, 150.0));
+    }
+
+    fn track_root(
+        engine: &mut LayoutEngine,
+        width: Size,
+        columns: Vec<GridTrack>,
+        column_gap: f32,
+    ) -> crate::NodeId {
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width,
+                height: Size::Fixed(100),
+                layout_mode: LayoutMode::Grid,
+                column_gap,
+                ..Default::default()
+            },
+        );
+        engine.set_grid(
+            root,
+            GridTemplate {
+                columns,
+                auto_rows: GridTrack::Fixed(20.0),
+                ..Default::default()
+            },
+        );
+        root
+    }
+
+    fn sized_child(
+        engine: &mut LayoutEngine,
+        root: crate::NodeId,
+        width: u32,
+        grid_column: GridPlacement,
+        grid_row: GridPlacement,
+    ) -> crate::NodeId {
+        add_child(
+            engine,
+            root,
+            Constraints {
+                width: Size::Fixed(width),
+                height: Size::Fixed(10),
+                grid_column,
+                grid_row,
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn test_grid_minmax_fr_freezes_at_minimum() {
+        let mut engine = LayoutEngine::new();
+        let root = track_root(
+            &mut engine,
+            Size::Fixed(200),
+            vec![
+                GridTrack::minmax(150.0, crate::GridTrackMax::Fr(1.0)),
+                GridTrack::Fr(1.0),
+            ],
+            0.0,
+        );
+        let a = sized_child(
+            &mut engine,
+            root,
+            1,
+            GridPlacement::at(0),
+            GridPlacement::at(0),
+        );
+        let b = sized_child(
+            &mut engine,
+            root,
+            1,
+            GridPlacement::at(1),
+            GridPlacement::at(0),
+        );
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 400.0, dummy_measure);
+
+        // An even split would give 100 each; the first track is held at 150.
+        assert_eq!(engine.get_computed(a).unwrap().x, 0.0);
+        assert_eq!(engine.get_computed(b).unwrap().x, 150.0);
+    }
+
+    #[test]
+    fn test_grid_minmax_fixed_caps_and_floors_content() {
+        let mut engine = LayoutEngine::new();
+        let track = GridTrack::minmax(50.0, crate::GridTrackMax::Fixed(120.0));
+        let root = track_root(
+            &mut engine,
+            Size::Fixed(400),
+            vec![track, GridTrack::Fixed(30.0), track, GridTrack::Fixed(30.0)],
+            0.0,
+        );
+        // Wide item in column 0 (capped at 120), narrow item in column 2 (floored at 50).
+        sized_child(
+            &mut engine,
+            root,
+            200,
+            GridPlacement::at(0),
+            GridPlacement::at(0),
+        );
+        let after_wide = sized_child(
+            &mut engine,
+            root,
+            5,
+            GridPlacement::at(1),
+            GridPlacement::at(0),
+        );
+        sized_child(
+            &mut engine,
+            root,
+            10,
+            GridPlacement::at(2),
+            GridPlacement::at(0),
+        );
+        let after_narrow = sized_child(
+            &mut engine,
+            root,
+            5,
+            GridPlacement::at(3),
+            GridPlacement::at(0),
+        );
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 400.0, dummy_measure);
+
+        assert_eq!(engine.get_computed(after_wide).unwrap().x, 120.0);
+        assert_eq!(
+            engine.get_computed(after_narrow).unwrap().x,
+            120.0 + 30.0 + 50.0
+        );
+    }
+
+    #[test]
+    fn test_grid_fit_container_keeps_fr_proportions() {
+        let mut engine = LayoutEngine::new();
+        let root = track_root(
+            &mut engine,
+            Size::Fit,
+            vec![GridTrack::Fr(1.0), GridTrack::Fr(2.0)],
+            0.0,
+        );
+        sized_child(
+            &mut engine,
+            root,
+            100,
+            GridPlacement::at(0),
+            GridPlacement::at(0),
+        );
+        let b = sized_child(
+            &mut engine,
+            root,
+            100,
+            GridPlacement::at(1),
+            GridPlacement::at(0),
+        );
+        engine.root_attach(root);
+        engine.compute_layout(1000.0, 400.0, dummy_measure);
+
+        // One fr must be 100 so that the first item fits: columns 100 and 200.
+        assert_eq!(engine.get_computed(b).unwrap().x, 100.0);
+        assert_eq!(engine.get_computed(root).unwrap().w, 300.0);
+    }
+
+    #[test]
+    fn test_grid_fit_container_spanning_item_grows_fr_tracks() {
+        let mut engine = LayoutEngine::new();
+        let root = track_root(
+            &mut engine,
+            Size::Fit,
+            GridTrack::repeat(2, GridTrack::Fr(1.0)),
+            20.0,
+        );
+        sized_child(
+            &mut engine,
+            root,
+            300,
+            GridPlacement::at_span(0, 2),
+            GridPlacement::at(0),
+        );
+        let b = sized_child(
+            &mut engine,
+            root,
+            10,
+            GridPlacement::at(1),
+            GridPlacement::at(1),
+        );
+        engine.root_attach(root);
+        engine.compute_layout(1000.0, 400.0, dummy_measure);
+
+        // (300 - 20 gap) / 2 = 140 per track.
+        assert_eq!(engine.get_computed(b).unwrap().x, 160.0);
+        assert_eq!(engine.get_computed(root).unwrap().w, 300.0);
+    }
+
+    #[test]
+    fn test_grid_track_repeat() {
+        assert_eq!(
+            GridTrack::repeat(3, GridTrack::Fr(1.0)),
+            vec![GridTrack::Fr(1.0); 3]
+        );
+        assert!(GridTrack::minmax(10.0, crate::GridTrackMax::Fr(1.0)).is_flexible());
+        assert!(!GridTrack::minmax(10.0, crate::GridTrackMax::Auto).is_flexible());
     }
 }
