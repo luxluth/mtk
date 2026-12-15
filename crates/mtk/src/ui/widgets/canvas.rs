@@ -548,37 +548,35 @@ impl<State: 'static, Msg: 'static> View<State> for Canvas<State, Msg> {
                 _ => (0.0, 0.0, false),
             };
 
-            if is_hit {
-                if let Some(computed) = element.get_computed(ctx) {
-                    let local_x = (cursor_x - computed.x).max(0.0);
-                    let local_y = (cursor_y - computed.y).max(0.0);
-                    let scale_factor = ctx.scale_factor.max(0.1);
-                    let pixel_x = (local_x * scale_factor).max(0.0);
-                    let pixel_y = (local_y * scale_factor).max(0.0);
-                    let uv_x = if computed.w > 0.0 {
-                        (local_x / computed.w).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let uv_y = if computed.h > 0.0 {
-                        (local_y / computed.h).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+            if is_hit && let Some(computed) = element.get_computed(ctx) {
+                let local_x = (cursor_x - computed.x).max(0.0);
+                let local_y = (cursor_y - computed.y).max(0.0);
+                let scale_factor = ctx.scale_factor.max(0.1);
+                let pixel_x = (local_x * scale_factor).max(0.0);
+                let pixel_y = (local_y * scale_factor).max(0.0);
+                let uv_x = if computed.w > 0.0 {
+                    (local_x / computed.w).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let uv_y = if computed.h > 0.0 {
+                    (local_y / computed.h).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
 
-                    let details = CanvasEventDetails {
-                        local_x,
-                        local_y,
-                        pixel_x,
-                        pixel_y,
-                        uv_x,
-                        uv_y,
-                        scale_factor,
-                    };
+                let details = CanvasEventDetails {
+                    local_x,
+                    local_y,
+                    pixel_x,
+                    pixel_y,
+                    uv_x,
+                    uv_y,
+                    scale_factor,
+                };
 
-                    if let Some(msg) = (on_event)(state, event, details) {
-                        return (EventResult::Handled, Some(msg));
-                    }
+                if let Some(msg) = (on_event)(state, event, details) {
+                    return (EventResult::Handled, Some(msg));
                 }
             }
         }

@@ -1456,11 +1456,7 @@ impl Style {
     pub fn scrollbar_visibility(mut self, visibility: ScrollbarVisibility) -> Self {
         let mut sb = self.scrollbar.take().map(|b| *b).unwrap_or_default();
         sb.visibility = visibility;
-        if visibility == ScrollbarVisibility::Never {
-            self.base_constraints.scrollbar_visible = false;
-        } else {
-            self.base_constraints.scrollbar_visible = true;
-        }
+        self.base_constraints.scrollbar_visible = visibility != ScrollbarVisibility::Never;
         self.scrollbar = Some(Box::new(sb));
         self.flags.insert(StyleFlags::SCROLLBAR);
         self

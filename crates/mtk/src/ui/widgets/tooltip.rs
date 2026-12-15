@@ -248,10 +248,11 @@ fn get_tooltip_dimensions<E>(
     style: &Style,
     ctx: &Context,
 ) -> (f32, f32) {
-    if let Some(comp) = element.tooltip_node.get_computed(ctx) {
-        if comp.w > 0.0 && comp.h > 0.0 {
-            return (comp.w, comp.h);
-        }
+    if let Some(comp) = element.tooltip_node.get_computed(ctx)
+        && comp.w > 0.0
+        && comp.h > 0.0
+    {
+        return (comp.w, comp.h);
     }
     measure_tooltip_dimensions(text, style, ctx)
 }
@@ -419,10 +420,10 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
         let node = self.inner.get_node(&element.inner_el);
         let mut tooltip_changed = false;
 
-        if let Event::Tick { .. } = event {
-            if self.handle_tick(element, ctx, node) {
-                tooltip_changed = true;
-            }
+        if let Event::Tick { .. } = event
+            && self.handle_tick(element, ctx, node)
+        {
+            tooltip_changed = true;
         }
 
         match &event {
@@ -458,18 +459,18 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
                     }
                 }
             }
-            Event::MouseInput { pressed: true, .. } => {
-                if element.is_hovered || element.anim_phase != TooltipAnimPhase::Hidden {
-                    element.is_hovered = false;
-                    element.hover_start = None;
-                    element.anim_phase = TooltipAnimPhase::Hidden;
-                    element.anim_progress.snap_to(0.0);
-                    if element.is_attached {
-                        element.tooltip_node.remove(ctx);
-                        element.is_attached = false;
-                        ctx.request_frame();
-                        tooltip_changed = true;
-                    }
+            Event::MouseInput { pressed: true, .. }
+                if (element.is_hovered || element.anim_phase != TooltipAnimPhase::Hidden) =>
+            {
+                element.is_hovered = false;
+                element.hover_start = None;
+                element.anim_phase = TooltipAnimPhase::Hidden;
+                element.anim_progress.snap_to(0.0);
+                if element.is_attached {
+                    element.tooltip_node.remove(ctx);
+                    element.is_attached = false;
+                    ctx.request_frame();
+                    tooltip_changed = true;
                 }
             }
             _ => {}

@@ -558,6 +558,12 @@ impl TextContext {
     }
 }
 
+impl Default for TextContext {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub type SharedTextContext = Arc<Mutex<TextContext>>;
 
 pub fn measure_text(
@@ -607,12 +613,10 @@ pub fn hit_test_text(
                 0.0
             }
         }
-        parley::layout::Alignment::End | parley::layout::Alignment::Right => {
-            if avail_w.is_finite() && avail_w > 0.0 {
-                (avail_w - actual_text_width).max(0.0)
-            } else {
-                0.0
-            }
+        parley::layout::Alignment::End | parley::layout::Alignment::Right
+            if avail_w.is_finite() && avail_w > 0.0 =>
+        {
+            (avail_w - actual_text_width).max(0.0)
         }
         _ => 0.0,
     };
@@ -683,12 +687,10 @@ pub fn get_range_geometry(
                 0.0
             }
         }
-        parley::layout::Alignment::End | parley::layout::Alignment::Right => {
-            if avail_w.is_finite() && avail_w > 0.0 {
-                (avail_w - actual_text_width).max(0.0)
-            } else {
-                0.0
-            }
+        parley::layout::Alignment::End | parley::layout::Alignment::Right
+            if avail_w.is_finite() && avail_w > 0.0 =>
+        {
+            (avail_w - actual_text_width).max(0.0)
         }
         _ => 0.0,
     };
@@ -786,12 +788,10 @@ pub fn get_cursor_geometry(
                 0.0
             }
         }
-        parley::layout::Alignment::End | parley::layout::Alignment::Right => {
-            if avail_w.is_finite() && avail_w > 0.0 {
-                (avail_w - actual_text_width).max(0.0)
-            } else {
-                0.0
-            }
+        parley::layout::Alignment::End | parley::layout::Alignment::Right
+            if avail_w.is_finite() && avail_w > 0.0 =>
+        {
+            (avail_w - actual_text_width).max(0.0)
         }
         _ => 0.0,
     };
@@ -839,25 +839,13 @@ impl From<TextComputedOutput> for crate::layout::TextMetrics {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct TextRenderInfo {
     pub style: TextStyle,
     pub cursor: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub preedit_range: Option<(usize, usize)>,
     pub spans: Vec<TextSpan<()>>,
-}
-
-impl Default for TextRenderInfo {
-    fn default() -> Self {
-        Self {
-            style: TextStyle::default(),
-            cursor: None,
-            selection: None,
-            preedit_range: None,
-            spans: Vec::new(),
-        }
-    }
 }
 
 impl TextRenderInfo {

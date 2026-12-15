@@ -60,3 +60,6 @@ polars-demo = ["dep:polars"]
 [[example]]
 name = "virtual_list_polars_demo"
 required-features = ["polars-demo"]
+
+[lints]
+workspace = true

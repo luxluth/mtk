@@ -71,12 +71,13 @@ impl<Msg> AsyncImage<Msg> {
         let scale = ctx.scale_factor.max(1.0);
 
         // 1. Check computed layout bounds from layout pass
-        if let Some(comp) = node.get_computed(ctx) {
-            if comp.w > 0.0 && comp.h > 0.0 {
-                let tw = (comp.w * scale).ceil().max(1.0) as u32;
-                let th = (comp.h * scale).ceil().max(1.0) as u32;
-                return Some((tw, th));
-            }
+        if let Some(comp) = node.get_computed(ctx)
+            && comp.w > 0.0
+            && comp.h > 0.0
+        {
+            let tw = (comp.w * scale).ceil().max(1.0) as u32;
+            let th = (comp.h * scale).ceil().max(1.0) as u32;
+            return Some((tw, th));
         }
 
         // 2. Check explicit style constraints on node

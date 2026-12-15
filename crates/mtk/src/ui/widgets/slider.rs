@@ -120,11 +120,7 @@ where
             .width(Size::Percent(1.0))
             .height(Size::Fixed(6))
             .corner_radius(3.0)
-            .bg_color(if self.disabled {
-                rgb!(226, 232, 240)
-            } else {
-                rgb!(226, 232, 240)
-            })
+            .bg_color(rgb!(226, 232, 240))
             .apply_to_node(ctx, track_node);
 
         Style::new()
@@ -246,10 +242,10 @@ where
                             0.0
                         };
                         let mut val = self.min + pct * (self.max - self.min);
-                        if let Some(step) = self.step {
-                            if step > 0.0 {
-                                val = (val / step).round() * step;
-                            }
+                        if let Some(step) = self.step
+                            && step > 0.0
+                        {
+                            val = (val / step).round() * step;
                         }
                         val = val.clamp(self.min, self.max);
                         let msg = self.on_change.as_ref().map(|f| f(val));
@@ -264,24 +260,24 @@ where
                 }
             }
             Event::CursorMoved { x, .. } => {
-                if element.is_dragging {
-                    if let Some(computed) = element.container_node.get_computed(ctx) {
-                        let rel_x = (x - computed.x).clamp(0.0, computed.w);
-                        let pct = if computed.w > 0.0 {
-                            rel_x / computed.w
-                        } else {
-                            0.0
-                        };
-                        let mut val = self.min + pct * (self.max - self.min);
-                        if let Some(step) = self.step {
-                            if step > 0.0 {
-                                val = (val / step).round() * step;
-                            }
-                        }
-                        val = val.clamp(self.min, self.max);
-                        let msg = self.on_change.as_ref().map(|f| f(val));
-                        return (EventResult::Handled, msg);
+                if element.is_dragging
+                    && let Some(computed) = element.container_node.get_computed(ctx)
+                {
+                    let rel_x = (x - computed.x).clamp(0.0, computed.w);
+                    let pct = if computed.w > 0.0 {
+                        rel_x / computed.w
+                    } else {
+                        0.0
+                    };
+                    let mut val = self.min + pct * (self.max - self.min);
+                    if let Some(step) = self.step
+                        && step > 0.0
+                    {
+                        val = (val / step).round() * step;
                     }
+                    val = val.clamp(self.min, self.max);
+                    let msg = self.on_change.as_ref().map(|f| f(val));
+                    return (EventResult::Handled, msg);
                 }
                 (EventResult::Ignored, None)
             }

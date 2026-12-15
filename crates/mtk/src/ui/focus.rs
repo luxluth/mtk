@@ -81,11 +81,10 @@ impl<State, V: View<State>> View<State> for Focusable<V> {
             hit_nodes,
             ..
         } = &event
+            && hit_nodes.contains(&node)
         {
-            if hit_nodes.contains(&node) {
-                ctx.request_focus(node);
-                handled = EventResult::Handled;
-            }
+            ctx.request_focus(node);
+            handled = EventResult::Handled;
         }
 
         (handled.or(inner_res), inner_msg)

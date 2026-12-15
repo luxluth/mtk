@@ -329,14 +329,11 @@ where
             hit_nodes,
             ..
         } = event
+            && let Some(del_node) = element.delete_node
+            && hit_nodes.contains(&del_node)
+            && let Some(ref on_del) = self.on_delete
         {
-            if let Some(del_node) = element.delete_node {
-                if hit_nodes.contains(&del_node) {
-                    if let Some(ref on_del) = self.on_delete {
-                        return (EventResult::Handled, Some(on_del()));
-                    }
-                }
-            }
+            return (EventResult::Handled, Some(on_del()));
         }
 
         (EventResult::Ignored, None)

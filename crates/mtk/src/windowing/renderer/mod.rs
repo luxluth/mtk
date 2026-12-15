@@ -861,31 +861,32 @@ impl Renderer {
         fit: crate::image::ObjectFit,
         pixmap: resvg::tiny_skia::Pixmap,
     ) {
-        if let Some(existing) = self.svg_textures.get_mut(&node) {
-            if existing.width == width && existing.height == height {
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &existing.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    pixmap.data(),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * width),
-                        rows_per_image: Some(height),
-                    },
-                    wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                existing.svg_id = svg_id;
-                existing.fit = fit;
-                return;
-            }
+        if let Some(existing) = self.svg_textures.get_mut(&node)
+            && existing.width == width
+            && existing.height == height
+        {
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &existing.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixmap.data(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * width),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            existing.svg_id = svg_id;
+            existing.fit = fit;
+            return;
         }
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -970,19 +971,18 @@ impl Renderer {
             .retain(|node, _| context.svgs.borrow().contains_key(node));
 
         while let Some(res) = self.svg_pool.try_recv() {
-            if let Some(&expected_gen) = self.svg_generations.get(&res.node) {
-                if expected_gen == res.generation {
-                    if let Some(pixmap) = res.pixmap {
-                        self.upload_svg_texture(
-                            res.node,
-                            res.svg_id,
-                            res.target_w,
-                            res.target_h,
-                            res.fit,
-                            pixmap,
-                        );
-                    }
-                }
+            if let Some(&expected_gen) = self.svg_generations.get(&res.node)
+                && expected_gen == res.generation
+                && let Some(pixmap) = res.pixmap
+            {
+                self.upload_svg_texture(
+                    res.node,
+                    res.svg_id,
+                    res.target_w,
+                    res.target_h,
+                    res.fit,
+                    pixmap,
+                );
             }
         }
 

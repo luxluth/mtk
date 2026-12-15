@@ -498,10 +498,10 @@ where
     V: View<State, Message = Msg>,
 {
     fn call(&self, index: usize, items: Option<&Vec<T>>) -> V {
-        if let Some(items) = items {
-            if let Some(item) = items.get(index) {
-                return (self)(index, item);
-            }
+        if let Some(items) = items
+            && let Some(item) = items.get(index)
+        {
+            return (self)(index, item);
         }
         panic!("VirtualList: index out of bounds: {index}");
     }
@@ -547,7 +547,7 @@ mod tests {
         View::<()>::rebuild(&widget, &widget, &mut ctx, &mut element);
 
         let (start, end) = element.rendered_range;
-        assert!(start >= 90 && start <= 100);
+        assert!((90..=100).contains(&start));
         assert!(end > start && end <= 140);
         assert!(element.visible_elements.len() < 50);
 
@@ -640,7 +640,7 @@ mod tests {
         assert_eq!(constraints.scroll.y, 1500.0);
 
         let (start, end) = element.rendered_range;
-        assert!(start >= 46 && start <= 50);
+        assert!((46..=50).contains(&start));
         assert!(end > 50);
 
         View::<()>::teardown(&widget, &mut ctx, &mut element);
@@ -661,7 +661,7 @@ mod tests {
 
         // Pre-layout sync encodes negative percentage offset and translates to around 50%
         let (start, end) = element.rendered_range;
-        assert!(start >= 450 && start <= 500, "start={start}");
+        assert!((450..=500).contains(&start), "start={start}");
         assert!(end > start);
 
         View::<()>::teardown(&widget, &mut ctx, &mut element);
@@ -700,7 +700,7 @@ mod tests {
         assert_eq!(cons2.scroll.y, 3000.0);
 
         let (start2, end2) = element.rendered_range;
-        assert!(start2 >= 96 && start2 <= 100);
+        assert!((96..=100).contains(&start2));
         assert!(end2 > 100);
 
         View::<()>::teardown(&widget_v2, &mut ctx, &mut element);

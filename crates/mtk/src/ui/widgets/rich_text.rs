@@ -122,10 +122,10 @@ impl<Id> RichTextElement<Id> {
             .enumerate()
             .map(|(idx, s)| {
                 let mut untyped = s.to_untyped();
-                if Some(idx) == self.hovered_span_idx {
-                    if let Some(ref hover) = s.hover_style {
-                        untyped.style = untyped.style.merge(hover);
-                    }
+                if Some(idx) == self.hovered_span_idx
+                    && let Some(ref hover) = s.hover_style
+                {
+                    untyped.style = untyped.style.merge(hover);
                 }
                 untyped
             })
@@ -318,21 +318,21 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                             let old_idx = element.hovered_span_idx;
                             let old_span_has_hover = old_idx
                                 .and_then(|i| element.current_spans.get(i))
-                                .map_or(false, |s| s.hover_style.is_some());
+                                .is_some_and(|s| s.hover_style.is_some());
 
                             let new_span_has_hover = matched_idx
                                 .and_then(|i| element.current_spans.get(i))
-                                .map_or(false, |s| s.hover_style.is_some());
+                                .is_some_and(|s| s.hover_style.is_some());
 
                             let old_affects_geom = old_idx
                                 .and_then(|i| element.current_spans.get(i))
                                 .and_then(|s| s.hover_style.as_ref())
-                                .map_or(false, |h| h.affects_geometry());
+                                .is_some_and(|h| h.affects_geometry());
 
                             let new_affects_geom = matched_idx
                                 .and_then(|i| element.current_spans.get(i))
                                 .and_then(|s| s.hover_style.as_ref())
-                                .map_or(false, |h| h.affects_geometry());
+                                .is_some_and(|h| h.affects_geometry());
 
                             element.hovered_span_idx = matched_idx;
 
@@ -384,15 +384,15 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                             element.hovered_span_geom = new_geom;
 
                             if let Some(ref on_hover) = self.on_span_hover {
-                                if let Some(old_id) = old_id {
-                                    if let Some(msg) = on_hover(old_id, false, old_geom) {
-                                        return (EventResult::Handled, Some(msg));
-                                    }
+                                if let Some(old_id) = old_id
+                                    && let Some(msg) = on_hover(old_id, false, old_geom)
+                                {
+                                    return (EventResult::Handled, Some(msg));
                                 }
-                                if let (Some(new_id), Some(geom)) = (new_hover_id, new_geom) {
-                                    if let Some(msg) = on_hover(new_id, true, geom) {
-                                        return (EventResult::Handled, Some(msg));
-                                    }
+                                if let (Some(new_id), Some(geom)) = (new_hover_id, new_geom)
+                                    && let Some(msg) = on_hover(new_id, true, geom)
+                                {
+                                    return (EventResult::Handled, Some(msg));
                                 }
                             }
                         }
@@ -401,12 +401,12 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                     let had_hover_style = element
                         .hovered_span_idx
                         .and_then(|i| element.current_spans.get(i))
-                        .map_or(false, |s| s.hover_style.is_some());
+                        .is_some_and(|s| s.hover_style.is_some());
                     let had_geom_affect = element
                         .hovered_span_idx
                         .and_then(|i| element.current_spans.get(i))
                         .and_then(|s| s.hover_style.as_ref())
-                        .map_or(false, |h| h.affects_geometry());
+                        .is_some_and(|h| h.affects_geometry());
 
                     element.hovered_span_idx = None;
 
@@ -438,12 +438,11 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
 
                     let old_id = element.hovered_span.take();
                     let old_geom = element.hovered_span_geom.take().unwrap_or_default();
-                    if let Some(ref on_hover) = self.on_span_hover {
-                        if let Some(old_id) = old_id {
-                            if let Some(msg) = on_hover(old_id, false, old_geom) {
-                                return (EventResult::Handled, Some(msg));
-                            }
-                        }
+                    if let Some(ref on_hover) = self.on_span_hover
+                        && let Some(old_id) = old_id
+                        && let Some(msg) = on_hover(old_id, false, old_geom)
+                    {
+                        return (EventResult::Handled, Some(msg));
                     }
                 }
                 (EventResult::Ignored, None)
@@ -453,16 +452,13 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                 hit_nodes,
                 ..
             } => {
-                if hit_nodes.contains(&element.node) {
-                    if let (Some(id), Some(geom)) =
+                if hit_nodes.contains(&element.node)
+                    && let (Some(id), Some(geom)) =
                         (&element.hovered_span, element.hovered_span_geom)
-                    {
-                        if let Some(ref on_click) = self.on_span_click {
-                            if let Some(msg) = on_click(id.clone(), geom) {
-                                return (EventResult::Handled, Some(msg));
-                            }
-                        }
-                    }
+                    && let Some(ref on_click) = self.on_span_click
+                    && let Some(msg) = on_click(id.clone(), geom)
+                {
+                    return (EventResult::Handled, Some(msg));
                 }
                 (EventResult::Ignored, None)
             }
@@ -623,7 +619,7 @@ mod tests {
             .node
             .get_text_userdata::<TextRenderInfo>(&ctx)
             .unwrap();
-        assert_eq!(info.spans[0].style.underline, false);
+        assert!(!info.spans[0].style.underline);
         assert_eq!(info.spans[0].style.color, Some(clr!(blue)));
         assert_eq!(element.hovered_span_idx, None);
 
@@ -660,7 +656,7 @@ mod tests {
             .node
             .get_text_userdata::<TextRenderInfo>(&ctx)
             .unwrap();
-        assert_eq!(info_hover.spans[0].style.underline, true);
+        assert!(info_hover.spans[0].style.underline);
         assert_eq!(info_hover.spans[0].style.color, Some(clr!(red)));
 
         // Move cursor outside the widget node
@@ -689,7 +685,7 @@ mod tests {
             .node
             .get_text_userdata::<TextRenderInfo>(&ctx)
             .unwrap();
-        assert_eq!(info_restored.spans[0].style.underline, false);
+        assert!(!info_restored.spans[0].style.underline);
         assert_eq!(info_restored.spans[0].style.color, Some(clr!(blue)));
     }
 }

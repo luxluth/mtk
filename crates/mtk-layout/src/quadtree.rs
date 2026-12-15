@@ -258,12 +258,7 @@ impl Quadtree {
         });
 
         if counts[1] > 0 {
-            self.subdivide(
-                first_child as usize + 0,
-                base_offsets[1],
-                counts[1],
-                depth + 1,
-            );
+            self.subdivide(first_child as usize, base_offsets[1], counts[1], depth + 1);
         }
         if counts[2] > 0 {
             self.subdivide(

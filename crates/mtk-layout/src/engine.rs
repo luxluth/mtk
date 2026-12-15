@@ -1324,6 +1324,7 @@ impl LayoutEngine {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)] // tests build constraints field by field
 mod tests {
     use super::*;
     use crate::{AlignItems, FlexDirection};

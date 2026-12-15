@@ -14,3 +14,6 @@ proc-macro = true
 [dependencies]
 quote = "1.0.47"
 syn = "3"
+
+[lints]
+workspace = true

@@ -185,11 +185,11 @@ impl TextBatch {
                 let mut curr = Some(node);
                 let mut text_effects = None;
                 while let Some(n) = curr {
-                    if let Some(eff) = context.effects.get(&n) {
-                        if eff.background_clip == crate::effects::BackgroundClip::Text {
-                            text_effects = Some(eff.clone());
-                            break;
-                        }
+                    if let Some(eff) = context.effects.get(&n)
+                        && eff.background_clip == crate::effects::BackgroundClip::Text
+                    {
+                        text_effects = Some(eff.clone());
+                        break;
                     }
                     curr = n.parent(context);
                 }
@@ -376,15 +376,14 @@ impl TextBatch {
                             let color: [f32; 4] = decor.brush.into();
 
                             if run_w > 0.0 {
-                                if let Some(last) = strikethroughs.last_mut() {
-                                    if (last.rect[1] - line_y).abs() < 0.2
-                                        && (last.rect[3] - thickness).abs() < 0.2
-                                        && last.color == color
-                                        && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
-                                    {
-                                        last.rect[2] = (run_x + run_w) - last.rect[0];
-                                        continue;
-                                    }
+                                if let Some(last) = strikethroughs.last_mut()
+                                    && (last.rect[1] - line_y).abs() < 0.2
+                                    && (last.rect[3] - thickness).abs() < 0.2
+                                    && last.color == color
+                                    && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
+                                {
+                                    last.rect[2] = (run_x + run_w) - last.rect[0];
+                                    continue;
                                 }
 
                                 strikethroughs.push(DecorationLine {
@@ -415,15 +414,14 @@ impl TextBatch {
                             let color: [f32; 4] = decor.brush.into();
 
                             if run_w > 0.0 {
-                                if let Some(last) = underlines.last_mut() {
-                                    if (last.rect[1] - line_y).abs() < 0.2
-                                        && (last.rect[3] - thickness).abs() < 0.2
-                                        && last.color == color
-                                        && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
-                                    {
-                                        last.rect[2] = (run_x + run_w) - last.rect[0];
-                                        continue;
-                                    }
+                                if let Some(last) = underlines.last_mut()
+                                    && (last.rect[1] - line_y).abs() < 0.2
+                                    && (last.rect[3] - thickness).abs() < 0.2
+                                    && last.color == color
+                                    && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
+                                {
+                                    last.rect[2] = (run_x + run_w) - last.rect[0];
+                                    continue;
                                 }
 
                                 underlines.push(DecorationLine {

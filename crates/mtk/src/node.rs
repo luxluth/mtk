@@ -160,7 +160,7 @@ impl Node {
     {
         let existing = self.get_constraints(ctxt);
         let old_constraints = existing.unwrap_or_default();
-        let mut new_constraints = old_constraints.clone();
+        let mut new_constraints = old_constraints;
 
         update_fn(&mut new_constraints);
         if existing.is_none() || old_constraints != new_constraints {

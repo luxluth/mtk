@@ -240,13 +240,13 @@ impl Context {
     /// Captures all pointer events to `node`. Subsequent mouse move and release events
     /// are dispatched to `node` regardless of cursor position.
     pub fn capture_pointer(&mut self, node: Node, policy: CursorGrabPolicy) {
-        if policy == CursorGrabPolicy::Locked {
-            if let Some(window) = &self.window {
-                let _ = window
-                    .set_cursor_grab(winit::window::CursorGrabMode::Locked)
-                    .or_else(|_| window.set_cursor_grab(winit::window::CursorGrabMode::Confined));
-                window.set_cursor_visible(false);
-            }
+        if policy == CursorGrabPolicy::Locked
+            && let Some(window) = &self.window
+        {
+            let _ = window
+                .set_cursor_grab(winit::window::CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(winit::window::CursorGrabMode::Confined));
+            window.set_cursor_visible(false);
         }
         self.captured_pointer = Some(PointerCapture {
             node,
@@ -257,13 +257,12 @@ impl Context {
 
     /// Releases any active pointer capture and restores the normal OS cursor state.
     pub fn release_pointer(&mut self) {
-        if let Some(capture) = self.captured_pointer.take() {
-            if capture.policy == CursorGrabPolicy::Locked {
-                if let Some(window) = &self.window {
-                    let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                    window.set_cursor_visible(true);
-                }
-            }
+        if let Some(capture) = self.captured_pointer.take()
+            && capture.policy == CursorGrabPolicy::Locked
+            && let Some(window) = &self.window
+        {
+            let _ = window.set_cursor_grab(winit::window::CursorGrabMode::None);
+            window.set_cursor_visible(true);
         }
     }
 
@@ -334,10 +333,10 @@ impl Context {
                 .and_then(|l| l.state.root_node),
         };
 
-        if let (Some(root_node), Some(focused)) = (root, self.focused_node) {
-            if focused.is_descendant_of(self, root_node) {
-                self.clear_focus();
-            }
+        if let (Some(root_node), Some(focused)) = (root, self.focused_node)
+            && focused.is_descendant_of(self, root_node)
+        {
+            self.clear_focus();
         }
     }
 
@@ -694,7 +693,7 @@ impl Context {
 
     /// Returns `true` if the application window is currently maximized.
     pub fn is_window_maximized(&self) -> bool {
-        self.window.as_ref().map_or(false, |w| w.is_maximized())
+        self.window.as_ref().is_some_and(|w| w.is_maximized())
     }
 
     /// Returns `true` if the application window is currently minimized, if supported by the OS platform.
@@ -717,7 +716,7 @@ impl Context {
     pub fn is_window_fullscreen(&self) -> bool {
         self.window
             .as_ref()
-            .map_or(false, |w| w.fullscreen().is_some())
+            .is_some_and(|w| w.fullscreen().is_some())
     }
 
     /// Toggles fullscreen mode on the application window.
@@ -824,12 +823,12 @@ impl Context {
             ensure_visible_requests.remove(&n);
             node_sources.remove(&n);
             morph_suppressed_nodes.remove(&n);
-            if let Some(info) = morph_registry.remove(&n) {
-                if let Some(list) = morph_nodes_by_id.get_mut(&info.id) {
-                    list.retain(|x| *x != n);
-                    if list.is_empty() {
-                        morph_nodes_by_id.remove(&info.id);
-                    }
+            if let Some(info) = morph_registry.remove(&n)
+                && let Some(list) = morph_nodes_by_id.get_mut(&info.id)
+            {
+                list.retain(|x| *x != n);
+                if list.is_empty() {
+                    morph_nodes_by_id.remove(&info.id);
                 }
             }
 
@@ -839,7 +838,7 @@ impl Context {
             if *highlight_node == Some(n) {
                 *highlight_node = None;
             }
-            if captured_pointer.as_ref().map_or(false, |c| c.node == n) {
+            if captured_pointer.as_ref().is_some_and(|c| c.node == n) {
                 *captured_pointer = None;
             }
             focusable_nodes.retain(|&x| x != n);
@@ -958,33 +957,33 @@ impl Context {
                     || constraints.overflow == crate::Overflow::Auto
                     || constraints.overflow == crate::Overflow::Hidden;
 
-                if is_scrollable_y || is_scrollable_x {
-                    if let Some(computed) = node.get_computed(self) {
-                        let content_h = node.compute_content_height(self);
-                        let max_scroll_y = (content_h - computed.h).max(0.0);
+                if (is_scrollable_y || is_scrollable_x)
+                    && let Some(computed) = node.get_computed(self)
+                {
+                    let content_h = node.compute_content_height(self);
+                    let max_scroll_y = (content_h - computed.h).max(0.0);
 
-                        let content_w = computed.content_w.max(computed.w);
-                        let max_scroll_x = (content_w - computed.w).max(0.0);
+                    let content_w = computed.content_w.max(computed.w);
+                    let max_scroll_x = (content_w - computed.w).max(0.0);
 
-                        let mut new_y = constraints.scroll.y;
-                        let mut new_x = constraints.scroll.x;
+                    let mut new_y = constraints.scroll.y;
+                    let mut new_x = constraints.scroll.x;
 
-                        if is_scrollable_y && new_y > max_scroll_y {
-                            new_y = max_scroll_y;
-                        }
-                        if is_scrollable_x && new_x > max_scroll_x {
-                            new_x = max_scroll_x;
-                        }
+                    if is_scrollable_y && new_y > max_scroll_y {
+                        new_y = max_scroll_y;
+                    }
+                    if is_scrollable_x && new_x > max_scroll_x {
+                        new_x = max_scroll_x;
+                    }
 
-                        if (new_y - constraints.scroll.y).abs() > 0.001
-                            || (new_x - constraints.scroll.x).abs() > 0.001
-                        {
-                            node.update_constraints(self, |c| {
-                                c.scroll.y = new_y;
-                                c.scroll.x = new_x;
-                            });
-                            any_clamped = true;
-                        }
+                    if (new_y - constraints.scroll.y).abs() > 0.001
+                        || (new_x - constraints.scroll.x).abs() > 0.001
+                    {
+                        node.update_constraints(self, |c| {
+                            c.scroll.y = new_y;
+                            c.scroll.x = new_x;
+                        });
+                        any_clamped = true;
                     }
                 }
             }
@@ -1101,12 +1100,12 @@ impl Context {
 
     /// Unregisters a morph node from the context registry.
     pub fn unregister_morph_node(&mut self, node: Node) {
-        if let Some(info) = self.morph_registry.remove(&node) {
-            if let Some(list) = self.morph_nodes_by_id.get_mut(&info.id) {
-                list.retain(|n| *n != node);
-                if list.is_empty() {
-                    self.morph_nodes_by_id.remove(&info.id);
-                }
+        if let Some(info) = self.morph_registry.remove(&node)
+            && let Some(list) = self.morph_nodes_by_id.get_mut(&info.id)
+        {
+            list.retain(|n| *n != node);
+            if list.is_empty() {
+                self.morph_nodes_by_id.remove(&info.id);
             }
         }
     }
@@ -1122,10 +1121,10 @@ impl Context {
                     if let Some(info) = self.morph_registry.get(&node) {
                         source = Some(info.clone());
                     }
-                } else if node.is_descendant_of(self, cur_root) || node == cur_root {
-                    if let Some(info) = self.morph_registry.get(&node) {
-                        target = Some(info.clone());
-                    }
+                } else if (node.is_descendant_of(self, cur_root) || node == cur_root)
+                    && let Some(info) = self.morph_registry.get(&node)
+                {
+                    target = Some(info.clone());
                 }
             }
             if let (Some(source), Some(target)) = (source, target) {

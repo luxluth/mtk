@@ -10,6 +10,11 @@ license = "MPL-2.0"
 repository = "https://github.com/luxluth/mtk"
 categories = ["gui", "graphics"]
 
+[workspace.lints.clippy]
+# Internal solver and renderer entry points pass many plain values on purpose.
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [workspace.dependencies]
 bytemuck = "1.25"
 parley = { version = "0.14.0", features = ["complex-scripts"] }

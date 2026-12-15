@@ -109,17 +109,16 @@ pub struct PresenceElement<V: View<State>, State> {
 }
 
 fn resolve_node_bounds(ctx: &Context, node: Node) -> (f32, f32) {
-    if let Some(comp) = node.get_computed(ctx) {
-        if comp.w > 0.0 || comp.h > 0.0 {
-            return (comp.w.max(1.0), comp.h.max(1.0));
-        }
+    if let Some(comp) = node.get_computed(ctx)
+        && (comp.w > 0.0 || comp.h > 0.0)
+    {
+        return (comp.w.max(1.0), comp.h.max(1.0));
     }
-    if let Some(parent) = node.parent(ctx) {
-        if let Some(p_comp) = parent.get_computed(ctx) {
-            if p_comp.w > 0.0 || p_comp.h > 0.0 {
-                return (p_comp.w.max(1.0), p_comp.h.max(1.0));
-            }
-        }
+    if let Some(parent) = node.parent(ctx)
+        && let Some(p_comp) = parent.get_computed(ctx)
+        && (p_comp.w > 0.0 || p_comp.h > 0.0)
+    {
+        return (p_comp.w.max(1.0), p_comp.h.max(1.0));
     }
     (100.0, 100.0)
 }
@@ -215,10 +214,10 @@ fn rebuild_presence_internal<V, State, Msg>(
 
             let el = view.view.build(ctx);
             let node = view.view.get_node(&el);
-            if let Some(loc) = view.source_loc {
-                if node.is_valid() {
-                    ctx.set_node_source(node, loc);
-                }
+            if let Some(loc) = view.source_loc
+                && node.is_valid()
+            {
+                ctx.set_node_source(node, loc);
             }
             let orig_pos = node
                 .get_constraints(ctx)
@@ -267,16 +266,14 @@ fn rebuild_presence_internal<V, State, Msg>(
         (false, true) => {
             // Exit transition: move current child to outgoing
             if let Some((node, mut el)) = element.child.take() {
-                if node.is_valid() {
-                    if let Some(parent) = node.parent(ctx) {
-                        element.parent_node = Some(parent);
-                        if let (Some(c), Some(p)) =
-                            (node.get_computed(ctx), parent.get_computed(ctx))
-                        {
-                            if c.w > 0.0 || c.h > 0.0 {
-                                element.inflow_pos = Some((c.x - p.x, c.y - p.y));
-                            }
-                        }
+                if node.is_valid()
+                    && let Some(parent) = node.parent(ctx)
+                {
+                    element.parent_node = Some(parent);
+                    if let (Some(c), Some(p)) = (node.get_computed(ctx), parent.get_computed(ctx))
+                        && (c.w > 0.0 || c.h > 0.0)
+                    {
+                        element.inflow_pos = Some((c.x - p.x, c.y - p.y));
                     }
                 }
 
@@ -329,10 +326,10 @@ where
         let (child, child_orig_positioning) = if self.is_visible {
             let el = self.view.build(ctx);
             let node = self.view.get_node(&el);
-            if let Some(loc) = self.source_loc {
-                if node.is_valid() {
-                    ctx.set_node_source(node, loc);
-                }
+            if let Some(loc) = self.source_loc
+                && node.is_valid()
+            {
+                ctx.set_node_source(node, loc);
             }
             let orig_pos = node
                 .get_constraints(ctx)
@@ -521,10 +518,10 @@ where
     fn build(&self, ctx: &mut Context, parent: Node) -> Self::Elements {
         let mut el = View::<State>::build(self, ctx);
         el.parent_node = Some(parent);
-        if let Some((node, _)) = &el.child {
-            if node.is_valid() {
-                parent.append(ctx, *node);
-            }
+        if let Some((node, _)) = &el.child
+            && node.is_valid()
+        {
+            parent.append(ctx, *node);
         }
         el
     }

@@ -142,13 +142,13 @@ where
             hit_nodes,
             ..
         } = &event
+            && *pressed
+            && hit_nodes.contains(&self_node)
         {
-            if *pressed && hit_nodes.contains(&self_node) {
-                if !element.pressed_buttons.contains(button) {
-                    element.pressed_buttons.push(*button);
-                }
-                element.is_pressed = true;
+            if !element.pressed_buttons.contains(button) {
+                element.pressed_buttons.push(*button);
             }
+            element.is_pressed = true;
         }
 
         let (inner_res, inner_msg) =
@@ -229,10 +229,12 @@ where
 
                 if newly_hovered != element.is_hovered {
                     element.is_hovered = newly_hovered;
-                    if newly_hovered && self.kind == EventKind::HoverIn {
-                        emitted_msg = (self.handler)(state);
-                        handled = EventResult::Handled;
-                    } else if !newly_hovered && self.kind == EventKind::HoverOut {
+                    let fires = if newly_hovered {
+                        self.kind == EventKind::HoverIn
+                    } else {
+                        self.kind == EventKind::HoverOut
+                    };
+                    if fires {
                         emitted_msg = (self.handler)(state);
                         handled = EventResult::Handled;
                     }
@@ -308,25 +310,24 @@ where
             Event::KeyboardInput {
                 event: key_event, ..
             } => {
-                if self.kind == EventKind::Submit && key_event.state.is_pressed() {
-                    if Some(self_node) == ctx.focused_node() {
-                        let is_enter = match key_event.logical_key.as_ref() {
-                            winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) => true,
-                            winit::keyboard::Key::Character(s) => s == "\r" || s == "\n",
-                            _ => false,
-                        };
-                        if is_enter {
-                            emitted_msg = (self.handler)(state);
-                            handled = EventResult::Handled;
-                        }
+                if self.kind == EventKind::Submit
+                    && key_event.state.is_pressed()
+                    && Some(self_node) == ctx.focused_node()
+                {
+                    let is_enter = match key_event.logical_key.as_ref() {
+                        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter) => true,
+                        winit::keyboard::Key::Character(s) => s == "\r" || s == "\n",
+                        _ => false,
+                    };
+                    if is_enter {
+                        emitted_msg = (self.handler)(state);
+                        handled = EventResult::Handled;
                     }
                 }
             }
-            Event::ThemeChanged(_) => {
-                if self.kind == EventKind::ThemeChanged {
-                    emitted_msg = (self.handler)(state);
-                    handled = EventResult::Handled;
-                }
+            Event::ThemeChanged(_) if self.kind == EventKind::ThemeChanged => {
+                emitted_msg = (self.handler)(state);
+                handled = EventResult::Handled;
             }
             _ => {}
         }
@@ -491,12 +492,11 @@ where
             hit_nodes,
             ..
         } = &event
+            && *pressed
+            && hit_nodes.contains(&self_node)
+            && !element.pressed_buttons.contains(button)
         {
-            if *pressed && hit_nodes.contains(&self_node) {
-                if !element.pressed_buttons.contains(button) {
-                    element.pressed_buttons.push(*button);
-                }
-            }
+            element.pressed_buttons.push(*button);
         }
 
         let (inner_res, inner_msg) =
@@ -509,10 +509,9 @@ where
                 button,
                 ..
             } = &event
+                && let Some(pos) = element.pressed_buttons.iter().position(|b| b == button)
             {
-                if let Some(pos) = element.pressed_buttons.iter().position(|b| b == button) {
-                    element.pressed_buttons.swap_remove(pos);
-                }
+                element.pressed_buttons.swap_remove(pos);
             }
             return (inner_res, inner_msg);
         }
@@ -533,10 +532,9 @@ where
                     button,
                     ..
                 } = &event
+                    && let Some(pos) = element.pressed_buttons.iter().position(|b| b == button)
                 {
-                    if let Some(pos) = element.pressed_buttons.iter().position(|b| b == button) {
-                        element.pressed_buttons.swap_remove(pos);
-                    }
+                    element.pressed_buttons.swap_remove(pos);
                 }
                 return (inner_res, inner_msg);
             }
@@ -1017,11 +1015,11 @@ where
         }
 
         let self_node = self.get_node(element);
-        if let Event::ThumbScroll { node, context } = event {
-            if node == self_node {
-                let msg = (self.handler)(state, context);
-                return (EventResult::Handled, msg);
-            }
+        if let Event::ThumbScroll { node, context } = event
+            && node == self_node
+        {
+            let msg = (self.handler)(state, context);
+            return (EventResult::Handled, msg);
         }
 
         (inner_res, None)
@@ -1217,11 +1215,11 @@ where
         }
 
         let self_node = self.get_node(element);
-        if let Event::Scroll { node, context } = event {
-            if node == self_node {
-                let msg = (self.handler)(state, context);
-                return (EventResult::Handled, msg);
-            }
+        if let Event::Scroll { node, context } = event
+            && node == self_node
+        {
+            let msg = (self.handler)(state, context);
+            return (EventResult::Handled, msg);
         }
 
         (inner_res, None)
@@ -1282,10 +1280,10 @@ where
             return (inner_res, inner_msg);
         }
 
-        if let Event::Tick { dt } = event {
-            if let Some(msg) = (self.handler)(state, dt) {
-                return (EventResult::Handled, Some(msg));
-            }
+        if let Event::Tick { dt } = event
+            && let Some(msg) = (self.handler)(state, dt)
+        {
+            return (EventResult::Handled, Some(msg));
         }
 
         (inner_res, None)
@@ -1346,10 +1344,10 @@ where
             return (inner_res, inner_msg);
         }
 
-        if let Event::ThemeChanged(theme) = event {
-            if let Some(msg) = (self.handler)(state, theme) {
-                return (EventResult::Handled, Some(msg));
-            }
+        if let Event::ThemeChanged(theme) = event
+            && let Some(msg) = (self.handler)(state, theme)
+        {
+            return (EventResult::Handled, Some(msg));
         }
 
         (inner_res, None)
@@ -1526,28 +1524,26 @@ where
                 delta_x,
                 delta_y,
                 ..
-            } => {
-                if element.is_dragging {
-                    let delta = if self.policy == crate::CursorGrabPolicy::Locked {
-                        (*delta_x, *delta_y)
-                    } else {
-                        (*x - element.last_pos.0, *y - element.last_pos.1)
-                    };
-                    element.last_pos = (*x, *y);
-                    element.total_delta.0 += delta.0;
-                    element.total_delta.1 += delta.1;
+            } if element.is_dragging => {
+                let delta = if self.policy == crate::CursorGrabPolicy::Locked {
+                    (*delta_x, *delta_y)
+                } else {
+                    (*x - element.last_pos.0, *y - element.last_pos.1)
+                };
+                element.last_pos = (*x, *y);
+                element.total_delta.0 += delta.0;
+                element.total_delta.1 += delta.1;
 
-                    let drag_ctx = DragContext {
-                        phase: DragPhase::Move,
-                        start_pos: element.start_pos,
-                        current_pos: (*x, *y),
-                        delta,
-                        total_delta: element.total_delta,
-                        modifiers: ctx.modifiers,
-                    };
-                    emitted_msg = (self.handler)(state, drag_ctx);
-                    handled = EventResult::Handled;
-                }
+                let drag_ctx = DragContext {
+                    phase: DragPhase::Move,
+                    start_pos: element.start_pos,
+                    current_pos: (*x, *y),
+                    delta,
+                    total_delta: element.total_delta,
+                    modifiers: ctx.modifiers,
+                };
+                emitted_msg = (self.handler)(state, drag_ctx);
+                handled = EventResult::Handled;
             }
             _ => {}
         }
@@ -2819,15 +2815,14 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         // On the first Tick after a layout pass, emit the resize message if dimensions changed.
-        if let Event::Tick { .. } = event {
-            if let Some(computed) = element.pending_computed.take() {
-                if let Some(msg) = (self.handler)(state, computed) {
-                    let _ = self
-                        .inner
-                        .handle_event(&mut element.inner_element, state, event, ctx);
-                    return (EventResult::Handled, Some(msg));
-                }
-            }
+        if let Event::Tick { .. } = event
+            && let Some(computed) = element.pending_computed.take()
+            && let Some(msg) = (self.handler)(state, computed)
+        {
+            let _ = self
+                .inner
+                .handle_event(&mut element.inner_element, state, event, ctx);
+            return (EventResult::Handled, Some(msg));
         }
         self.inner
             .handle_event(&mut element.inner_element, state, event, ctx)

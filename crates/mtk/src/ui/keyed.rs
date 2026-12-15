@@ -197,11 +197,11 @@ where
                     .view
                     .rebuild(&prev.items[i].view, ctx, &mut elements[i].1);
             }
-            for i in m..n {
-                let el = self.items[i].view.build(ctx);
-                let node = self.items[i].view.get_node(&el);
+            for item in &self.items[m..n] {
+                let el = item.view.build(ctx);
+                let node = item.view.get_node(&el);
                 parent.append(ctx, node);
-                elements.push((self.items[i].key.clone(), el));
+                elements.push((item.key.clone(), el));
             }
             return;
         }

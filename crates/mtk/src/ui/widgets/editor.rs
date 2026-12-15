@@ -348,13 +348,13 @@ impl Editor {
     /// Deletes the currently selected text.
     /// Returns `true` if text was actually deleted, or `false` if there was no selection.
     pub fn delete_selection(&mut self) -> bool {
-        if let Some((start, end)) = self.selection() {
-            if start != end {
-                self.text.replace_range(start..end, "");
-                self.cursor = start;
-                self.selection_anchor = None;
-                return true;
-            }
+        if let Some((start, end)) = self.selection()
+            && start != end
+        {
+            self.text.replace_range(start..end, "");
+            self.cursor = start;
+            self.selection_anchor = None;
+            return true;
         }
         self.selection_anchor = None;
         false
@@ -378,12 +378,12 @@ impl Editor {
             }
             self.step_left();
         } else {
-            if let Some((start, end)) = self.selection() {
-                if start != end {
-                    self.cursor = start;
-                    self.selection_anchor = None;
-                    return;
-                }
+            if let Some((start, end)) = self.selection()
+                && start != end
+            {
+                self.cursor = start;
+                self.selection_anchor = None;
+                return;
             }
             self.selection_anchor = None;
             self.step_left();
@@ -400,12 +400,12 @@ impl Editor {
             }
             self.step_right();
         } else {
-            if let Some((start, end)) = self.selection() {
-                if start != end {
-                    self.cursor = end;
-                    self.selection_anchor = None;
-                    return;
-                }
+            if let Some((start, end)) = self.selection()
+                && start != end
+            {
+                self.cursor = end;
+                self.selection_anchor = None;
+                return;
             }
             self.selection_anchor = None;
             self.step_right();
@@ -421,12 +421,12 @@ impl Editor {
             }
             self.step_word_left();
         } else {
-            if let Some((start, end)) = self.selection() {
-                if start != end {
-                    self.cursor = start;
-                    self.selection_anchor = None;
-                    return;
-                }
+            if let Some((start, end)) = self.selection()
+                && start != end
+            {
+                self.cursor = start;
+                self.selection_anchor = None;
+                return;
             }
             self.selection_anchor = None;
             self.step_word_left();
@@ -442,12 +442,12 @@ impl Editor {
             }
             self.step_word_right();
         } else {
-            if let Some((start, end)) = self.selection() {
-                if start != end {
-                    self.cursor = end;
-                    self.selection_anchor = None;
-                    return;
-                }
+            if let Some((start, end)) = self.selection()
+                && start != end
+            {
+                self.cursor = end;
+                self.selection_anchor = None;
+                return;
             }
             self.selection_anchor = None;
             self.step_word_right();
@@ -476,7 +476,7 @@ impl Editor {
         let mut skipped_any = false;
 
         // Skip trailing non-alphanumeric chars
-        while let Some(c) = chars.next() {
+        for c in chars.by_ref() {
             if c.is_alphanumeric() {
                 // Found alphanumeric, step back one to put it back conceptually
                 // though we just break and handle below

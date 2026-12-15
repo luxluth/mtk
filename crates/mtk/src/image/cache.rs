@@ -102,6 +102,12 @@ static GLOBAL_CACHE: OnceLock<ImageCache> = OnceLock::new();
 /// Default cache memory budget (256 Megabytes).
 pub const DEFAULT_MAX_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ImageCache {
     /// Returns the global shared `ImageCache` instance.
     pub fn global() -> &'static Self {
@@ -160,21 +166,19 @@ impl ImageCache {
         }
 
         // Fallback 2: If a cached version has EQUAL OR GREATER resolution in both dimensions, return it
-        if let Some((req_w, req_h)) = key.max_dim {
-            if let Some(best_key) = entries
+        if let Some((req_w, req_h)) = key.max_dim
+            && let Some(best_key) = entries
                 .iter()
                 .filter(|(k, entry)| {
                     k.path == key.path && entry.data.width >= req_w && entry.data.height >= req_h
                 })
                 .min_by_key(|(_, entry)| entry.data.width * entry.data.height)
                 .map(|(k, _)| k.clone())
-            {
-                if let Some(entry) = entries.get_mut(&best_key) {
-                    let access_id = self.access_counter.fetch_add(1, Ordering::Relaxed);
-                    entry.last_accessed = access_id;
-                    return Some(entry.data.clone());
-                }
-            }
+            && let Some(entry) = entries.get_mut(&best_key)
+        {
+            let access_id = self.access_counter.fetch_add(1, Ordering::Relaxed);
+            entry.last_accessed = access_id;
+            return Some(entry.data.clone());
         }
 
         None

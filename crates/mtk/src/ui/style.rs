@@ -320,28 +320,28 @@ impl<V> StyledView<V> {
         let inter = self.style.interaction.as_ref().unwrap();
         let mut target = self.style.clone();
 
-        if view_state.is_disabled {
-            if let Some(disabled) = &inter.disabled {
-                target = target.merge(disabled.clone());
-            }
+        if view_state.is_disabled
+            && let Some(disabled) = &inter.disabled
+        {
+            target = target.merge(disabled.clone());
         }
 
-        if view_state.is_focused {
-            if let Some(focus) = &inter.focus {
-                target = target.merge(focus.clone());
-            }
+        if view_state.is_focused
+            && let Some(focus) = &inter.focus
+        {
+            target = target.merge(focus.clone());
         }
 
-        if view_state.is_hovered {
-            if let Some(hover) = &inter.hover {
-                target = target.merge(hover.clone());
-            }
+        if view_state.is_hovered
+            && let Some(hover) = &inter.hover
+        {
+            target = target.merge(hover.clone());
         }
 
-        if view_state.is_active {
-            if let Some(active) = &inter.active {
-                target = target.merge(active.clone());
-            }
+        if view_state.is_active
+            && let Some(active) = &inter.active
+        {
+            target = target.merge(active.clone());
         }
 
         target
@@ -478,14 +478,10 @@ impl<V> StyledView<V> {
         // Apply text style
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
-            if active_style.base_text_style != TextStyle::default() {
-                if node.get_text_userdata::<TextRenderInfo>(ctx).is_none() {
-                    node.set_text_with_userdata(
-                        ctx,
-                        &text_owned,
-                        active_style.base_text_style.clone(),
-                    );
-                }
+            if active_style.base_text_style != TextStyle::default()
+                && node.get_text_userdata::<TextRenderInfo>(ctx).is_none()
+            {
+                node.set_text_with_userdata(ctx, &text_owned, active_style.base_text_style.clone());
             }
         }
 

@@ -145,30 +145,28 @@ impl<State, V: View<State>> View<State> for OsDraggable<State, V> {
             return (inner_res, inner_msg);
         }
 
-        if self.enabled {
-            if let Event::MouseInput {
+        if self.enabled
+            && let Event::MouseInput {
                 button: winit::event::MouseButton::Left,
                 pressed: true,
                 hit_nodes,
                 ..
             } = &event
-            {
-                if hit_nodes.contains(&self_node) {
-                    if self.double_click_maximize {
-                        let now = std::time::Instant::now();
-                        if let Some(prev) = element.last_click_instant {
-                            if now.duration_since(prev) < std::time::Duration::from_millis(350) {
-                                element.last_click_instant = None;
-                                ctx.toggle_maximize_window();
-                                return (EventResult::Handled, None);
-                            }
-                        }
-                        element.last_click_instant = Some(now);
-                    }
-                    let _ = ctx.drag_window();
+            && hit_nodes.contains(&self_node)
+        {
+            if self.double_click_maximize {
+                let now = std::time::Instant::now();
+                if let Some(prev) = element.last_click_instant
+                    && now.duration_since(prev) < std::time::Duration::from_millis(350)
+                {
+                    element.last_click_instant = None;
+                    ctx.toggle_maximize_window();
                     return (EventResult::Handled, None);
                 }
+                element.last_click_instant = Some(now);
             }
+            let _ = ctx.drag_window();
+            return (EventResult::Handled, None);
         }
 
         (inner_res, inner_msg)

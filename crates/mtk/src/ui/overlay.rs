@@ -635,12 +635,12 @@ where
                 update_overlay_geometry(self, ctx, element);
 
                 if !animating || progress >= 0.999 {
-                    if !element.is_entering {
-                        if let Some((node, mut el)) = element.outgoing_flyout.take() {
-                            self.flyout_view.teardown(ctx, &mut el);
-                            node.remove(ctx);
-                            ctx.destroy_node(node);
-                        }
+                    if !element.is_entering
+                        && let Some((node, mut el)) = element.outgoing_flyout.take()
+                    {
+                        self.flyout_view.teardown(ctx, &mut el);
+                        node.remove(ctx);
+                        ctx.destroy_node(node);
                     }
                 } else {
                     ctx.request_frame();
@@ -648,50 +648,47 @@ where
             }
         }
 
-        if self.close_on_escape && element.is_open {
-            if let Event::KeyboardInput {
+        if self.close_on_escape
+            && element.is_open
+            && let Event::KeyboardInput {
                 event: key_event, ..
             } = &event
-            {
-                if key_event.state.is_pressed() {
-                    let is_escape = matches!(
-                        key_event.logical_key.as_ref(),
-                        winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
-                    );
-                    if is_escape {
-                        if let Some(ref on_dismiss) = self.on_dismiss {
-                            return (EventResult::Handled, Some(on_dismiss()));
-                        }
-                    }
-                }
+            && key_event.state.is_pressed()
+        {
+            let is_escape = matches!(
+                key_event.logical_key.as_ref(),
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+            );
+            if is_escape && let Some(ref on_dismiss) = self.on_dismiss {
+                return (EventResult::Handled, Some(on_dismiss()));
             }
         }
 
-        if self.close_on_click_outside && element.is_open {
-            if let Event::MouseInput {
+        if self.close_on_click_outside
+            && element.is_open
+            && let Event::MouseInput {
                 pressed: true,
                 hit_nodes,
                 ..
             } = &event
+        {
+            let inside_anchor = hit_nodes.contains(&element.container_node)
+                || hit_nodes.contains(&element.anchor_node)
+                || hit_nodes
+                    .iter()
+                    .any(|n| n.is_descendant_of(ctx, element.anchor_node));
+
+            let inside_flyout = if let Some((node, _)) = element.flyout_element {
+                hit_nodes.contains(&node) || hit_nodes.iter().any(|n| n.is_descendant_of(ctx, node))
+            } else {
+                false
+            };
+
+            if !inside_anchor
+                && !inside_flyout
+                && let Some(ref on_dismiss) = self.on_dismiss
             {
-                let inside_anchor = hit_nodes.contains(&element.container_node)
-                    || hit_nodes.contains(&element.anchor_node)
-                    || hit_nodes
-                        .iter()
-                        .any(|n| n.is_descendant_of(ctx, element.anchor_node));
-
-                let inside_flyout = if let Some((node, _)) = element.flyout_element {
-                    hit_nodes.contains(&node)
-                        || hit_nodes.iter().any(|n| n.is_descendant_of(ctx, node))
-                } else {
-                    false
-                };
-
-                if !inside_anchor && !inside_flyout {
-                    if let Some(ref on_dismiss) = self.on_dismiss {
-                        return (EventResult::Handled, Some(on_dismiss()));
-                    }
-                }
+                return (EventResult::Handled, Some(on_dismiss()));
             }
         }
 

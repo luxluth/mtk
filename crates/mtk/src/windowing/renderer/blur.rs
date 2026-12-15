@@ -215,7 +215,7 @@ impl BlurPipeline {
             pass.set_pipeline(&self.downsample_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups((dst.width + 7) / 8, (dst.height + 7) / 8, 1);
+            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
         }
 
         // Pass 1: Level 0 (1/2) -> Level 1 (1/4)
@@ -257,7 +257,7 @@ impl BlurPipeline {
             pass.set_pipeline(&self.downsample_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups((dst.width + 7) / 8, (dst.height + 7) / 8, 1);
+            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
         }
 
         // Pass 2: Level 1 (1/4) -> Level 2 (1/8)
@@ -299,7 +299,7 @@ impl BlurPipeline {
             pass.set_pipeline(&self.downsample_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups((dst.width + 7) / 8, (dst.height + 7) / 8, 1);
+            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
         }
 
         // Pass 3: Level 2 (1/8) -> Level 1 (1/4) (Upsample)
@@ -341,7 +341,7 @@ impl BlurPipeline {
             pass.set_pipeline(&self.upsample_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups((dst.width + 7) / 8, (dst.height + 7) / 8, 1);
+            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
         }
 
         // Pass 4: Level 1 (1/4) -> Level 0 (1/2) (Upsample)
@@ -383,7 +383,7 @@ impl BlurPipeline {
             pass.set_pipeline(&self.upsample_pipeline);
             pass.set_bind_group(0, &bind_group, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups((dst.width + 7) / 8, (dst.height + 7) / 8, 1);
+            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
         }
 
         &self.pyramid[0].view

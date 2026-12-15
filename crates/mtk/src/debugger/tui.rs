@@ -97,10 +97,10 @@ impl TuiAppState {
     }
 
     fn update_snapshot(&mut self, snapshot: LayoutSnapshot) {
-        if self.selected_node_id.is_none() {
-            if let Some(root) = &snapshot.root {
-                self.selected_node_id = Some(root.id);
-            }
+        if self.selected_node_id.is_none()
+            && let Some(root) = &snapshot.root
+        {
+            self.selected_node_id = Some(root.id);
         }
         self.snapshot = Some(snapshot);
         self.rebuild_flat_tree();
@@ -108,32 +108,32 @@ impl TuiAppState {
 
     fn rebuild_flat_tree(&mut self) {
         self.flat_items.clear();
-        if let Some(snapshot) = &self.snapshot {
-            if let Some(root) = &snapshot.root {
-                let mut items = Vec::new();
-                flatten_node(root, 0, &self.collapsed_nodes, &mut items);
+        if let Some(snapshot) = &self.snapshot
+            && let Some(root) = &snapshot.root
+        {
+            let mut items = Vec::new();
+            flatten_node(root, 0, &self.collapsed_nodes, &mut items);
 
-                if !self.filter_query.is_empty() {
-                    let query = self.filter_query.to_lowercase();
-                    items.retain(|item| {
-                        item.name.to_lowercase().contains(&query)
-                            || item
-                                .text_preview
-                                .as_ref()
-                                .map(|t| t.to_lowercase().contains(&query))
-                                .unwrap_or(false)
-                    });
-                }
-
-                self.flat_items = items;
+            if !self.filter_query.is_empty() {
+                let query = self.filter_query.to_lowercase();
+                items.retain(|item| {
+                    item.name.to_lowercase().contains(&query)
+                        || item
+                            .text_preview
+                            .as_ref()
+                            .map(|t| t.to_lowercase().contains(&query))
+                            .unwrap_or(false)
+                });
             }
+
+            self.flat_items = items;
         }
 
         // Adjust selected index
-        if let Some(selected_id) = self.selected_node_id {
-            if let Some(idx) = self.flat_items.iter().position(|i| i.id == selected_id) {
-                self.selected_index = idx;
-            }
+        if let Some(selected_id) = self.selected_node_id
+            && let Some(idx) = self.flat_items.iter().position(|i| i.id == selected_id)
+        {
+            self.selected_index = idx;
         }
         if self.selected_index >= self.flat_items.len() && !self.flat_items.is_empty() {
             self.selected_index = self.flat_items.len() - 1;
@@ -171,15 +171,14 @@ impl TuiAppState {
     }
 
     fn copy_selected_location(&mut self) {
-        if self.selected_node_id.is_some() {
-            if let Some(node) = self.find_selected_node() {
-                if let Some(src) = &node.source {
-                    let loc_str = src.link();
-                    copy_to_terminal_clipboard(&loc_str);
-                    self.status_message = Some(format!("Copied location to clipboard: {loc_str}"));
-                    return;
-                }
-            }
+        if self.selected_node_id.is_some()
+            && let Some(node) = self.find_selected_node()
+            && let Some(src) = &node.source
+        {
+            let loc_str = src.link();
+            copy_to_terminal_clipboard(&loc_str);
+            self.status_message = Some(format!("Copied location to clipboard: {loc_str}"));
+            return;
         }
         self.status_message = Some("No source location available for selected node.".to_string());
     }
@@ -218,7 +217,7 @@ fn flatten_node(
     }
 }
 
-fn find_node_by_id<'a>(root: &'a NodeDebugInfo, id: u64) -> Option<&'a NodeDebugInfo> {
+fn find_node_by_id(root: &NodeDebugInfo, id: u64) -> Option<&NodeDebugInfo> {
     if root.id == id {
         return Some(root);
     }
@@ -348,7 +347,7 @@ fn run_tui_app(
                         MouseEventKind::Down(MouseButton::Left) => {
                             if mouse.column >= tree_area.left()
                                 && mouse.column < tree_area.right()
-                                && mouse.row >= tree_area.top() + 1
+                                && mouse.row > tree_area.top()
                                 && mouse.row < tree_area.bottom() - 1
                             {
                                 let click_row = (mouse.row - (tree_area.top() + 1)) as usize;
@@ -814,7 +813,7 @@ fn copy_to_terminal_clipboard(text: &str) {
     use std::io::Write;
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let bytes = text.as_bytes();
-    let mut b64 = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut b64 = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as usize;
         let b1 = if chunk.len() > 1 {

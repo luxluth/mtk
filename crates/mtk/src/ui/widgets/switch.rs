@@ -362,23 +362,22 @@ where
             });
         }
 
-        if self.label != prev.label
+        if (self.label != prev.label
             || self.style.label_style != prev.style.label_style
-            || self.disabled != prev.disabled
+            || self.disabled != prev.disabled)
+            && let (Some(l_node), Some(text_str)) = (element.label_node, &self.label)
         {
-            if let (Some(l_node), Some(text_str)) = (element.label_node, &self.label) {
-                let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
-                    font_size: 14.0,
-                    font_weight: FontWeight::MEDIUM,
-                    vertical_alignment: VerticalAlignment::Center,
-                    color: rgb!(15, 23, 42),
-                    ..Default::default()
-                });
-                if self.disabled {
-                    text_style.color = rgb!(148, 163, 184);
-                }
-                l_node.set_text_with_userdata(ctx, text_str, text_style);
+            let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
+                font_size: 14.0,
+                font_weight: FontWeight::MEDIUM,
+                vertical_alignment: VerticalAlignment::Center,
+                color: rgb!(15, 23, 42),
+                ..Default::default()
+            });
+            if self.disabled {
+                text_style.color = rgb!(148, 163, 184);
             }
+            l_node.set_text_with_userdata(ctx, text_str, text_style);
         }
 
         if self.is_on != prev.is_on || self.disabled != prev.disabled || self.label != prev.label {

@@ -326,58 +326,58 @@ where
         event: Event,
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
-        if let Event::Tick { .. } = event {
-            if element.outgoing.is_some() {
-                let now = element.anim_start.elapsed().as_secs_f64() * 1000.0;
-                element.anim_progress.tick(now);
-                let progress = element.anim_progress.get();
-                let animating = element.anim_progress.is_animating();
+        if let Event::Tick { .. } = event
+            && element.outgoing.is_some()
+        {
+            let now = element.anim_start.elapsed().as_secs_f64() * 1000.0;
+            element.anim_progress.tick(now);
+            let progress = element.anim_progress.get();
+            let animating = element.anim_progress.is_animating();
 
-                let container_bounds = element.container_node.get_computed(ctx);
-                let (screen_w, screen_h) = container_bounds
-                    .map(|c| (c.w, c.h))
-                    .unwrap_or((800.0, 600.0));
-                let screen_w = screen_w.max(1.0);
-                let screen_h = screen_h.max(1.0);
+            let container_bounds = element.container_node.get_computed(ctx);
+            let (screen_w, screen_h) = container_bounds
+                .map(|c| (c.w, c.h))
+                .unwrap_or((800.0, 600.0));
+            let screen_w = screen_w.max(1.0);
+            let screen_h = screen_h.max(1.0);
 
-                if let Some((out_node, _)) = element.outgoing.as_ref() {
-                    apply_transition_step(
-                        ctx,
-                        &element.current_transition,
-                        progress,
-                        *out_node,
-                        element.current_node,
-                        screen_w,
-                        screen_h,
-                    );
-                }
-
-                // Animate active morph flights
-                apply_morph_step(
+            if let Some((out_node, _)) = element.outgoing.as_ref() {
+                apply_transition_step(
                     ctx,
-                    element.container_node,
-                    &mut element.active_morphs,
-                    Some(progress),
+                    &element.current_transition,
+                    progress,
+                    *out_node,
+                    element.current_node,
+                    screen_w,
+                    screen_h,
                 );
+            }
 
-                // If transition finished, clean up outgoing view and restore normal flow positioning
-                if !animating || progress >= 0.999 {
-                    settle_morphs(ctx, &mut element.active_morphs);
-                    if let Some((out_node, _)) = element.outgoing.take() {
-                        out_node.remove(ctx);
-                        ctx.destroy_node(out_node);
-                    }
-                    element.current_node.update_constraints(ctx, |c| {
-                        c.positioning = element.current_orig_positioning;
-                        c.z_index = element.current_orig_z_index;
-                    });
-                    element.current_node.update_effects(ctx, |eff| {
-                        eff.opacity = 1.0;
-                        eff.scale = 1.0;
-                    });
-                } else {
-                    ctx.request_frame();
+            // Animate active morph flights
+            apply_morph_step(
+                ctx,
+                element.container_node,
+                &mut element.active_morphs,
+                Some(progress),
+            );
+
+            // If transition finished, clean up outgoing view and restore normal flow positioning
+            if !animating || progress >= 0.999 {
+                settle_morphs(ctx, &mut element.active_morphs);
+                if let Some((out_node, _)) = element.outgoing.take() {
+                    out_node.remove(ctx);
+                    ctx.destroy_node(out_node);
                 }
+                element.current_node.update_constraints(ctx, |c| {
+                    c.positioning = element.current_orig_positioning;
+                    c.z_index = element.current_orig_z_index;
+                });
+                element.current_node.update_effects(ctx, |eff| {
+                    eff.opacity = 1.0;
+                    eff.scale = 1.0;
+                });
+            } else {
+                ctx.request_frame();
             }
         }
 

@@ -92,14 +92,14 @@ where
         ctx: &mut Context,
         element: &mut BoxedElement,
     ) {
-        if element.type_id == TypeId::of::<V>() && prev.view_type_id() == TypeId::of::<V>() {
-            if let Some(prev_concrete) = prev.as_any().downcast_ref::<V>() {
-                if let Some(concrete_el) = element.inner.downcast_mut::<V::Element>() {
-                    self.rebuild(prev_concrete, ctx, concrete_el);
-                    element.node = self.get_node(concrete_el);
-                    return;
-                }
-            }
+        if element.type_id == TypeId::of::<V>()
+            && prev.view_type_id() == TypeId::of::<V>()
+            && let Some(prev_concrete) = prev.as_any().downcast_ref::<V>()
+            && let Some(concrete_el) = element.inner.downcast_mut::<V::Element>()
+        {
+            self.rebuild(prev_concrete, ctx, concrete_el);
+            element.node = self.get_node(concrete_el);
+            return;
         }
 
         // View type changed: tear down previous element and construct new one
@@ -115,14 +115,14 @@ where
         parent: Node,
         next_sibling: Option<Node>,
     ) {
-        if element.type_id == TypeId::of::<V>() && prev.view_type_id() == TypeId::of::<V>() {
-            if let Some(prev_concrete) = prev.as_any().downcast_ref::<V>() {
-                if let Some(concrete_el) = element.inner.downcast_mut::<V::Element>() {
-                    self.rebuild_with_parent(prev_concrete, ctx, concrete_el, parent, next_sibling);
-                    element.node = self.get_node(concrete_el);
-                    return;
-                }
-            }
+        if element.type_id == TypeId::of::<V>()
+            && prev.view_type_id() == TypeId::of::<V>()
+            && let Some(prev_concrete) = prev.as_any().downcast_ref::<V>()
+            && let Some(concrete_el) = element.inner.downcast_mut::<V::Element>()
+        {
+            self.rebuild_with_parent(prev_concrete, ctx, concrete_el, parent, next_sibling);
+            element.node = self.get_node(concrete_el);
+            return;
         }
 
         // View type changed: detach old layout node, tear down, and attach new node

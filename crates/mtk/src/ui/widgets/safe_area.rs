@@ -108,12 +108,12 @@ impl<State, Child: View<State>> View<State> for SafeArea<Child> {
             c.padding = padding;
         });
 
-        if self.background != prev.background {
-            if let Some(bg) = &self.background {
-                element.0.update_effects(ctx, |e| {
-                    e.background = bg.clone();
-                });
-            }
+        if self.background != prev.background
+            && let Some(bg) = &self.background
+        {
+            element.0.update_effects(ctx, |e| {
+                e.background = bg.clone();
+            });
         }
 
         self.child.rebuild(&prev.child, ctx, &mut element.1);

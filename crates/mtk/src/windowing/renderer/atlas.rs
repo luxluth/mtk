@@ -145,7 +145,7 @@ impl Atlas {
             Content::SubpixelMask => {
                 // Convert subpixel to alpha by taking green
                 let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-                for chunk in rendered_glyph.data.chunks_exact(3) {
+                for chunk in rendered_glyph.data.as_chunks::<3>().0 {
                     rgba.push(255);
                     rgba.push(255);
                     rgba.push(255);

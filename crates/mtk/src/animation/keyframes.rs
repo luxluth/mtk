@@ -132,7 +132,7 @@ impl<T: Animatable> Keyframes<T> {
             Repeat::PingPong => {
                 let cycle_idx = raw_cycles.floor() as u64;
                 let fract = raw_cycles.fract();
-                let pingpong_t = if cycle_idx % 2 == 0 {
+                let pingpong_t = if cycle_idx.is_multiple_of(2) {
                     fract
                 } else {
                     1.0 - fract

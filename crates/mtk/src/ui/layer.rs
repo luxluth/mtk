@@ -324,13 +324,13 @@ where
                 }
             } else if !self.is_active {
                 // Instantly clear focus if focused node was inside this layer
-                if let Some(focused) = ctx.focused_node() {
-                    if focused.is_descendant_of(ctx, element.overlay_node) {
-                        if let Some(saved) = element.saved_focus {
-                            ctx.request_focus(saved);
-                        } else {
-                            ctx.clear_focus();
-                        }
+                if let Some(focused) = ctx.focused_node()
+                    && focused.is_descendant_of(ctx, element.overlay_node)
+                {
+                    if let Some(saved) = element.saved_focus {
+                        ctx.request_focus(saved);
+                    } else {
+                        ctx.clear_focus();
                     }
                 }
             }
@@ -508,13 +508,13 @@ where
 
                 // If finished dismissing (progress reached 0.0), unmount overlay node and restore focus
                 if !self.is_active && progress <= 0.001 && element.is_mounted {
-                    if let Some(focused) = ctx.focused_node() {
-                        if focused.is_descendant_of(ctx, element.overlay_node) {
-                            if let Some(saved) = element.saved_focus {
-                                ctx.request_focus(saved);
-                            } else {
-                                ctx.clear_focus();
-                            }
+                    if let Some(focused) = ctx.focused_node()
+                        && focused.is_descendant_of(ctx, element.overlay_node)
+                    {
+                        if let Some(saved) = element.saved_focus {
+                            ctx.request_focus(saved);
+                        } else {
+                            ctx.clear_focus();
                         }
                     }
 
@@ -534,24 +534,22 @@ where
 
         if self.is_active && element.is_mounted && is_active_layer {
             // Check for Escape key to dismiss
-            if self.close_on_escape {
-                if let Event::KeyboardInput { ref event, .. } = event {
-                    if event.state.is_pressed() && event.logical_key == Key::Named(NamedKey::Escape)
-                    {
-                        if let Some(ref dismiss_fn) = self.on_dismiss {
-                            if let Some(focused) = ctx.focused_node() {
-                                if focused.is_descendant_of(ctx, element.overlay_node) {
-                                    if let Some(saved) = element.saved_focus {
-                                        ctx.request_focus(saved);
-                                    } else {
-                                        ctx.clear_focus();
-                                    }
-                                }
-                            }
-                            return (EventResult::Handled, Some(dismiss_fn()));
-                        }
+            if self.close_on_escape
+                && let Event::KeyboardInput { ref event, .. } = event
+                && event.state.is_pressed()
+                && event.logical_key == Key::Named(NamedKey::Escape)
+                && let Some(ref dismiss_fn) = self.on_dismiss
+            {
+                if let Some(focused) = ctx.focused_node()
+                    && focused.is_descendant_of(ctx, element.overlay_node)
+                {
+                    if let Some(saved) = element.saved_focus {
+                        ctx.request_focus(saved);
+                    } else {
+                        ctx.clear_focus();
                     }
                 }
+                return (EventResult::Handled, Some(dismiss_fn()));
             }
 
             // Route directly to the active layer view
@@ -563,33 +561,33 @@ where
             }
 
             // Check for backdrop click
-            if self.close_on_backdrop {
-                if let Event::MouseInput {
+            if self.close_on_backdrop
+                && let Event::MouseInput {
                     pressed: true,
                     ref hit_nodes,
                     ..
                 } = event
-                {
-                    let layer_node = self.layer_view.get_node(&element.layer_el);
-                    let hit_layer = hit_nodes.contains(&layer_node);
-                    let hit_scrim = hit_nodes.contains(&element.scrim_node)
-                        || hit_nodes.contains(&element.overlay_node)
-                        || hit_nodes.contains(&element.content_wrapper_node);
+            {
+                let layer_node = self.layer_view.get_node(&element.layer_el);
+                let hit_layer = hit_nodes.contains(&layer_node);
+                let hit_scrim = hit_nodes.contains(&element.scrim_node)
+                    || hit_nodes.contains(&element.overlay_node)
+                    || hit_nodes.contains(&element.content_wrapper_node);
 
-                    if hit_scrim && !hit_layer {
-                        if let Some(ref dismiss_fn) = self.on_dismiss {
-                            if let Some(focused) = ctx.focused_node() {
-                                if focused.is_descendant_of(ctx, element.overlay_node) {
-                                    if let Some(saved) = element.saved_focus {
-                                        ctx.request_focus(saved);
-                                    } else {
-                                        ctx.clear_focus();
-                                    }
-                                }
-                            }
-                            return (EventResult::Handled, Some(dismiss_fn()));
+                if hit_scrim
+                    && !hit_layer
+                    && let Some(ref dismiss_fn) = self.on_dismiss
+                {
+                    if let Some(focused) = ctx.focused_node()
+                        && focused.is_descendant_of(ctx, element.overlay_node)
+                    {
+                        if let Some(saved) = element.saved_focus {
+                            ctx.request_focus(saved);
+                        } else {
+                            ctx.clear_focus();
                         }
                     }
+                    return (EventResult::Handled, Some(dismiss_fn()));
                 }
             }
 

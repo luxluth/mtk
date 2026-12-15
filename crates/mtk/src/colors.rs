@@ -616,7 +616,7 @@ impl Color {
     pub const fn Hex(hex: u32) -> Color {
         let r = ((hex >> (8 * 3)) & 0xFF) as u8;
         let g = ((hex >> (8 * 2)) & 0xFF) as u8;
-        let b = ((hex >> (8 * 1)) & 0xFF) as u8;
+        let b = ((hex >> 8) & 0xFF) as u8;
         let a = (hex & 0xFF) as u8;
 
         Color { r, g, b, a }
@@ -706,15 +706,10 @@ impl Color {
         if l > 1.0 {
             l /= 100.0;
         }
-        let r;
-        let g;
-        let b;
 
-        if s == 0.0 {
+        let (r, g, b) = if s == 0.0 {
             // Achromatic (Grey)
-            r = l;
-            g = l;
-            b = l;
+            (l, l, l)
         } else {
             let q = if l < 0.5 {
                 l * (1.0 + s)
@@ -726,10 +721,12 @@ impl Color {
             // Normalize Hue to 0.0 - 1.0
             let h_norm = h / 360.0;
 
-            r = hue_to_rgb(p, q, h_norm + 1.0 / 3.0);
-            g = hue_to_rgb(p, q, h_norm);
-            b = hue_to_rgb(p, q, h_norm - 1.0 / 3.0);
-        }
+            (
+                hue_to_rgb(p, q, h_norm + 1.0 / 3.0),
+                hue_to_rgb(p, q, h_norm),
+                hue_to_rgb(p, q, h_norm - 1.0 / 3.0),
+            )
+        };
 
         Self {
             r: (r * 255.0).round() as u8,
@@ -856,7 +853,7 @@ const fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
     if t < 2.0 / 3.0 {
         return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
     }
-    return p;
+    p
 }
 
 impl Default for Color {

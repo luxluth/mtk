@@ -22,10 +22,10 @@ struct ActivationGlue {
 impl ActivationHandler for ActivationGlue {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         let _ = self.tx.send(A11yEvent::InitialTreeRequested);
-        if let Ok(guard) = self.proxy.lock() {
-            if let Some(proxy) = guard.as_ref() {
-                proxy.wake_up();
-            }
+        if let Ok(guard) = self.proxy.lock()
+            && let Some(proxy) = guard.as_ref()
+        {
+            proxy.wake_up();
         }
         None
     }
@@ -39,10 +39,10 @@ struct ActionGlue {
 impl ActionHandler for ActionGlue {
     fn do_action(&mut self, request: ActionRequest) {
         let _ = self.tx.send(A11yEvent::ActionRequested(request));
-        if let Ok(guard) = self.proxy.lock() {
-            if let Some(proxy) = guard.as_ref() {
-                proxy.wake_up();
-            }
+        if let Ok(guard) = self.proxy.lock()
+            && let Some(proxy) = guard.as_ref()
+        {
+            proxy.wake_up();
         }
     }
 }
@@ -55,10 +55,10 @@ struct DeactivationGlue {
 impl DeactivationHandler for DeactivationGlue {
     fn deactivate_accessibility(&mut self) {
         let _ = self.tx.send(A11yEvent::AccessibilityDeactivated);
-        if let Ok(guard) = self.proxy.lock() {
-            if let Some(proxy) = guard.as_ref() {
-                proxy.wake_up();
-            }
+        if let Ok(guard) = self.proxy.lock()
+            && let Some(proxy) = guard.as_ref()
+        {
+            proxy.wake_up();
         }
     }
 }

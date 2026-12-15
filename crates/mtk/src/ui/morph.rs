@@ -331,129 +331,132 @@ pub fn apply_morph_step(
             let s_comp = flight.source_node.get_computed(ctx);
             let t_comp = flight.target_node.get_computed(ctx);
 
-            if let (Some(s), Some(t)) = (s_comp, t_comp) {
-                if s.w > 0.0 && s.h > 0.0 && t.w > 0.0 && t.h > 0.0 {
-                    let s_rel_x = s.x - container_bounds.x;
-                    let s_rel_y = s.y - container_bounds.y;
-                    let t_rel_x = t.x - container_bounds.x;
-                    let t_rel_y = t.y - container_bounds.y;
+            if let (Some(s), Some(t)) = (s_comp, t_comp)
+                && s.w > 0.0
+                && s.h > 0.0
+                && t.w > 0.0
+                && t.h > 0.0
+            {
+                let s_rel_x = s.x - container_bounds.x;
+                let s_rel_y = s.y - container_bounds.y;
+                let t_rel_x = t.x - container_bounds.x;
+                let t_rel_y = t.y - container_bounds.y;
 
-                    let s_rect = Rect::new(s_rel_x, s_rel_y, s.w, s.h);
-                    let t_rect = Rect::new(t_rel_x, t_rel_y, t.w, t.h);
-                    flight.source_rect = Some(s_rect);
-                    flight.target_rect = Some(t_rect);
+                let s_rect = Rect::new(s_rel_x, s_rel_y, s.w, s.h);
+                let t_rect = Rect::new(t_rel_x, t_rel_y, t.w, t.h);
+                flight.source_rect = Some(s_rect);
+                flight.target_rect = Some(t_rect);
 
-                    let s_eff = flight.source_node.get_effects(ctx).unwrap_or_default();
-                    let t_eff = flight.target_node.get_effects(ctx).unwrap_or_default();
-                    flight.source_effects = Some(s_eff.clone());
-                    flight.target_effects = Some(t_eff.clone());
+                let s_eff = flight.source_node.get_effects(ctx).unwrap_or_default();
+                let t_eff = flight.target_node.get_effects(ctx).unwrap_or_default();
+                flight.source_effects = Some(s_eff.clone());
+                flight.target_effects = Some(t_eff.clone());
 
-                    let s_ph = ctx.create_node();
-                    s_ph.update_constraints(ctx, |c| {
-                        c.width = Size::Fixed(s.w.round().max(1.0) as u32);
-                        c.height = Size::Fixed(s.h.round().max(1.0) as u32);
-                        c.flex_grow = 0.0;
-                        c.flex_shrink = 0.0;
-                    });
-                    if !s_ph.put_before(ctx, flight.source_node) {
-                        if let Some(parent) = flight.source_node.parent(ctx) {
-                            parent.append(ctx, s_ph);
-                        }
-                    }
-                    flight.source_placeholder = Some(s_ph);
-
-                    let t_ph = ctx.create_node();
-                    t_ph.update_constraints(ctx, |c| {
-                        c.width = Size::Fixed(t.w.round().max(1.0) as u32);
-                        c.height = Size::Fixed(t.h.round().max(1.0) as u32);
-                        c.flex_grow = 0.0;
-                        c.flex_shrink = 0.0;
-                    });
-                    if !t_ph.put_before(ctx, flight.target_node) {
-                        if let Some(parent) = flight.target_node.parent(ctx) {
-                            parent.append(ctx, t_ph);
-                        }
-                    }
-                    flight.target_placeholder = Some(t_ph);
-
-                    if flight.transition.morph_effects {
-                        ctx.morph_suppressed_nodes.insert(flight.source_node);
-                        ctx.morph_suppressed_nodes.insert(flight.target_node);
-
-                        let mut clear_s = s_eff.clone();
-                        clear_s.background = Color::transparent.into();
-                        clear_s.box_shadow = BoxShadow::default();
-                        clear_s.additional_shadows.clear();
-                        clear_s.border.color = Color::transparent;
-                        flight.source_node.set_effects(ctx, clear_s);
-
-                        let mut clear_t = t_eff.clone();
-                        clear_t.background = Color::transparent.into();
-                        clear_t.box_shadow = BoxShadow::default();
-                        clear_t.additional_shadows.clear();
-                        clear_t.border.color = Color::transparent;
-                        flight.target_node.set_effects(ctx, clear_t);
-                    }
-
-                    let shuttle = ctx.create_node();
-                    shuttle.update_constraints(ctx, |c| {
-                        c.positioning = PositionStrategy::Absolute {
-                            left: s_rect.x,
-                            top: s_rect.y,
-                            right: f32::NAN,
-                            bottom: f32::NAN,
-                        };
-                        c.width = Size::Fixed(s_rect.w.round().max(1.0) as u32);
-                        c.height = Size::Fixed(s_rect.h.round().max(1.0) as u32);
-                        c.overflow = Overflow::Visible;
-                        c.z_index = 100;
-                    });
-                    shuttle.set_effects(ctx, s_eff);
-                    container.append(ctx, shuttle);
-
-                    let source_box = ctx.create_node();
-                    source_box.update_constraints(ctx, |c| {
-                        c.positioning = PositionStrategy::Absolute {
-                            left: 0.0,
-                            top: 0.0,
-                            right: 0.0,
-                            bottom: 0.0,
-                        };
-                        c.width = Size::Percent(1.0);
-                        c.height = Size::Percent(1.0);
-                        c.justify_content = JustifyContent::Center;
-                        c.align_items = AlignItems::Center;
-                    });
-                    source_box.update_effects(ctx, |e| e.opacity = 1.0);
-
-                    let target_box = ctx.create_node();
-                    target_box.update_constraints(ctx, |c| {
-                        c.positioning = PositionStrategy::Absolute {
-                            left: 0.0,
-                            top: 0.0,
-                            right: 0.0,
-                            bottom: 0.0,
-                        };
-                        c.width = Size::Percent(1.0);
-                        c.height = Size::Percent(1.0);
-                        c.justify_content = JustifyContent::Center;
-                        c.align_items = AlignItems::Center;
-                    });
-                    target_box.update_effects(ctx, |e| e.opacity = 0.0);
-
-                    shuttle.append(ctx, source_box);
-                    shuttle.append(ctx, target_box);
-
-                    flight.source_node.remove(ctx);
-                    source_box.append(ctx, flight.source_node);
-
-                    flight.target_node.remove(ctx);
-                    target_box.append(ctx, flight.target_node);
-
-                    flight.shuttle_node = Some(shuttle);
-                    flight.shuttle_source_box = Some(source_box);
-                    flight.shuttle_target_box = Some(target_box);
+                let s_ph = ctx.create_node();
+                s_ph.update_constraints(ctx, |c| {
+                    c.width = Size::Fixed(s.w.round().max(1.0) as u32);
+                    c.height = Size::Fixed(s.h.round().max(1.0) as u32);
+                    c.flex_grow = 0.0;
+                    c.flex_shrink = 0.0;
+                });
+                if !s_ph.put_before(ctx, flight.source_node)
+                    && let Some(parent) = flight.source_node.parent(ctx)
+                {
+                    parent.append(ctx, s_ph);
                 }
+                flight.source_placeholder = Some(s_ph);
+
+                let t_ph = ctx.create_node();
+                t_ph.update_constraints(ctx, |c| {
+                    c.width = Size::Fixed(t.w.round().max(1.0) as u32);
+                    c.height = Size::Fixed(t.h.round().max(1.0) as u32);
+                    c.flex_grow = 0.0;
+                    c.flex_shrink = 0.0;
+                });
+                if !t_ph.put_before(ctx, flight.target_node)
+                    && let Some(parent) = flight.target_node.parent(ctx)
+                {
+                    parent.append(ctx, t_ph);
+                }
+                flight.target_placeholder = Some(t_ph);
+
+                if flight.transition.morph_effects {
+                    ctx.morph_suppressed_nodes.insert(flight.source_node);
+                    ctx.morph_suppressed_nodes.insert(flight.target_node);
+
+                    let mut clear_s = s_eff.clone();
+                    clear_s.background = Color::transparent.into();
+                    clear_s.box_shadow = BoxShadow::default();
+                    clear_s.additional_shadows.clear();
+                    clear_s.border.color = Color::transparent;
+                    flight.source_node.set_effects(ctx, clear_s);
+
+                    let mut clear_t = t_eff.clone();
+                    clear_t.background = Color::transparent.into();
+                    clear_t.box_shadow = BoxShadow::default();
+                    clear_t.additional_shadows.clear();
+                    clear_t.border.color = Color::transparent;
+                    flight.target_node.set_effects(ctx, clear_t);
+                }
+
+                let shuttle = ctx.create_node();
+                shuttle.update_constraints(ctx, |c| {
+                    c.positioning = PositionStrategy::Absolute {
+                        left: s_rect.x,
+                        top: s_rect.y,
+                        right: f32::NAN,
+                        bottom: f32::NAN,
+                    };
+                    c.width = Size::Fixed(s_rect.w.round().max(1.0) as u32);
+                    c.height = Size::Fixed(s_rect.h.round().max(1.0) as u32);
+                    c.overflow = Overflow::Visible;
+                    c.z_index = 100;
+                });
+                shuttle.set_effects(ctx, s_eff);
+                container.append(ctx, shuttle);
+
+                let source_box = ctx.create_node();
+                source_box.update_constraints(ctx, |c| {
+                    c.positioning = PositionStrategy::Absolute {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    };
+                    c.width = Size::Percent(1.0);
+                    c.height = Size::Percent(1.0);
+                    c.justify_content = JustifyContent::Center;
+                    c.align_items = AlignItems::Center;
+                });
+                source_box.update_effects(ctx, |e| e.opacity = 1.0);
+
+                let target_box = ctx.create_node();
+                target_box.update_constraints(ctx, |c| {
+                    c.positioning = PositionStrategy::Absolute {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                    };
+                    c.width = Size::Percent(1.0);
+                    c.height = Size::Percent(1.0);
+                    c.justify_content = JustifyContent::Center;
+                    c.align_items = AlignItems::Center;
+                });
+                target_box.update_effects(ctx, |e| e.opacity = 0.0);
+
+                shuttle.append(ctx, source_box);
+                shuttle.append(ctx, target_box);
+
+                flight.source_node.remove(ctx);
+                source_box.append(ctx, flight.source_node);
+
+                flight.target_node.remove(ctx);
+                target_box.append(ctx, flight.target_node);
+
+                flight.shuttle_node = Some(shuttle);
+                flight.shuttle_source_box = Some(source_box);
+                flight.shuttle_target_box = Some(target_box);
             }
         }
 
@@ -500,13 +503,12 @@ pub fn apply_morph_step(
                 c.height = Size::Fixed(curr_h.round().max(1.0) as u32);
             });
 
-            if flight.transition.morph_effects {
-                if let (Some(s_eff), Some(t_eff)) = (&flight.source_effects, &flight.target_effects)
-                {
-                    let mut interpolated = Effects::interpolate(s_eff, t_eff, p as f64);
-                    interpolated.opacity = 1.0;
-                    shuttle.set_effects(ctx, interpolated);
-                }
+            if flight.transition.morph_effects
+                && let (Some(s_eff), Some(t_eff)) = (&flight.source_effects, &flight.target_effects)
+            {
+                let mut interpolated = Effects::interpolate(s_eff, t_eff, p as f64);
+                interpolated.opacity = 1.0;
+                shuttle.set_effects(ctx, interpolated);
             }
 
             let fade_start = flight.transition.cross_fade_start;
@@ -538,10 +540,10 @@ pub fn settle_morphs(ctx: &mut Context, morphs: &mut Vec<ActiveMorphFlight>) {
         ctx.morph_suppressed_nodes.remove(&flight.target_node);
 
         if let Some(t_ph) = flight.target_placeholder {
-            if !flight.target_node.put_before(ctx, t_ph) {
-                if let Some(parent) = t_ph.parent(ctx) {
-                    parent.append(ctx, flight.target_node);
-                }
+            if !flight.target_node.put_before(ctx, t_ph)
+                && let Some(parent) = t_ph.parent(ctx)
+            {
+                parent.append(ctx, flight.target_node);
             }
             t_ph.remove(ctx);
             ctx.destroy_node(t_ph);
@@ -656,10 +658,9 @@ impl<V> MorphScope<V> {
         if new_inner.is_valid()
             && (new_inner != prev_inner
                 || !element.container_node.children(ctx).contains(&new_inner))
+            && !element.container_node.children(ctx).contains(&new_inner)
         {
-            if !element.container_node.children(ctx).contains(&new_inner) {
-                element.container_node.append(ctx, new_inner);
-            }
+            element.container_node.append(ctx, new_inner);
         }
 
         let candidate_pairs: Vec<(MorphId, Vec<Node>)> = ctx
@@ -838,18 +839,16 @@ impl<State, V: View<State>> View<State> for MorphScope<V> {
             .view
             .handle_event(&mut element.inner_el, state, event, ctx);
 
-        if is_tick {
-            if !element.active_morphs.is_empty() {
-                apply_morph_step(
-                    ctx,
-                    element.container_node,
-                    &mut element.active_morphs,
-                    None,
-                );
-                let still_animating = settle_finished_morphs(ctx, &mut element.active_morphs);
-                if still_animating || !element.active_morphs.is_empty() {
-                    ctx.request_frame();
-                }
+        if is_tick && !element.active_morphs.is_empty() {
+            apply_morph_step(
+                ctx,
+                element.container_node,
+                &mut element.active_morphs,
+                None,
+            );
+            let still_animating = settle_finished_morphs(ctx, &mut element.active_morphs);
+            if still_animating || !element.active_morphs.is_empty() {
+                ctx.request_frame();
             }
         }
 

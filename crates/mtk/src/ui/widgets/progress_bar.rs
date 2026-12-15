@@ -148,32 +148,32 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
         event: Event,
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
-        if let Event::Tick { .. } = event {
-            if self.indeterminate {
-                let now = element.anim_start.elapsed().as_secs_f64() * 1000.0;
-                let cycle = ((now / 1500.0) % 1.0) as f32;
-                let track_w = element
-                    .track_node
-                    .get_computed(ctx)
-                    .map(|c| c.w)
-                    .unwrap_or(240.0);
-                let bar_w = (track_w * 0.3).max(30.0);
-                let max_travel = (track_w - bar_w).max(0.0);
-                let t = (cycle * std::f32::consts::PI).sin();
-                let cur_x = t * max_travel;
+        if let Event::Tick { .. } = event
+            && self.indeterminate
+        {
+            let now = element.anim_start.elapsed().as_secs_f64() * 1000.0;
+            let cycle = ((now / 1500.0) % 1.0) as f32;
+            let track_w = element
+                .track_node
+                .get_computed(ctx)
+                .map(|c| c.w)
+                .unwrap_or(240.0);
+            let bar_w = (track_w * 0.3).max(30.0);
+            let max_travel = (track_w - bar_w).max(0.0);
+            let t = (cycle * std::f32::consts::PI).sin();
+            let cur_x = t * max_travel;
 
-                element.fill_node.update_constraints(ctx, |c| {
-                    c.positioning = PositionStrategy::Absolute {
-                        top: 0.0,
-                        left: cur_x,
-                        bottom: 0.0,
-                        right: f32::NAN,
-                    };
-                    c.width = Size::Fixed(bar_w as u32);
-                });
-                ctx.request_frame();
-                return (EventResult::Handled, None);
-            }
+            element.fill_node.update_constraints(ctx, |c| {
+                c.positioning = PositionStrategy::Absolute {
+                    top: 0.0,
+                    left: cur_x,
+                    bottom: 0.0,
+                    right: f32::NAN,
+                };
+                c.width = Size::Fixed(bar_w as u32);
+            });
+            ctx.request_frame();
+            return (EventResult::Handled, None);
         }
 
         (EventResult::Ignored, None)

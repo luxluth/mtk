@@ -426,9 +426,9 @@ where
             self[i].rebuild(&prev[i], ctx, &mut elements[i]);
         }
 
-        for i in min_len..self.len() {
-            let el = self[i].build(ctx);
-            parent.append(ctx, self[i].get_node(&el));
+        for view in &self[min_len..] {
+            let el = view.build(ctx);
+            parent.append(ctx, view.get_node(&el));
             elements.push(el);
         }
 

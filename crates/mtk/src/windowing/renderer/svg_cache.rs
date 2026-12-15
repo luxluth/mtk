@@ -88,8 +88,7 @@ impl SvgRasterPool {
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
-            .min(4)
-            .max(1);
+            .clamp(1, 4);
 
         let shared = Arc::new((
             Mutex::new(SvgPoolShared {

@@ -362,7 +362,7 @@ fn main() {
                     ))
                     .style(Style::new().gap(4.0)),
                     row((
-                        text(&format!("Global Pulses: {}", state.global_burst_count)).style(
+                        text(format!("Global Pulses: {}", state.global_burst_count)).style(
                             Style::new().apply(|s| badge_pill(s, rgb!(254, 226, 226), rgb!(220, 38, 38))),
                         ),
                         button("Reset All [Esc]").on_click(Message::ResetAll),
@@ -429,7 +429,7 @@ fn main() {
                                 ))
                                 .style(Style::new().width(Size::Fill).justify_content(JustifyContent::SpaceBetween)),
 
-                                text(&format!("Offset: ({:.0}, {:.0}) px", state.node_pos.0, state.node_pos.1))
+                                text(format!("Offset: ({:.0}, {:.0}) px", state.node_pos.0, state.node_pos.1))
                                     .style(
                                         Style::new().set_text_style(TextStyle {
                                             font_size: 11.0,
@@ -570,7 +570,7 @@ fn main() {
 
                             // Dial Telemetry Readout
                             column((
-                                text(&format!("CUTOFF: {:.0} Hz", cutoff_hz)).style(
+                                text(format!("CUTOFF: {:.0} Hz", cutoff_hz)).style(
                                     Style::new().set_text_style(TextStyle {
                                         font_size: 16.0,
                                         color: rgb!(180, 83, 9),
@@ -578,7 +578,7 @@ fn main() {
                                         ..Default::default()
                                     }),
                                 ),
-                                text(&format!("Rotation: {:.1}°", angle_deg)).style(
+                                text(format!("Rotation: {:.1}°", angle_deg)).style(
                                     Style::new().set_text_style(TextStyle {
                                         font_size: 12.0,
                                         color: rgb!(71, 85, 105),
@@ -637,7 +637,7 @@ fn main() {
                                     ..Default::default()
                                 }),
                             ),
-                            text(&format!("Bounces: {}", state.puck_bounces)).style(
+                            text(format!("Bounces: {}", state.puck_bounces)).style(
                                 Style::new().apply(|s| badge_pill(s, rgb!(254, 226, 226), rgb!(220, 38, 38))),
                             ),
                         ))
@@ -680,7 +680,7 @@ fn main() {
 
                             // Bottom Telemetry Bar inside arena
                             row((
-                                text(&format!("Velocity: {:.0} px/s", speed)).style(
+                                text(format!("Velocity: {:.0} px/s", speed)).style(
                                     Style::new().set_text_style(TextStyle {
                                         font_size: 11.0,
                                         color: rgb!(71, 85, 105),
@@ -688,7 +688,7 @@ fn main() {
                                         ..Default::default()
                                     }),
                                 ),
-                                text(&format!("Vx: {:.0}, Vy: {:.0}", state.puck_vel.0, state.puck_vel.1)).style(
+                                text(format!("Vx: {:.0}, Vy: {:.0}", state.puck_vel.0, state.puck_vel.1)).style(
                                     Style::new().set_text_style(TextStyle {
                                         font_size: 11.0,
                                         color: rgb!(100, 116, 139),
@@ -772,10 +772,10 @@ fn main() {
 
                             // Telemetry HUD
                             row((
-                                text(&format!("Key: {}", state.last_key)).style(
+                                text(format!("Key: {}", state.last_key)).style(
                                     Style::new().apply(|s| badge_pill(s, rgb!(241, 245, 249), rgb!(51, 65, 85))),
                                 ),
-                                text(&format!("Drone: ({:.0}, {:.0})", state.drone_pos.0, state.drone_pos.1)).style(
+                                text(format!("Drone: ({:.0}, {:.0})", state.drone_pos.0, state.drone_pos.1)).style(
                                     Style::new().apply(|s| badge_pill(s, rgb!(224, 242, 254), rgb!(2, 132, 199))),
                                 ),
                             ))

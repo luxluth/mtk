@@ -138,12 +138,12 @@ impl ImageData {
             .map_err(|e| format!("Failed to read image file '{:?}': {e}", path.as_ref()))?;
         let full = Self::from_bytes(&bytes)?;
 
-        if let Some((max_w, max_h)) = max_dim {
-            if full.width > max_w || full.height > max_h {
-                let (w, h, pixels) =
-                    downscale_rgba8(full.width, full.height, &full.pixels, max_w, max_h);
-                return Self::from_rgba8(w, h, pixels);
-            }
+        if let Some((max_w, max_h)) = max_dim
+            && (full.width > max_w || full.height > max_h)
+        {
+            let (w, h, pixels) =
+                downscale_rgba8(full.width, full.height, &full.pixels, max_w, max_h);
+            return Self::from_rgba8(w, h, pixels);
         }
 
         Ok(full)
@@ -305,8 +305,17 @@ impl std::fmt::Debug for SvgData {
     }
 }
 
+impl std::str::FromStr for SvgData {
+    type Err = String;
+
+    fn from_str(svg_str: &str) -> Result<Self, Self::Err> {
+        Self::from_bytes(svg_str.as_bytes())
+    }
+}
+
 impl SvgData {
     /// Parses an SVG from a UTF-8 string.
+    #[allow(clippy::should_implement_trait)] // inherent for call sites without `FromStr` in scope
     pub fn from_str(svg_str: &str) -> Result<Self, String> {
         Self::from_bytes(svg_str.as_bytes())
     }
@@ -334,8 +343,10 @@ impl SvgData {
 
     /// Parses an SVG from byte slice with dynamic CSS styling.
     pub fn from_bytes_with_style(bytes: &[u8], style: &SvgStyle) -> Result<Self, String> {
-        let mut opt = resvg::usvg::Options::default();
-        opt.style_sheet = style.to_css();
+        let opt = resvg::usvg::Options {
+            style_sheet: style.to_css(),
+            ..Default::default()
+        };
         let mut data = Self::from_bytes_with_options(bytes, opt)?;
         data.style = style.clone();
         Ok(data)

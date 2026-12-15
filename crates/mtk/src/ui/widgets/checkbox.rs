@@ -368,23 +368,22 @@ where
             });
         }
 
-        if self.label != prev.label
+        if (self.label != prev.label
             || self.style.label_style != prev.style.label_style
-            || self.disabled != prev.disabled
+            || self.disabled != prev.disabled)
+            && let (Some(lbl_node), Some(new_label)) = (element.label_node, &self.label)
         {
-            if let (Some(lbl_node), Some(new_label)) = (element.label_node, &self.label) {
-                let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
-                    font_size: 14.0,
-                    vertical_alignment: VerticalAlignment::Center,
-                    color: rgb!(15, 23, 42),
-                    wrap: false,
-                    ..Default::default()
-                });
-                if self.disabled {
-                    text_style.color = rgb!(148, 163, 184);
-                }
-                lbl_node.set_text_with_userdata(ctx, new_label, text_style);
+            let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
+                font_size: 14.0,
+                vertical_alignment: VerticalAlignment::Center,
+                color: rgb!(15, 23, 42),
+                wrap: false,
+                ..Default::default()
+            });
+            if self.disabled {
+                text_style.color = rgb!(148, 163, 184);
             }
+            lbl_node.set_text_with_userdata(ctx, new_label, text_style);
         }
 
         if self.checked != prev.checked

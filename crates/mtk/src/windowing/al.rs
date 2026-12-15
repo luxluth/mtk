@@ -44,10 +44,10 @@ impl<Msg: 'static + Send> WindowHandle<Msg> {
     /// Sends a message from any thread to the UI event loop, triggering `update` and view diffing.
     pub fn send(&self, msg: Msg) -> Result<(), Msg> {
         self.tx.send(msg).map_err(|e| e.0)?;
-        if let Ok(guard) = self.proxy.lock() {
-            if let Some(proxy) = guard.as_ref() {
-                proxy.wake_up();
-            }
+        if let Ok(guard) = self.proxy.lock()
+            && let Some(proxy) = guard.as_ref()
+        {
+            proxy.wake_up();
         }
         Ok(())
     }
@@ -435,10 +435,9 @@ where
                 ref hit_nodes,
                 ..
             } = mtk_event
+                && let Some(prev_focused) = self.context.check_click_focus_blur(hit_nodes)
             {
-                if let Some(prev_focused) = self.context.check_click_focus_blur(hit_nodes) {
-                    focus_lost_event = Some(Event::FocusLost { node: prev_focused });
-                }
+                focus_lost_event = Some(Event::FocusLost { node: prev_focused });
             }
 
             let mut scroll_events: Vec<Event> = Vec::new();
@@ -520,10 +519,8 @@ where
                     }
                 }
 
-                if is_animating {
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
-                    }
+                if is_animating && let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
 
@@ -547,95 +544,87 @@ where
                             || constraints.overflow == crate::Overflow::Auto)
                             && constraints.scrollbar_visible
                             && sb_style.visibility != ScrollbarVisibility::Never
+                            && let Some(computed) = node.get_computed(&self.context)
                         {
-                            if let Some(computed) = node.get_computed(&self.context) {
-                                let content_h = node.compute_content_height(&self.context);
-                                let max_scroll_y = (content_h - computed.h).max(0.0);
-                                let hit_zone_w = (sb_style.width + sb_style.margin * 2.0).max(12.0);
-                                if max_scroll_y > 0.0 {
-                                    if x >= computed.x + computed.w - hit_zone_w
-                                        && x <= computed.x + computed.w
-                                    {
-                                        let cur_y = constraints.resolved_scroll_y(max_scroll_y);
-                                        self.drag_scroll_node = Some((*node, y, cur_y));
-                                        let padding_top =
-                                            constraints.padding.top + constraints.border.top;
-                                        let padding_bottom =
-                                            constraints.padding.bottom + constraints.border.bottom;
-                                        let track_h =
-                                            (computed.h - padding_top - padding_bottom).max(0.0);
-                                        let ratio = (computed.h / content_h).clamp(0.0, 1.0);
-                                        let thumb_h = (track_h * ratio)
-                                            .clamp(sb_style.min_thumb_len.min(track_h), track_h);
-                                        let scroll_pct = (cur_y / max_scroll_y).clamp(0.0, 1.0);
-                                        let thumb_x = computed.x + computed.w
-                                            - constraints.border.right
-                                            - sb_style.width
-                                            - sb_style.margin;
-                                        let thumb_y = computed.y
-                                            + padding_top
-                                            + scroll_pct * (track_h - thumb_h);
-                                        let thumb = Rect {
-                                            x: thumb_x,
-                                            y: thumb_y,
-                                            w: sb_style.width,
-                                            h: thumb_h,
-                                        };
-                                        thumb_scroll_event = Some(Event::ThumbScroll {
-                                            node: *node,
-                                            context: ThumbScrollContext {
-                                                thumb,
-                                                scroll_pct,
-                                                is_dragging: true,
-                                            },
-                                        });
-                                        break;
-                                    }
-                                }
+                            let content_h = node.compute_content_height(&self.context);
+                            let max_scroll_y = (content_h - computed.h).max(0.0);
+                            let hit_zone_w = (sb_style.width + sb_style.margin * 2.0).max(12.0);
+                            if max_scroll_y > 0.0
+                                && x >= computed.x + computed.w - hit_zone_w
+                                && x <= computed.x + computed.w
+                            {
+                                let cur_y = constraints.resolved_scroll_y(max_scroll_y);
+                                self.drag_scroll_node = Some((*node, y, cur_y));
+                                let padding_top = constraints.padding.top + constraints.border.top;
+                                let padding_bottom =
+                                    constraints.padding.bottom + constraints.border.bottom;
+                                let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
+                                let ratio = (computed.h / content_h).clamp(0.0, 1.0);
+                                let thumb_h = (track_h * ratio)
+                                    .clamp(sb_style.min_thumb_len.min(track_h), track_h);
+                                let scroll_pct = (cur_y / max_scroll_y).clamp(0.0, 1.0);
+                                let thumb_x = computed.x + computed.w
+                                    - constraints.border.right
+                                    - sb_style.width
+                                    - sb_style.margin;
+                                let thumb_y =
+                                    computed.y + padding_top + scroll_pct * (track_h - thumb_h);
+                                let thumb = Rect {
+                                    x: thumb_x,
+                                    y: thumb_y,
+                                    w: sb_style.width,
+                                    h: thumb_h,
+                                };
+                                thumb_scroll_event = Some(Event::ThumbScroll {
+                                    node: *node,
+                                    context: ThumbScrollContext {
+                                        thumb,
+                                        scroll_pct,
+                                        is_dragging: true,
+                                    },
+                                });
+                                break;
+                            }
 
-                                let content_w = computed.content_w.max(computed.w);
-                                let max_scroll_x = (content_w - computed.w).max(0.0);
-                                let hit_zone_h = (sb_style.width + sb_style.margin * 2.0).max(12.0);
-                                if max_scroll_x > 0.0 {
-                                    if y >= computed.y + computed.h - hit_zone_h
-                                        && y <= computed.y + computed.h
-                                    {
-                                        let cur_x = constraints.resolved_scroll_x(max_scroll_x);
-                                        self.drag_scroll_x_node = Some((*node, x, cur_x));
-                                        let padding_left =
-                                            constraints.padding.left + constraints.border.left;
-                                        let padding_right =
-                                            constraints.padding.right + constraints.border.right;
-                                        let track_w =
-                                            (computed.w - padding_left - padding_right).max(0.0);
-                                        let ratio = (computed.w / content_w).clamp(0.0, 1.0);
-                                        let thumb_w = (track_w * ratio)
-                                            .clamp(sb_style.min_thumb_len.min(track_w), track_w);
-                                        let scroll_pct = (cur_x / max_scroll_x).clamp(0.0, 1.0);
-                                        let thumb_x = computed.x
-                                            + padding_left
-                                            + scroll_pct * (track_w - thumb_w);
-                                        let thumb_y = computed.y + computed.h
-                                            - constraints.border.bottom
-                                            - sb_style.width
-                                            - sb_style.margin;
-                                        let thumb = Rect {
-                                            x: thumb_x,
-                                            y: thumb_y,
-                                            w: thumb_w,
-                                            h: sb_style.width,
-                                        };
-                                        thumb_scroll_event = Some(Event::ThumbScroll {
-                                            node: *node,
-                                            context: ThumbScrollContext {
-                                                thumb,
-                                                scroll_pct,
-                                                is_dragging: true,
-                                            },
-                                        });
-                                        break;
-                                    }
-                                }
+                            let content_w = computed.content_w.max(computed.w);
+                            let max_scroll_x = (content_w - computed.w).max(0.0);
+                            let hit_zone_h = (sb_style.width + sb_style.margin * 2.0).max(12.0);
+                            if max_scroll_x > 0.0
+                                && y >= computed.y + computed.h - hit_zone_h
+                                && y <= computed.y + computed.h
+                            {
+                                let cur_x = constraints.resolved_scroll_x(max_scroll_x);
+                                self.drag_scroll_x_node = Some((*node, x, cur_x));
+                                let padding_left =
+                                    constraints.padding.left + constraints.border.left;
+                                let padding_right =
+                                    constraints.padding.right + constraints.border.right;
+                                let track_w = (computed.w - padding_left - padding_right).max(0.0);
+                                let ratio = (computed.w / content_w).clamp(0.0, 1.0);
+                                let thumb_w = (track_w * ratio)
+                                    .clamp(sb_style.min_thumb_len.min(track_w), track_w);
+                                let scroll_pct = (cur_x / max_scroll_x).clamp(0.0, 1.0);
+                                let thumb_x =
+                                    computed.x + padding_left + scroll_pct * (track_w - thumb_w);
+                                let thumb_y = computed.y + computed.h
+                                    - constraints.border.bottom
+                                    - sb_style.width
+                                    - sb_style.margin;
+                                let thumb = Rect {
+                                    x: thumb_x,
+                                    y: thumb_y,
+                                    w: thumb_w,
+                                    h: sb_style.width,
+                                };
+                                thumb_scroll_event = Some(Event::ThumbScroll {
+                                    node: *node,
+                                    context: ThumbScrollContext {
+                                        thumb,
+                                        scroll_pct,
+                                        is_dragging: true,
+                                    },
+                                });
+                                break;
                             }
                         }
                     }
@@ -644,271 +633,256 @@ where
                         for node in hit_nodes.iter() {
                             let constraints =
                                 node.get_constraints(&self.context).unwrap_or_default();
-                            if constraints.overflow == crate::Overflow::Scroll
-                                || constraints.overflow == crate::Overflow::Auto
+                            if (constraints.overflow == crate::Overflow::Scroll
+                                || constraints.overflow == crate::Overflow::Auto)
+                                && let Some(computed) = node.get_computed(&self.context)
                             {
-                                if let Some(computed) = node.get_computed(&self.context) {
-                                    let content_h = node.compute_content_height(&self.context);
-                                    let max_scroll_y = (content_h - computed.h).max(0.0);
-                                    let content_w = computed.content_w.max(computed.w);
-                                    let max_scroll_x = (content_w - computed.w).max(0.0);
-                                    if max_scroll_y > 0.0 || max_scroll_x > 0.0 {
-                                        let cur_y = constraints.resolved_scroll_y(max_scroll_y);
-                                        let cur_x = constraints.resolved_scroll_x(max_scroll_x);
-                                        let mut tracker = crate::ui::KineticTracker::new(4.8);
-                                        tracker.on_press(x, y);
-                                        self.touch_content_drag = Some(TouchContentDrag {
-                                            node: *node,
-                                            start_pos: (x, y),
-                                            start_scroll: (cur_x, cur_y),
-                                            has_dragged: false,
-                                            tracker,
-                                        });
-                                        break;
-                                    }
+                                let content_h = node.compute_content_height(&self.context);
+                                let max_scroll_y = (content_h - computed.h).max(0.0);
+                                let content_w = computed.content_w.max(computed.w);
+                                let max_scroll_x = (content_w - computed.w).max(0.0);
+                                if max_scroll_y > 0.0 || max_scroll_x > 0.0 {
+                                    let cur_y = constraints.resolved_scroll_y(max_scroll_y);
+                                    let cur_x = constraints.resolved_scroll_x(max_scroll_x);
+                                    let mut tracker = crate::ui::KineticTracker::new(4.8);
+                                    tracker.on_press(x, y);
+                                    self.touch_content_drag = Some(TouchContentDrag {
+                                        node: *node,
+                                        start_pos: (x, y),
+                                        start_scroll: (cur_x, cur_y),
+                                        has_dragged: false,
+                                        tracker,
+                                    });
+                                    break;
                                 }
                             }
                         }
                     }
                 } else {
-                    if let Some(mut drag) = self.touch_content_drag.take() {
-                        if drag.has_dragged {
-                            was_content_drag = true;
-                            let (vx, vy) = drag.tracker.on_release();
-                            if vx.abs() > 30.0 || vy.abs() > 30.0 {
-                                let mut tracker = crate::ui::KineticTracker::new(4.8);
-                                tracker.set_velocity(-vx, -vy);
-                                self.scroll_trackers.insert(drag.node, tracker);
-                                self.scroll_tracker_sources
-                                    .insert(drag.node, ScrollSource::Kinetic);
-                                if let Some(window) = &self.window {
-                                    window.request_redraw();
-                                }
+                    if let Some(mut drag) = self.touch_content_drag.take()
+                        && drag.has_dragged
+                    {
+                        was_content_drag = true;
+                        let (vx, vy) = drag.tracker.on_release();
+                        if vx.abs() > 30.0 || vy.abs() > 30.0 {
+                            let mut tracker = crate::ui::KineticTracker::new(4.8);
+                            tracker.set_velocity(-vx, -vy);
+                            self.scroll_trackers.insert(drag.node, tracker);
+                            self.scroll_tracker_sources
+                                .insert(drag.node, ScrollSource::Kinetic);
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
                             }
                         }
                     }
-                    if let Some((node, _, _)) = self.drag_scroll_node.take() {
-                        if let Some(computed) = node.get_computed(&self.context) {
-                            let constraints =
-                                node.get_constraints(&self.context).unwrap_or_default();
-                            let content_h = node.compute_content_height(&self.context);
-                            let max_scroll_y = (content_h - computed.h).max(0.0);
-                            let sb_style =
-                                node.get_scrollbar_style(&self.context).unwrap_or_default();
-                            let padding_top = constraints.padding.top + constraints.border.top;
-                            let padding_bottom =
-                                constraints.padding.bottom + constraints.border.bottom;
-                            let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
-                            let ratio = (computed.h / content_h).clamp(0.0, 1.0);
-                            let thumb_h = (track_h * ratio)
-                                .clamp(sb_style.min_thumb_len.min(track_h), track_h);
-                            let cur_y = constraints.resolved_scroll_y(max_scroll_y);
-                            let scroll_pct = if max_scroll_y > 0.0 {
-                                (cur_y / max_scroll_y).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let thumb_x = computed.x + computed.w
-                                - constraints.border.right
-                                - sb_style.width
-                                - sb_style.margin;
-                            let thumb_y =
-                                computed.y + padding_top + scroll_pct * (track_h - thumb_h);
-                            let thumb = Rect {
-                                x: thumb_x,
-                                y: thumb_y,
-                                w: sb_style.width,
-                                h: thumb_h,
-                            };
-                            thumb_scroll_event = Some(Event::ThumbScroll {
-                                node,
-                                context: ThumbScrollContext {
-                                    thumb,
-                                    scroll_pct,
-                                    is_dragging: false,
-                                },
-                            });
-                        }
+                    if let Some((node, _, _)) = self.drag_scroll_node.take()
+                        && let Some(computed) = node.get_computed(&self.context)
+                    {
+                        let constraints = node.get_constraints(&self.context).unwrap_or_default();
+                        let content_h = node.compute_content_height(&self.context);
+                        let max_scroll_y = (content_h - computed.h).max(0.0);
+                        let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
+                        let padding_top = constraints.padding.top + constraints.border.top;
+                        let padding_bottom = constraints.padding.bottom + constraints.border.bottom;
+                        let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
+                        let ratio = (computed.h / content_h).clamp(0.0, 1.0);
+                        let thumb_h =
+                            (track_h * ratio).clamp(sb_style.min_thumb_len.min(track_h), track_h);
+                        let cur_y = constraints.resolved_scroll_y(max_scroll_y);
+                        let scroll_pct = if max_scroll_y > 0.0 {
+                            (cur_y / max_scroll_y).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let thumb_x = computed.x + computed.w
+                            - constraints.border.right
+                            - sb_style.width
+                            - sb_style.margin;
+                        let thumb_y = computed.y + padding_top + scroll_pct * (track_h - thumb_h);
+                        let thumb = Rect {
+                            x: thumb_x,
+                            y: thumb_y,
+                            w: sb_style.width,
+                            h: thumb_h,
+                        };
+                        thumb_scroll_event = Some(Event::ThumbScroll {
+                            node,
+                            context: ThumbScrollContext {
+                                thumb,
+                                scroll_pct,
+                                is_dragging: false,
+                            },
+                        });
                     }
-                    if let Some((node, _, _)) = self.drag_scroll_x_node.take() {
-                        if let Some(computed) = node.get_computed(&self.context) {
-                            let constraints =
-                                node.get_constraints(&self.context).unwrap_or_default();
-                            let content_w = computed.content_w.max(computed.w);
-                            let max_scroll_x = (content_w - computed.w).max(0.0);
-                            let sb_style =
-                                node.get_scrollbar_style(&self.context).unwrap_or_default();
-                            let padding_left = constraints.padding.left + constraints.border.left;
-                            let padding_right =
-                                constraints.padding.right + constraints.border.right;
-                            let track_w = (computed.w - padding_left - padding_right).max(0.0);
-                            let ratio = (computed.w / content_w).clamp(0.0, 1.0);
-                            let thumb_w = (track_w * ratio)
-                                .clamp(sb_style.min_thumb_len.min(track_w), track_w);
-                            let cur_x = constraints.resolved_scroll_x(max_scroll_x);
-                            let scroll_pct = if max_scroll_x > 0.0 {
-                                (cur_x / max_scroll_x).clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let thumb_x =
-                                computed.x + padding_left + scroll_pct * (track_w - thumb_w);
-                            let thumb_y = computed.y + computed.h
-                                - constraints.border.bottom
-                                - sb_style.width
-                                - sb_style.margin;
-                            let thumb = Rect {
-                                x: thumb_x,
-                                y: thumb_y,
-                                w: thumb_w,
-                                h: sb_style.width,
-                            };
-                            thumb_scroll_event = Some(Event::ThumbScroll {
-                                node,
-                                context: ThumbScrollContext {
-                                    thumb,
-                                    scroll_pct,
-                                    is_dragging: false,
-                                },
-                            });
-                        }
+                    if let Some((node, _, _)) = self.drag_scroll_x_node.take()
+                        && let Some(computed) = node.get_computed(&self.context)
+                    {
+                        let constraints = node.get_constraints(&self.context).unwrap_or_default();
+                        let content_w = computed.content_w.max(computed.w);
+                        let max_scroll_x = (content_w - computed.w).max(0.0);
+                        let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
+                        let padding_left = constraints.padding.left + constraints.border.left;
+                        let padding_right = constraints.padding.right + constraints.border.right;
+                        let track_w = (computed.w - padding_left - padding_right).max(0.0);
+                        let ratio = (computed.w / content_w).clamp(0.0, 1.0);
+                        let thumb_w =
+                            (track_w * ratio).clamp(sb_style.min_thumb_len.min(track_w), track_w);
+                        let cur_x = constraints.resolved_scroll_x(max_scroll_x);
+                        let scroll_pct = if max_scroll_x > 0.0 {
+                            (cur_x / max_scroll_x).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let thumb_x = computed.x + padding_left + scroll_pct * (track_w - thumb_w);
+                        let thumb_y = computed.y + computed.h
+                            - constraints.border.bottom
+                            - sb_style.width
+                            - sb_style.margin;
+                        let thumb = Rect {
+                            x: thumb_x,
+                            y: thumb_y,
+                            w: thumb_w,
+                            h: sb_style.width,
+                        };
+                        thumb_scroll_event = Some(Event::ThumbScroll {
+                            node,
+                            context: ThumbScrollContext {
+                                thumb,
+                                scroll_pct,
+                                is_dragging: false,
+                            },
+                        });
                     }
                 }
             }
 
             // C) Scrollbar thumb drag motion
             if let Event::CursorMoved { x, y, .. } = mtk_event {
-                if let Some((node, drag_start_y, drag_start_scroll_y)) = self.drag_scroll_node {
-                    if let Some(computed) = node.get_computed(&self.context) {
-                        let constraints = node.get_constraints(&self.context).unwrap_or_default();
-                        let content_h = node.compute_content_height(&self.context);
-                        let max_scroll_y = (content_h - computed.h).max(0.0);
-                        if max_scroll_y > 0.0 {
-                            let sb_style =
-                                node.get_scrollbar_style(&self.context).unwrap_or_default();
-                            let padding_top = constraints.padding.top + constraints.border.top;
-                            let padding_bottom =
-                                constraints.padding.bottom + constraints.border.bottom;
-                            let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
-                            let ratio = (computed.h / content_h).clamp(0.0, 1.0);
-                            let thumb_h = (track_h * ratio)
-                                .clamp(sb_style.min_thumb_len.min(track_h), track_h);
-                            let track_travel = (track_h - thumb_h).max(1.0);
-                            let delta_y = y - drag_start_y;
-                            let scroll_delta = (delta_y / track_travel) * max_scroll_y;
-                            let new_scroll_y =
-                                (drag_start_scroll_y + scroll_delta).clamp(0.0, max_scroll_y);
-                            let content_w = computed.content_w.max(computed.w);
-                            let max_scroll_x = (content_w - computed.w).max(0.0);
-                            let prev_x = constraints.resolved_scroll_x(max_scroll_x);
-                            let prev_y = constraints.resolved_scroll_y(max_scroll_y);
-                            node.update_constraints(&mut self.context, |c| {
-                                c.scroll.y = new_scroll_y;
-                            });
-                            self.scroll_trackers.remove(&node);
-                            self.scroll_tracker_sources.remove(&node);
-                            if let Some(window) = &self.window {
-                                window.request_redraw();
-                            }
-                            let scroll_pct = (new_scroll_y / max_scroll_y).clamp(0.0, 1.0);
-                            let thumb_x = computed.x + computed.w
-                                - constraints.border.right
-                                - sb_style.width
-                                - sb_style.margin;
-                            let thumb_y =
-                                computed.y + padding_top + scroll_pct * (track_h - thumb_h);
-                            let thumb = Rect {
-                                x: thumb_x,
-                                y: thumb_y,
-                                w: sb_style.width,
-                                h: thumb_h,
-                            };
-                            thumb_scroll_event = Some(Event::ThumbScroll {
+                if let Some((node, drag_start_y, drag_start_scroll_y)) = self.drag_scroll_node
+                    && let Some(computed) = node.get_computed(&self.context)
+                {
+                    let constraints = node.get_constraints(&self.context).unwrap_or_default();
+                    let content_h = node.compute_content_height(&self.context);
+                    let max_scroll_y = (content_h - computed.h).max(0.0);
+                    if max_scroll_y > 0.0 {
+                        let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
+                        let padding_top = constraints.padding.top + constraints.border.top;
+                        let padding_bottom = constraints.padding.bottom + constraints.border.bottom;
+                        let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
+                        let ratio = (computed.h / content_h).clamp(0.0, 1.0);
+                        let thumb_h =
+                            (track_h * ratio).clamp(sb_style.min_thumb_len.min(track_h), track_h);
+                        let track_travel = (track_h - thumb_h).max(1.0);
+                        let delta_y = y - drag_start_y;
+                        let scroll_delta = (delta_y / track_travel) * max_scroll_y;
+                        let new_scroll_y =
+                            (drag_start_scroll_y + scroll_delta).clamp(0.0, max_scroll_y);
+                        let content_w = computed.content_w.max(computed.w);
+                        let max_scroll_x = (content_w - computed.w).max(0.0);
+                        let prev_x = constraints.resolved_scroll_x(max_scroll_x);
+                        let prev_y = constraints.resolved_scroll_y(max_scroll_y);
+                        node.update_constraints(&mut self.context, |c| {
+                            c.scroll.y = new_scroll_y;
+                        });
+                        self.scroll_trackers.remove(&node);
+                        self.scroll_tracker_sources.remove(&node);
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        let scroll_pct = (new_scroll_y / max_scroll_y).clamp(0.0, 1.0);
+                        let thumb_x = computed.x + computed.w
+                            - constraints.border.right
+                            - sb_style.width
+                            - sb_style.margin;
+                        let thumb_y = computed.y + padding_top + scroll_pct * (track_h - thumb_h);
+                        let thumb = Rect {
+                            x: thumb_x,
+                            y: thumb_y,
+                            w: sb_style.width,
+                            h: thumb_h,
+                        };
+                        thumb_scroll_event = Some(Event::ThumbScroll {
+                            node,
+                            context: ThumbScrollContext {
+                                thumb,
+                                scroll_pct,
+                                is_dragging: true,
+                            },
+                        });
+                        if (new_scroll_y - prev_y).abs() > 0.001
+                            && let Some(context) = ScrollContext::from_node(
                                 node,
-                                context: ThumbScrollContext {
-                                    thumb,
-                                    scroll_pct,
-                                    is_dragging: true,
-                                },
-                            });
-                            if (new_scroll_y - prev_y).abs() > 0.001 {
-                                if let Some(context) = ScrollContext::from_node(
-                                    node,
-                                    &self.context,
-                                    prev_x,
-                                    prev_y,
-                                    ScrollSource::Thumb,
-                                ) {
-                                    scroll_events.push(Event::Scroll { node, context });
-                                }
-                            }
+                                &self.context,
+                                prev_x,
+                                prev_y,
+                                ScrollSource::Thumb,
+                            )
+                        {
+                            scroll_events.push(Event::Scroll { node, context });
                         }
                     }
                 }
-                if let Some((node, drag_start_x, drag_start_scroll_x)) = self.drag_scroll_x_node {
-                    if let Some(computed) = node.get_computed(&self.context) {
-                        let constraints = node.get_constraints(&self.context).unwrap_or_default();
-                        let content_w = computed.content_w.max(computed.w);
-                        let max_scroll_x = (content_w - computed.w).max(0.0);
-                        if max_scroll_x > 0.0 {
-                            let sb_style =
-                                node.get_scrollbar_style(&self.context).unwrap_or_default();
-                            let padding_left = constraints.padding.left + constraints.border.left;
-                            let padding_right =
-                                constraints.padding.right + constraints.border.right;
-                            let track_w = (computed.w - padding_left - padding_right).max(0.0);
-                            let ratio = (computed.w / content_w).clamp(0.0, 1.0);
-                            let thumb_w = (track_w * ratio)
-                                .clamp(sb_style.min_thumb_len.min(track_w), track_w);
-                            let track_travel = (track_w - thumb_w).max(1.0);
-                            let delta_x = x - drag_start_x;
-                            let scroll_delta = (delta_x / track_travel) * max_scroll_x;
-                            let new_scroll_x =
-                                (drag_start_scroll_x + scroll_delta).clamp(0.0, max_scroll_x);
-                            let content_h = node.compute_content_height(&self.context);
-                            let max_scroll_y = (content_h - computed.h).max(0.0);
-                            let prev_x = constraints.resolved_scroll_x(max_scroll_x);
-                            let prev_y = constraints.resolved_scroll_y(max_scroll_y);
-                            node.update_constraints(&mut self.context, |c| {
-                                c.scroll.x = new_scroll_x;
-                            });
-                            self.scroll_trackers.remove(&node);
-                            self.scroll_tracker_sources.remove(&node);
-                            if let Some(window) = &self.window {
-                                window.request_redraw();
-                            }
-                            let scroll_pct = (new_scroll_x / max_scroll_x).clamp(0.0, 1.0);
-                            let thumb_x =
-                                computed.x + padding_left + scroll_pct * (track_w - thumb_w);
-                            let thumb_y = computed.y + computed.h
-                                - constraints.border.bottom
-                                - sb_style.width
-                                - sb_style.margin;
-                            let thumb = Rect {
-                                x: thumb_x,
-                                y: thumb_y,
-                                w: thumb_w,
-                                h: sb_style.width,
-                            };
-                            thumb_scroll_event = Some(Event::ThumbScroll {
+                if let Some((node, drag_start_x, drag_start_scroll_x)) = self.drag_scroll_x_node
+                    && let Some(computed) = node.get_computed(&self.context)
+                {
+                    let constraints = node.get_constraints(&self.context).unwrap_or_default();
+                    let content_w = computed.content_w.max(computed.w);
+                    let max_scroll_x = (content_w - computed.w).max(0.0);
+                    if max_scroll_x > 0.0 {
+                        let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
+                        let padding_left = constraints.padding.left + constraints.border.left;
+                        let padding_right = constraints.padding.right + constraints.border.right;
+                        let track_w = (computed.w - padding_left - padding_right).max(0.0);
+                        let ratio = (computed.w / content_w).clamp(0.0, 1.0);
+                        let thumb_w =
+                            (track_w * ratio).clamp(sb_style.min_thumb_len.min(track_w), track_w);
+                        let track_travel = (track_w - thumb_w).max(1.0);
+                        let delta_x = x - drag_start_x;
+                        let scroll_delta = (delta_x / track_travel) * max_scroll_x;
+                        let new_scroll_x =
+                            (drag_start_scroll_x + scroll_delta).clamp(0.0, max_scroll_x);
+                        let content_h = node.compute_content_height(&self.context);
+                        let max_scroll_y = (content_h - computed.h).max(0.0);
+                        let prev_x = constraints.resolved_scroll_x(max_scroll_x);
+                        let prev_y = constraints.resolved_scroll_y(max_scroll_y);
+                        node.update_constraints(&mut self.context, |c| {
+                            c.scroll.x = new_scroll_x;
+                        });
+                        self.scroll_trackers.remove(&node);
+                        self.scroll_tracker_sources.remove(&node);
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
+                        let scroll_pct = (new_scroll_x / max_scroll_x).clamp(0.0, 1.0);
+                        let thumb_x = computed.x + padding_left + scroll_pct * (track_w - thumb_w);
+                        let thumb_y = computed.y + computed.h
+                            - constraints.border.bottom
+                            - sb_style.width
+                            - sb_style.margin;
+                        let thumb = Rect {
+                            x: thumb_x,
+                            y: thumb_y,
+                            w: thumb_w,
+                            h: sb_style.width,
+                        };
+                        thumb_scroll_event = Some(Event::ThumbScroll {
+                            node,
+                            context: ThumbScrollContext {
+                                thumb,
+                                scroll_pct,
+                                is_dragging: true,
+                            },
+                        });
+                        if (new_scroll_x - prev_x).abs() > 0.001
+                            && let Some(context) = ScrollContext::from_node(
                                 node,
-                                context: ThumbScrollContext {
-                                    thumb,
-                                    scroll_pct,
-                                    is_dragging: true,
-                                },
-                            });
-                            if (new_scroll_x - prev_x).abs() > 0.001 {
-                                if let Some(context) = ScrollContext::from_node(
-                                    node,
-                                    &self.context,
-                                    prev_x,
-                                    prev_y,
-                                    ScrollSource::Thumb,
-                                ) {
-                                    scroll_events.push(Event::Scroll { node, context });
-                                }
-                            }
+                                &self.context,
+                                prev_x,
+                                prev_y,
+                                ScrollSource::Thumb,
+                            )
+                        {
+                            scroll_events.push(Event::Scroll { node, context });
                         }
                     }
                 }
@@ -918,52 +892,52 @@ where
                     if !drag.has_dragged && (delta_x * delta_x + delta_y * delta_y) > 64.0 {
                         drag.has_dragged = true;
                     }
-                    if drag.has_dragged {
-                        if let Some(computed) = drag.node.get_computed(&self.context) {
-                            let constraints =
-                                drag.node.get_constraints(&self.context).unwrap_or_default();
-                            let content_h = drag.node.compute_content_height(&self.context);
-                            let max_scroll_y = (content_h - computed.h).max(0.0);
-                            let content_w = computed.content_w.max(computed.w);
-                            let max_scroll_x = (content_w - computed.w).max(0.0);
+                    if drag.has_dragged
+                        && let Some(computed) = drag.node.get_computed(&self.context)
+                    {
+                        let constraints =
+                            drag.node.get_constraints(&self.context).unwrap_or_default();
+                        let content_h = drag.node.compute_content_height(&self.context);
+                        let max_scroll_y = (content_h - computed.h).max(0.0);
+                        let content_w = computed.content_w.max(computed.w);
+                        let max_scroll_x = (content_w - computed.w).max(0.0);
 
-                            let cur_y = constraints.resolved_scroll_y(max_scroll_y);
-                            let cur_x = constraints.resolved_scroll_x(max_scroll_x);
+                        let cur_y = constraints.resolved_scroll_y(max_scroll_y);
+                        let cur_x = constraints.resolved_scroll_x(max_scroll_x);
 
-                            let new_scroll_y = if max_scroll_y > 0.0 {
-                                (drag.start_scroll.1 - delta_y).clamp(0.0, max_scroll_y)
-                            } else {
-                                0.0
-                            };
-                            let new_scroll_x = if max_scroll_x > 0.0 {
-                                (drag.start_scroll.0 - delta_x).clamp(0.0, max_scroll_x)
-                            } else {
-                                0.0
-                            };
+                        let new_scroll_y = if max_scroll_y > 0.0 {
+                            (drag.start_scroll.1 - delta_y).clamp(0.0, max_scroll_y)
+                        } else {
+                            0.0
+                        };
+                        let new_scroll_x = if max_scroll_x > 0.0 {
+                            (drag.start_scroll.0 - delta_x).clamp(0.0, max_scroll_x)
+                        } else {
+                            0.0
+                        };
 
-                            if (new_scroll_y - cur_y).abs() > 0.001
-                                || (new_scroll_x - cur_x).abs() > 0.001
-                            {
-                                drag.node.update_constraints(&mut self.context, |c| {
-                                    c.scroll.y = new_scroll_y;
-                                    c.scroll.x = new_scroll_x;
+                        if (new_scroll_y - cur_y).abs() > 0.001
+                            || (new_scroll_x - cur_x).abs() > 0.001
+                        {
+                            drag.node.update_constraints(&mut self.context, |c| {
+                                c.scroll.y = new_scroll_y;
+                                c.scroll.x = new_scroll_x;
+                            });
+                            drag.tracker.on_move(x, y);
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                            if let Some(context) = ScrollContext::from_node(
+                                drag.node,
+                                &self.context,
+                                cur_x,
+                                cur_y,
+                                ScrollSource::Touchpad,
+                            ) {
+                                scroll_events.push(Event::Scroll {
+                                    node: drag.node,
+                                    context,
                                 });
-                                drag.tracker.on_move(x, y);
-                                if let Some(window) = &self.window {
-                                    window.request_redraw();
-                                }
-                                if let Some(context) = ScrollContext::from_node(
-                                    drag.node,
-                                    &self.context,
-                                    cur_x,
-                                    cur_y,
-                                    ScrollSource::Touchpad,
-                                ) {
-                                    scroll_events.push(Event::Scroll {
-                                        node: drag.node,
-                                        context,
-                                    });
-                                }
                             }
                         }
                     }
@@ -1004,40 +978,38 @@ where
                 if let Event::KeyboardInput {
                     event: ref k_event, ..
                 } = mtk_event
+                    && k_event.state.is_pressed()
+                    && k_event.logical_key
+                        == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab)
                 {
-                    if k_event.state.is_pressed()
-                        && k_event.logical_key
-                            == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Tab)
+                    let prev_focus = self.context.focused_node();
+                    if self.context.modifiers.shift_key() {
+                        self.context.focus_prev();
+                    } else {
+                        self.context.focus_next();
+                    }
+                    if let Some(prev) = prev_focus
+                        && self.context.focused_node() != Some(prev)
                     {
-                        let prev_focus = self.context.focused_node();
-                        if self.context.modifiers.shift_key() {
-                            self.context.focus_prev();
-                        } else {
-                            self.context.focus_next();
+                        let (_tab_res, tab_msg) = view.handle_event(
+                            element,
+                            &self.state,
+                            Event::FocusLost { node: prev },
+                            &mut self.context,
+                        );
+                        if let Some(msg) = tab_msg {
+                            let cmd = update_fn(&mut self.state, msg);
+                            Self::execute_command_inner(
+                                &mut self.context,
+                                &self.msg_tx,
+                                &self.event_proxy,
+                                cmd,
+                            );
+                            state_changed = true;
                         }
-                        if let Some(prev) = prev_focus {
-                            if self.context.focused_node() != Some(prev) {
-                                let (_tab_res, tab_msg) = view.handle_event(
-                                    element,
-                                    &self.state,
-                                    Event::FocusLost { node: prev },
-                                    &mut self.context,
-                                );
-                                if let Some(msg) = tab_msg {
-                                    let cmd = update_fn(&mut self.state, msg);
-                                    Self::execute_command_inner(
-                                        &mut self.context,
-                                        &self.msg_tx,
-                                        &self.event_proxy,
-                                        cmd,
-                                    );
-                                    state_changed = true;
-                                }
-                            }
-                        }
-                        if let Some(window) = &self.window {
-                            window.request_redraw();
-                        }
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
                     }
                 }
 
@@ -1362,26 +1334,25 @@ where
                         }
                     }
 
-                    if !self.touch_scroll_states.is_empty() {
-                        if let Event::MouseWheel {
+                    if !self.touch_scroll_states.is_empty()
+                        && let Event::MouseWheel {
                             phase: winit::event::TouchPhase::Ended,
                             ..
                         } = mtk_event
-                        {
-                            let remaining: Vec<Node> =
-                                self.touch_scroll_states.keys().copied().collect();
-                            for node in remaining {
-                                if let Some(mut state) = self.touch_scroll_states.remove(&node) {
-                                    let (vx, vy) = state.tracker.on_release();
-                                    if vx.abs() > 30.0 || vy.abs() > 30.0 {
-                                        let mut tracker = crate::ui::KineticTracker::new(4.8);
-                                        tracker.set_velocity(vx, vy);
-                                        self.scroll_trackers.insert(node, tracker);
-                                        self.scroll_tracker_sources
-                                            .insert(node, ScrollSource::Kinetic);
-                                        if let Some(window) = &self.window {
-                                            window.request_redraw();
-                                        }
+                    {
+                        let remaining: Vec<Node> =
+                            self.touch_scroll_states.keys().copied().collect();
+                        for node in remaining {
+                            if let Some(mut state) = self.touch_scroll_states.remove(&node) {
+                                let (vx, vy) = state.tracker.on_release();
+                                if vx.abs() > 30.0 || vy.abs() > 30.0 {
+                                    let mut tracker = crate::ui::KineticTracker::new(4.8);
+                                    tracker.set_velocity(vx, vy);
+                                    self.scroll_trackers.insert(node, tracker);
+                                    self.scroll_tracker_sources
+                                        .insert(node, ScrollSource::Kinetic);
+                                    if let Some(window) = &self.window {
+                                        window.request_redraw();
                                     }
                                 }
                             }
@@ -1436,13 +1407,12 @@ where
                 self.view = Some(new_view);
             }
 
-            if let Some(window) = &self.window {
-                if state_changed
+            if let Some(window) = &self.window
+                && (state_changed
                     || (!is_tick && result == EventResult::Handled)
-                    || focus_lost_event.is_some()
-                {
-                    window.request_redraw();
-                }
+                    || focus_lost_event.is_some())
+            {
+                window.request_redraw();
             }
         }
     }
@@ -1535,11 +1505,8 @@ where
             let _ = event_loop.set_clipboard(send_data);
         }
 
-        if fetch_requested {
-            if let Ok(Some(id)) = event_loop.clipboard() {
-                let _ =
-                    event_loop.fetch_data_transfer(id, &winit::data_transfer::TypeHint::Plaintext);
-            }
+        if fetch_requested && let Ok(Some(id)) = event_loop.clipboard() {
+            let _ = event_loop.fetch_data_transfer(id, &winit::data_transfer::TypeHint::Plaintext);
         }
     }
 }
@@ -1716,10 +1683,10 @@ where
             }
         }
 
-        if self.debug_tx.is_some() {
-            if let Some(window) = &self.window {
-                window.request_redraw();
-            }
+        if self.debug_tx.is_some()
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
         }
     }
 
@@ -1729,22 +1696,21 @@ where
         _device_id: Option<winit::event::DeviceId>,
         event: DeviceEvent,
     ) {
-        if let DeviceEvent::PointerMotion { delta } = event {
-            if let Some(cap) = &self.context.captured_pointer {
-                if cap.policy == crate::CursorGrabPolicy::Locked {
-                    let dx = delta.0 as f32;
-                    let dy = delta.1 as f32;
-                    let hit_nodes = vec![cap.node];
-                    let mtk_event = Event::CursorMoved {
-                        x: self.cursor_pos.0,
-                        y: self.cursor_pos.1,
-                        delta_x: dx,
-                        delta_y: dy,
-                        hit_nodes,
-                    };
-                    self.dispatch_and_rebuild(mtk_event);
-                }
-            }
+        if let DeviceEvent::PointerMotion { delta } = event
+            && let Some(cap) = &self.context.captured_pointer
+            && cap.policy == crate::CursorGrabPolicy::Locked
+        {
+            let dx = delta.0 as f32;
+            let dy = delta.1 as f32;
+            let hit_nodes = vec![cap.node];
+            let mtk_event = Event::CursorMoved {
+                x: self.cursor_pos.0,
+                y: self.cursor_pos.1,
+                delta_x: dx,
+                delta_y: dy,
+                hit_nodes,
+            };
+            self.dispatch_and_rebuild(mtk_event);
         }
     }
 
@@ -1924,16 +1890,16 @@ where
                     .context
                     .captured_pointer
                     .as_ref()
-                    .map_or(false, |c| c.policy == crate::CursorGrabPolicy::Locked)
+                    .is_some_and(|c| c.policy == crate::CursorGrabPolicy::Locked)
                 {
                     return;
                 }
 
                 let mut hit_nodes = self.context.pick(x, y).to_vec();
-                if let Some(cap) = &self.context.captured_pointer {
-                    if !hit_nodes.contains(&cap.node) {
-                        hit_nodes.insert(0, cap.node);
-                    }
+                if let Some(cap) = &self.context.captured_pointer
+                    && !hit_nodes.contains(&cap.node)
+                {
+                    hit_nodes.insert(0, cap.node);
                 }
 
                 let hit_top = hit_nodes.first().copied();
@@ -1991,10 +1957,10 @@ where
                     .context
                     .pick(self.cursor_pos.0, self.cursor_pos.1)
                     .to_vec();
-                if let Some(cap) = &self.context.captured_pointer {
-                    if !hit_nodes.contains(&cap.node) {
-                        hit_nodes.insert(0, cap.node);
-                    }
+                if let Some(cap) = &self.context.captured_pointer
+                    && !hit_nodes.contains(&cap.node)
+                {
+                    hit_nodes.insert(0, cap.node);
                 }
 
                 if let ButtonSource::TabletTool { kind, data, .. } = &button {
@@ -2196,21 +2162,21 @@ where
 
                 if let Some(renderer) = &mut self.renderer {
                     let focused_caret = renderer.render(&self.context);
-                    if let Some(window) = &self.window {
-                        if let Some(caret) = focused_caret {
-                            let position = PhysicalPosition::new(
-                                (caret[0] * scale_factor) as u32,
-                                (caret[1] * scale_factor) as u32,
-                            );
-                            let size = PhysicalSize::new(
-                                (caret[2] * scale_factor) as u32,
-                                (caret[3] * scale_factor) as u32,
-                            );
-                            let _ = window.request_ime_update(ImeRequest::Update(
-                                ImeRequestData::default()
-                                    .with_cursor_area(position.into(), size.into()),
-                            ));
-                        }
+                    if let Some(window) = &self.window
+                        && let Some(caret) = focused_caret
+                    {
+                        let position = PhysicalPosition::new(
+                            (caret[0] * scale_factor) as u32,
+                            (caret[1] * scale_factor) as u32,
+                        );
+                        let size = PhysicalSize::new(
+                            (caret[2] * scale_factor) as u32,
+                            (caret[3] * scale_factor) as u32,
+                        );
+                        let _ = window.request_ime_update(ImeRequest::Update(
+                            ImeRequestData::default()
+                                .with_cursor_area(position.into(), size.into()),
+                        ));
                     }
                 }
 
