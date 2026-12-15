@@ -1159,6 +1159,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 [[package]]
 name = "dpi"
 version = "0.1.2"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 
 [[package]]
 name = "dyn-clone"
@@ -6838,6 +6839,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "cfg_aliases",
@@ -6863,6 +6865,7 @@ dependencies = [
 [[package]]
 name = "winit-android"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "android-activity",
  "bitflags 2.13.0",
@@ -6877,6 +6880,7 @@ dependencies = [
 [[package]]
 name = "winit-appkit"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "block2 0.6.2",
@@ -6898,6 +6902,7 @@ dependencies = [
 [[package]]
 name = "winit-common"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "block2 0.6.2",
  "dpi",
@@ -6915,6 +6920,7 @@ dependencies = [
 [[package]]
 name = "winit-core"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "cursor-icon",
@@ -6928,6 +6934,7 @@ dependencies = [
 [[package]]
 name = "winit-orbital"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "dpi",
@@ -6943,6 +6950,7 @@ dependencies = [
 [[package]]
 name = "winit-uikit"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "block2 0.6.2",
@@ -6962,6 +6970,7 @@ dependencies = [
 [[package]]
 name = "winit-wayland"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "calloop",
@@ -6988,6 +6997,7 @@ dependencies = [
 [[package]]
 name = "winit-web"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "atomic-waker",
  "bitflags 2.13.0",
@@ -7009,6 +7019,7 @@ dependencies = [
 [[package]]
 name = "winit-win32"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "cursor-icon",
@@ -7026,6 +7037,7 @@ dependencies = [
 [[package]]
 name = "winit-x11"
 version = "0.31.0-beta.5"
+source = "git+https://github.com/luxluth/winit?rev=8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78#8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78"
 dependencies = [
  "bitflags 2.13.0",
  "bytemuck",

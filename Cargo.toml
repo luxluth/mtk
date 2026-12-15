@@ -17,7 +17,7 @@ pollster = "1"
 resvg = "0.51.0"
 swash = "0.2.10"
 wgpu = "31.0.1"
-winit = { path = "/home/luxluth/Code/contrib/rust-windowing/winit/winit" }
+winit = { git = "https://github.com/luxluth/winit", rev = "8b0b57a0a6e09f703a4c62c313b1dd8bac69ca78" } # branch feat/tiled-event-wayland, upstream PR pending
 zune-image = "0.5"
 zune-core = "0.5"
 accesskit = "0.25.2"
