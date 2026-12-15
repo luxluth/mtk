@@ -1,6 +1,12 @@
-use accesskit::{
-    ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, Rect, TreeUpdate,
-};
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
+use accesskit::DeactivationHandler;
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, Rect, TreeUpdate};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use winit::event_loop::EventLoopProxy;
@@ -47,11 +53,26 @@ impl ActionHandler for ActionGlue {
     }
 }
 
+// Only the AT-SPI (unix) adapter reports deactivation.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 struct DeactivationGlue {
     tx: Sender<A11yEvent>,
     proxy: Arc<Mutex<Option<EventLoopProxy>>>,
 }
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+))]
 impl DeactivationHandler for DeactivationGlue {
     fn deactivate_accessibility(&mut self) {
         let _ = self.tx.send(A11yEvent::AccessibilityDeactivated);
