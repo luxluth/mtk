@@ -4,7 +4,8 @@ use std::borrow::Cow;
 
 pub use mtk_layout::{
     AbsoluteBuilder, AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap,
-    IntoPositionStrategy, JustifyContent, Overflow, PositionStrategy, Rect, Size, Vector2,
+    GridAutoFlow, GridPlacement, GridTemplate, GridTrack, IntoPositionStrategy, JustifyContent,
+    LayoutMode, Overflow, PositionStrategy, Rect, Size, Vector2,
 };
 
 use crate::animation::Curve;
@@ -436,6 +437,25 @@ impl StyleFlags {
     pub const UNCLIPPED: Self = Self(1 << 43);
     pub const BG_CLIP: Self = Self(1 << 44);
 
+    pub const LAYOUT_MODE: Self = Self(1 << 45);
+    pub const GRID_AUTO_FLOW: Self = Self(1 << 46);
+    pub const GRID_COLUMN: Self = Self(1 << 47);
+    pub const GRID_ROW: Self = Self(1 << 48);
+    pub const JUSTIFY_ITEMS: Self = Self(1 << 49);
+    pub const JUSTIFY_SELF: Self = Self(1 << 50);
+    pub const GRID_TEMPLATE_COLUMNS: Self = Self(1 << 51);
+    pub const GRID_TEMPLATE_ROWS: Self = Self(1 << 52);
+    pub const GRID_AUTO_COLUMNS: Self = Self(1 << 53);
+    pub const GRID_AUTO_ROWS: Self = Self(1 << 54);
+
+    /// All flags describing individual parts of a [`GridTemplate`].
+    pub const GRID_TEMPLATE_PARTS: Self = Self(
+        Self::GRID_TEMPLATE_COLUMNS.0
+            | Self::GRID_TEMPLATE_ROWS.0
+            | Self::GRID_AUTO_COLUMNS.0
+            | Self::GRID_AUTO_ROWS.0,
+    );
+
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
@@ -496,6 +516,7 @@ pub struct Style {
     pub base_effects: Effects,
     pub base_text_style: TextStyle,
     pub flex_direction: Option<FlexDirection>,
+    pub grid_template: Option<Box<GridTemplate>>,
     pub scrollbar: Option<Box<ScrollbarStyle>>,
     pub flags: StyleFlags,
     pub interaction: Option<Box<InteractiveStyles>>,
@@ -543,6 +564,33 @@ impl Style {
             self.flex_direction = Some(dir);
             self.base_constraints.flex_direction = dir;
         }
+        if let Some(gt) = other.grid_template {
+            if other.flags.0 & StyleFlags::GRID_TEMPLATE_PARTS.0 == 0 {
+                // Template assigned directly (no per-part flags): replace it wholesale.
+                self.grid_template = Some(gt);
+            } else {
+                // Only override the template parts `other` explicitly set.
+                let target = self.grid_template.get_or_insert_with(Default::default);
+                let GridTemplate {
+                    columns,
+                    rows,
+                    auto_columns,
+                    auto_rows,
+                } = *gt;
+                if other.flags.contains(StyleFlags::GRID_TEMPLATE_COLUMNS) {
+                    target.columns = columns;
+                }
+                if other.flags.contains(StyleFlags::GRID_TEMPLATE_ROWS) {
+                    target.rows = rows;
+                }
+                if other.flags.contains(StyleFlags::GRID_AUTO_COLUMNS) {
+                    target.auto_columns = auto_columns;
+                }
+                if other.flags.contains(StyleFlags::GRID_AUTO_ROWS) {
+                    target.auto_rows = auto_rows;
+                }
+            }
+        }
 
         if !other.flags.is_empty() {
             if other.flags.contains(StyleFlags::WIDTH) {
@@ -573,7 +621,8 @@ impl Style {
                 self.base_constraints.border = other.base_constraints.border;
             }
             if other.flags.contains(StyleFlags::GAP) {
-                self.base_constraints.gap = other.base_constraints.gap;
+                self.base_constraints.row_gap = other.base_constraints.row_gap;
+                self.base_constraints.column_gap = other.base_constraints.column_gap;
             }
             if other.flags.contains(StyleFlags::FLEX_GROW) {
                 self.base_constraints.flex_grow = other.base_constraints.flex_grow;
@@ -601,6 +650,24 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::ALIGN_SELF) {
                 self.base_constraints.align_self = other.base_constraints.align_self;
+            }
+            if other.flags.contains(StyleFlags::JUSTIFY_ITEMS) {
+                self.base_constraints.justify_items = other.base_constraints.justify_items;
+            }
+            if other.flags.contains(StyleFlags::JUSTIFY_SELF) {
+                self.base_constraints.justify_self = other.base_constraints.justify_self;
+            }
+            if other.flags.contains(StyleFlags::LAYOUT_MODE) {
+                self.base_constraints.layout_mode = other.base_constraints.layout_mode;
+            }
+            if other.flags.contains(StyleFlags::GRID_AUTO_FLOW) {
+                self.base_constraints.grid_auto_flow = other.base_constraints.grid_auto_flow;
+            }
+            if other.flags.contains(StyleFlags::GRID_COLUMN) {
+                self.base_constraints.grid_column = other.base_constraints.grid_column;
+            }
+            if other.flags.contains(StyleFlags::GRID_ROW) {
+                self.base_constraints.grid_row = other.base_constraints.grid_row;
             }
             if other.flags.contains(StyleFlags::OVERFLOW) {
                 self.base_constraints.overflow = other.base_constraints.overflow;
@@ -769,6 +836,7 @@ impl Style {
         });
 
         node.set_effects(ctx, self.base_effects.clone());
+        self.sync_grid_template(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -779,6 +847,18 @@ impl Style {
             {
                 node.set_text_with_userdata(ctx, &text_owned, self.base_text_style.clone());
             }
+        }
+    }
+
+    /// Makes the node's grid template match this style: sets it when the style has one,
+    /// removes a previously applied one when it does not. Only touches the layout engine
+    /// (and dirties the node) when the template actually changes.
+    pub(crate) fn sync_grid_template(&self, ctx: &mut crate::Context, node: crate::Node) {
+        let current = ctx.layout.get_grid(node.0);
+        match self.grid_template.as_deref() {
+            Some(gt) if current != Some(gt) => ctx.layout.set_grid(node.0, gt.clone()),
+            None if current.is_some() => ctx.layout.unset_grid(node.0),
+            _ => {}
         }
     }
 
@@ -1021,8 +1101,102 @@ impl Style {
     }
 
     pub fn gap(mut self, val: f32) -> Self {
-        self.base_constraints.gap = val;
+        self.base_constraints.set_gap(val);
         self.flags.insert(StyleFlags::GAP);
+        self
+    }
+
+    pub fn row_gap(mut self, val: f32) -> Self {
+        self.base_constraints.row_gap = val;
+        self.flags.insert(StyleFlags::GAP);
+        self
+    }
+
+    pub fn column_gap(mut self, val: f32) -> Self {
+        self.base_constraints.column_gap = val;
+        self.flags.insert(StyleFlags::GAP);
+        self
+    }
+
+    pub fn layout_mode(mut self, mode: LayoutMode) -> Self {
+        self.base_constraints.layout_mode = mode;
+        self.flags.insert(StyleFlags::LAYOUT_MODE);
+        self
+    }
+
+    pub fn grid(mut self) -> Self {
+        self.base_constraints.layout_mode = LayoutMode::Grid;
+        self.flags.insert(StyleFlags::LAYOUT_MODE);
+        self
+    }
+
+    pub fn grid_columns(mut self, tracks: impl Into<Vec<GridTrack>>) -> Self {
+        self.base_constraints.layout_mode = LayoutMode::Grid;
+        let gt = self
+            .grid_template
+            .get_or_insert_with(|| Box::new(GridTemplate::default()));
+        gt.columns = tracks.into();
+        self.flags.insert(StyleFlags::LAYOUT_MODE);
+        self.flags.insert(StyleFlags::GRID_TEMPLATE_COLUMNS);
+        self
+    }
+
+    pub fn grid_rows(mut self, tracks: impl Into<Vec<GridTrack>>) -> Self {
+        self.base_constraints.layout_mode = LayoutMode::Grid;
+        let gt = self
+            .grid_template
+            .get_or_insert_with(|| Box::new(GridTemplate::default()));
+        gt.rows = tracks.into();
+        self.flags.insert(StyleFlags::LAYOUT_MODE);
+        self.flags.insert(StyleFlags::GRID_TEMPLATE_ROWS);
+        self
+    }
+
+    pub fn grid_auto_columns(mut self, track: GridTrack) -> Self {
+        let gt = self
+            .grid_template
+            .get_or_insert_with(|| Box::new(GridTemplate::default()));
+        gt.auto_columns = track;
+        self.flags.insert(StyleFlags::GRID_AUTO_COLUMNS);
+        self
+    }
+
+    pub fn grid_auto_rows(mut self, track: GridTrack) -> Self {
+        let gt = self
+            .grid_template
+            .get_or_insert_with(|| Box::new(GridTemplate::default()));
+        gt.auto_rows = track;
+        self.flags.insert(StyleFlags::GRID_AUTO_ROWS);
+        self
+    }
+
+    pub fn grid_auto_flow(mut self, flow: GridAutoFlow) -> Self {
+        self.base_constraints.grid_auto_flow = flow;
+        self.flags.insert(StyleFlags::GRID_AUTO_FLOW);
+        self
+    }
+
+    pub fn grid_column(mut self, placement: GridPlacement) -> Self {
+        self.base_constraints.grid_column = placement;
+        self.flags.insert(StyleFlags::GRID_COLUMN);
+        self
+    }
+
+    pub fn grid_row(mut self, placement: GridPlacement) -> Self {
+        self.base_constraints.grid_row = placement;
+        self.flags.insert(StyleFlags::GRID_ROW);
+        self
+    }
+
+    pub fn justify_items(mut self, align: AlignItems) -> Self {
+        self.base_constraints.justify_items = align;
+        self.flags.insert(StyleFlags::JUSTIFY_ITEMS);
+        self
+    }
+
+    pub fn justify_self(mut self, align: AlignSelf) -> Self {
+        self.base_constraints.justify_self = align;
+        self.flags.insert(StyleFlags::JUSTIFY_SELF);
         self
     }
 
@@ -1424,7 +1598,7 @@ pub(crate) mod tests {
             c.height = Size::Fit;
             c.flex_direction = FlexDirection::Row;
             c.flex_wrap = FlexWrap::Wrap;
-            c.gap = 10.0;
+            c.set_gap(10.0);
         });
 
         let child1 = ctx.create_node();
@@ -1724,7 +1898,7 @@ pub(crate) mod tests {
         row.update_constraints(&mut ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fill;
-            c.gap = 10.0;
+            c.set_gap(10.0);
             c.flex_direction = FlexDirection::Row;
         });
         root.append(&mut ctx, row);
@@ -1956,5 +2130,82 @@ pub(crate) mod tests {
         // Flags is a compact 8-byte bitmask
         assert_eq!(size_of::<StyleFlags>(), 8);
         println!("Style size: {} bytes", size_of::<Style>());
+    }
+
+    #[test]
+    fn test_grid_template_merge_keeps_unset_parts() {
+        let base = Style::new()
+            .grid_columns(vec![GridTrack::Fr(1.0), GridTrack::Fr(2.0)])
+            .grid_rows(vec![GridTrack::Fixed(30.0)]);
+        let hover = Style::new().grid_auto_rows(GridTrack::Fixed(40.0));
+
+        let merged = base.merge(hover);
+        let gt = merged.grid_template.as_deref().unwrap();
+        assert_eq!(gt.columns, vec![GridTrack::Fr(1.0), GridTrack::Fr(2.0)]);
+        assert_eq!(gt.rows, vec![GridTrack::Fixed(30.0)]);
+        assert_eq!(gt.auto_rows, GridTrack::Fixed(40.0));
+        assert_eq!(gt.auto_columns, GridTrack::Auto);
+        assert_eq!(merged.base_constraints.layout_mode, LayoutMode::Grid);
+    }
+
+    #[test]
+    fn test_grid_template_merge_overrides_set_parts() {
+        let base = Style::new().grid_columns(vec![GridTrack::Fr(1.0)]);
+        let other = Style::new().grid_columns(vec![GridTrack::Fixed(10.0), GridTrack::Auto]);
+        let merged = base.merge(other);
+        assert_eq!(
+            merged.grid_template.as_deref().unwrap().columns,
+            vec![GridTrack::Fixed(10.0), GridTrack::Auto]
+        );
+    }
+
+    #[test]
+    fn test_grid_props_can_be_reset_to_default_by_merge() {
+        let base = Style::new()
+            .grid()
+            .grid_auto_flow(GridAutoFlow::Column)
+            .grid_column(GridPlacement::at_span(1, 2))
+            .grid_row(GridPlacement::at(3))
+            .justify_items(AlignItems::Center)
+            .justify_self(AlignSelf::End);
+        let reset = Style::new()
+            .layout_mode(LayoutMode::Flex)
+            .grid_auto_flow(GridAutoFlow::Row)
+            .grid_column(GridPlacement::auto())
+            .grid_row(GridPlacement::auto())
+            .justify_items(AlignItems::Start)
+            .justify_self(AlignSelf::Auto);
+
+        let c = base.merge(reset).base_constraints;
+        assert_eq!(c.layout_mode, LayoutMode::Flex);
+        assert_eq!(c.grid_auto_flow, GridAutoFlow::Row);
+        assert_eq!(c.grid_column, GridPlacement::auto());
+        assert_eq!(c.grid_row, GridPlacement::auto());
+        assert_eq!(c.justify_items, AlignItems::Start);
+        assert_eq!(c.justify_self, AlignSelf::Auto);
+    }
+
+    #[test]
+    fn test_apply_to_node_syncs_and_clears_grid_template() {
+        let mut ctx = crate::Context::new();
+        let node = ctx.create_node();
+
+        let grid_style = Style::new().grid_columns(vec![GridTrack::Fr(1.0), GridTrack::Fr(1.0)]);
+        grid_style.apply_to_node(&mut ctx, node);
+        assert_eq!(
+            ctx.layout.get_grid(node.0).map(|g| g.columns.len()),
+            Some(2)
+        );
+
+        // Re-applying an identical template must not dirty the node.
+        ctx.layout.root_attach(node.0);
+        ctx.layout
+            .compute_layout(100.0, 100.0, |_, _, _, _, _| Default::default());
+        assert!(!ctx.layout.is_dirty(node.0));
+        grid_style.apply_to_node(&mut ctx, node);
+        assert!(!ctx.layout.is_dirty(node.0));
+
+        Style::new().apply_to_node(&mut ctx, node);
+        assert!(ctx.layout.get_grid(node.0).is_none());
     }
 }

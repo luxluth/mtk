@@ -343,7 +343,7 @@ where
 
         if self.style.gap != prev.style.gap {
             element.container_node.update_constraints(ctx, |c| {
-                c.gap = self.style.gap;
+                c.set_gap(self.style.gap);
             });
         }
 
@@ -633,7 +633,7 @@ where
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         if self.spacing != prev.spacing {
             element.container_node.update_constraints(ctx, |c| {
-                c.gap = self.spacing;
+                c.set_gap(self.spacing);
             });
         }
         if self.direction != prev.direction {

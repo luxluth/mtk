@@ -459,8 +459,10 @@ impl Animatable for Style {
             &end.base_constraints.height,
             t,
         );
-        interpolated.base_constraints.gap = start.base_constraints.gap
-            + (end.base_constraints.gap - start.base_constraints.gap) * t_f;
+        interpolated.base_constraints.row_gap = start.base_constraints.row_gap
+            + (end.base_constraints.row_gap - start.base_constraints.row_gap) * t_f;
+        interpolated.base_constraints.column_gap = start.base_constraints.column_gap
+            + (end.base_constraints.column_gap - start.base_constraints.column_gap) * t_f;
         interpolated.base_text_style.font_size = start.base_text_style.font_size
             + (end.base_text_style.font_size - start.base_text_style.font_size) * t_f;
         interpolated.base_text_style.color =
@@ -491,7 +493,8 @@ impl Animatable for Style {
                 .base_constraints
                 .height
                 .is_finished(&target.base_constraints.height)
-            && (self.base_constraints.gap - target.base_constraints.gap).abs() < 1e-4
+            && (self.base_constraints.row_gap - target.base_constraints.row_gap).abs() < 1e-4
+            && (self.base_constraints.column_gap - target.base_constraints.column_gap).abs() < 1e-4
             && (self.base_text_style.font_size - target.base_text_style.font_size).abs() < 1e-4
             && self
                 .base_text_style

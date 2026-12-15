@@ -336,7 +336,7 @@ where
 
         if self.style.gap != prev.style.gap {
             element.container_node.update_constraints(ctx, |c| {
-                c.gap = self.style.gap;
+                c.set_gap(self.style.gap);
             });
         }
 

@@ -296,7 +296,10 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
             a.base_constraints.width != b.base_constraints.width
                 || a.base_constraints.height != b.base_constraints.height
         }
-        TransitionProperty::Gap => (a.base_constraints.gap - b.base_constraints.gap).abs() > 1e-4,
+        TransitionProperty::Gap => {
+            (a.base_constraints.row_gap - b.base_constraints.row_gap).abs() > 1e-4
+                || (a.base_constraints.column_gap - b.base_constraints.column_gap).abs() > 1e-4
+        }
         TransitionProperty::TextColor => a.base_text_style.color != b.base_text_style.color,
         TransitionProperty::FontSize => {
             (a.base_text_style.font_size - b.base_text_style.font_size).abs() > 1e-4
@@ -616,6 +619,7 @@ impl<V> KeyframedView<V> {
         });
 
         node.set_effects(ctx, style.base_effects.clone());
+        style.sync_grid_template(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -681,7 +685,8 @@ mod tests {
         assert_eq!(combined.base_constraints.padding, Edges::all(10.0));
         assert_eq!(combined.base_effects.scale, 1.2);
         assert_eq!(combined.base_effects.opacity, 0.8);
-        assert_eq!(combined.base_constraints.gap, 8.0);
+        assert_eq!(combined.base_constraints.row_gap, 8.0);
+        assert_eq!(combined.base_constraints.column_gap, 8.0);
     }
 
     #[test]

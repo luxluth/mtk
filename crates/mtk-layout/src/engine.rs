@@ -1,22 +1,11 @@
+use super::flex;
+use super::grid;
 use super::quadtree::Quadtree;
 use super::sparse_set::{NodeId, SparseSet};
 use super::types::{
-    AlignItems, AlignSelf, CachedTextMeasurement, Computed, Constraints, FlexDirection, FlexWrap,
-    Hierarchy, JustifyContent, Overflow, PositionStrategy, Rect, RenderCommand, RenderCommandKind,
-    Size, TextMetrics, TextNode,
+    CachedTextMeasurement, Computed, Constraints, GridTemplate, Hierarchy, LayoutMode, Overflow,
+    PositionStrategy, Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode,
 };
-
-#[derive(Clone, Copy, Debug, Default)]
-struct FlexItemScratch {
-    node: NodeId,
-    basis: f32,
-    min_size: f32,
-    max_size: f32,
-    flex_grow: f32,
-    flex_shrink: f32,
-    target_size: f32,
-    frozen: bool,
-}
 
 pub struct LayoutEngine {
     pub hierarchies: SparseSet<Hierarchy>,
@@ -24,6 +13,7 @@ pub struct LayoutEngine {
     pub computed: SparseSet<Computed>,
     pub dirties: SparseSet<()>,
     pub texts: SparseSet<TextNode>,
+    pub grids: SparseSet<GridTemplate>,
 
     pub available_ids: Vec<NodeId>,
     pub next_numeral: u32,
@@ -38,7 +28,8 @@ pub struct LayoutEngine {
 
     pub pick_list: Vec<NodeId>,
     pub scratch_children: Vec<NodeId>,
-    scratch_flex_items: Vec<FlexItemScratch>,
+    pub(crate) scratch_flex_items: Vec<flex::FlexItemScratch>,
+    pub(crate) scratch_grid: grid::GridScratch,
     pub quadtree: Quadtree,
 }
 
@@ -56,6 +47,7 @@ impl LayoutEngine {
             computed: SparseSet::new(),
             dirties: SparseSet::new(),
             texts: SparseSet::new(),
+            grids: SparseSet::new(),
 
             available_ids: Vec::new(),
             next_numeral: 0,
@@ -71,6 +63,7 @@ impl LayoutEngine {
             pick_list: Vec::new(),
             scratch_children: Vec::new(),
             scratch_flex_items: Vec::new(),
+            scratch_grid: grid::GridScratch::default(),
             quadtree: Quadtree::new(),
         }
     }
@@ -131,6 +124,7 @@ impl LayoutEngine {
         self.computed.remove(node);
         self.dirties.remove(node);
         self.texts.remove(node);
+        self.grids.remove(node);
 
         self.available_ids.push(node);
         self.layout_order_dirty = true;
@@ -211,7 +205,7 @@ impl LayoutEngine {
     }
 
     #[inline(always)]
-    fn measure_text_cached<F>(
+    pub(crate) fn measure_text_cached<F>(
         texts: &mut SparseSet<TextNode>,
         node: NodeId,
         avail_w: f32,
@@ -459,6 +453,24 @@ impl LayoutEngine {
         self.computed.get_mut(node)
     }
 
+    pub fn set_grid(&mut self, node: NodeId, template: GridTemplate) {
+        if self.is_valid(node) {
+            self.grids.insert(node, template);
+            self.set_dirty(node);
+        }
+    }
+
+    pub fn get_grid(&self, node: NodeId) -> Option<&GridTemplate> {
+        self.grids.get(node)
+    }
+
+    pub fn unset_grid(&mut self, node: NodeId) {
+        if self.is_valid(node) {
+            self.grids.remove(node);
+            self.set_dirty(node);
+        }
+    }
+
     pub fn set_text(
         &mut self,
         node: NodeId,
@@ -523,7 +535,7 @@ impl LayoutEngine {
         self.layout_order_dirty = false;
     }
 
-    fn clamp_min_max(comp: &mut Computed, cons: &Constraints) {
+    pub(crate) fn clamp_min_max(comp: &mut Computed, cons: &Constraints) {
         if cons.min_width > 0.0 && comp.w < cons.min_width {
             comp.w = cons.min_width;
         }
@@ -538,7 +550,7 @@ impl LayoutEngine {
         }
     }
 
-    fn apply_aspect_ratio(comp: &mut Computed, cons: &Constraints) {
+    pub(crate) fn apply_aspect_ratio(comp: &mut Computed, cons: &Constraints) {
         if cons.aspect_ratio <= 0.0 {
             return;
         }
@@ -572,71 +584,6 @@ impl LayoutEngine {
         }
     }
 
-    fn get_flex_basis(
-        cons: &Constraints,
-        comp: &Computed,
-        is_row_dir: bool,
-        inner_main: f32,
-    ) -> f32 {
-        if let Size::Percent(p) = cons.flex_basis {
-            inner_main * p
-        } else if let Size::Fixed(px) = cons.flex_basis {
-            px as f32
-        } else if is_row_dir && matches!(cons.width, Size::Percent(_)) {
-            if let Size::Percent(p) = cons.width {
-                inner_main * p
-            } else {
-                0.0
-            }
-        } else if !is_row_dir && matches!(cons.height, Size::Percent(_)) {
-            if let Size::Percent(p) = cons.height {
-                inner_main * p
-            } else {
-                0.0
-            }
-        } else if is_row_dir && matches!(cons.width, Size::Fixed(_)) {
-            if let Size::Fixed(px) = cons.width {
-                px as f32
-            } else {
-                0.0
-            }
-        } else if !is_row_dir && matches!(cons.height, Size::Fixed(_)) {
-            if let Size::Fixed(px) = cons.height {
-                px as f32
-            } else {
-                0.0
-            }
-        } else {
-            let is_main_fill = if is_row_dir {
-                cons.width == Size::Fill
-            } else {
-                cons.height == Size::Fill
-            };
-            if cons.flex_grow > 0.0 || is_main_fill {
-                return 0.0;
-            }
-            if cons.aspect_ratio > 0.0 {
-                if is_row_dir && comp.w == 0.0 && comp.h > 0.0 {
-                    return comp.h * cons.aspect_ratio;
-                } else if !is_row_dir && comp.h == 0.0 && comp.w > 0.0 {
-                    return comp.w / cons.aspect_ratio;
-                }
-            }
-            if is_row_dir { comp.w } else { comp.h }
-        }
-    }
-
-    fn is_row(dir: FlexDirection) -> bool {
-        matches!(dir, FlexDirection::Row | FlexDirection::RowReverse)
-    }
-
-    fn is_reverse(dir: FlexDirection) -> bool {
-        matches!(
-            dir,
-            FlexDirection::RowReverse | FlexDirection::ColumnReverse
-        )
-    }
-
     fn shift_subtree(&mut self, node: NodeId, dx: f32, dy: f32) {
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
@@ -649,7 +596,7 @@ impl LayoutEngine {
         }
     }
 
-    fn bubble_up_fit_size(&mut self, node: NodeId) {
+    pub(crate) fn bubble_up_fit_size(&mut self, node: NodeId) {
         let mut curr = self.parent(node);
         while let Some(parent) = curr {
             let Some(p_cons) = self.constraints.get(parent).cloned() else {
@@ -668,47 +615,28 @@ impl LayoutEngine {
                 + p_cons.padding.bottom
                 + p_cons.border.bottom;
 
-            let is_p_row = Self::is_row(p_cons.flex_direction);
-            let is_p_wrap = matches!(p_cons.flex_wrap, FlexWrap::Wrap | FlexWrap::WrapReverse);
+            let p_comp_copy = self.computed.get(parent).copied().unwrap_or_default();
+            let (intrinsic_w, intrinsic_h) = match p_cons.layout_mode {
+                LayoutMode::Flex => {
+                    flex::compute_fit_size(self, parent, &p_cons, p_comp_copy.w, p_comp_copy.h)
+                }
+                LayoutMode::Grid => {
+                    grid::compute_fit_size(self, parent, &p_cons, p_comp_copy.w, p_comp_copy.h)
+                }
+                LayoutMode::None => break,
+            };
 
+            let is_p_wrap = matches!(
+                p_cons.flex_wrap,
+                super::types::FlexWrap::Wrap | super::types::FlexWrap::WrapReverse
+            );
+            let is_p_row = flex::is_row(p_cons.flex_direction);
             let mut changed = false;
 
-            if !is_p_wrap {
-                let mut sum_main = 0.0;
-                let mut max_cross = 0.0f32;
-                let mut child_count = 0;
-
-                let mut ch = self.first_child(parent);
-                while let Some(c) = ch {
-                    let c_cons = self.constraints.get(c);
-                    let is_abs = c_cons.is_some_and(|c| {
-                        matches!(c.positioning, PositionStrategy::Absolute { .. })
-                    });
-                    if !is_abs && let Some(c_comp) = self.computed.get(c) {
-                        child_count += 1;
-                        if is_p_row {
-                            sum_main += c_comp.w;
-                            if c_comp.h > max_cross {
-                                max_cross = c_comp.h;
-                            }
-                        } else {
-                            sum_main += c_comp.h;
-                            if c_comp.w > max_cross {
-                                max_cross = c_comp.w;
-                            }
-                        }
-                    }
-                    ch = self.next_sibling(c);
-                }
-
-                if child_count > 1 {
-                    sum_main += p_cons.gap * (child_count - 1) as f32;
-                }
-
-                let needed_w = if is_p_row { sum_main } else { max_cross } + p_off_w;
-                let needed_h = if !is_p_row { sum_main } else { max_cross } + p_off_h;
-
-                if let Some(p_comp) = self.computed.get_mut(parent) {
+            if let Some(p_comp) = self.computed.get_mut(parent) {
+                if !is_p_wrap {
+                    let needed_w = intrinsic_w + p_off_w;
+                    let needed_h = intrinsic_h + p_off_h;
                     if p_cons.width == Size::Fit && (needed_w - p_comp.w).abs() > 1e-3 {
                         p_comp.w = needed_w;
                         Self::clamp_min_max(p_comp, &p_cons);
@@ -719,53 +647,9 @@ impl LayoutEngine {
                         Self::clamp_min_max(p_comp, &p_cons);
                         changed = true;
                     }
-                }
-            } else {
-                let p_comp_w = self.computed.get(parent).map_or(0.0, |c| c.w);
-                let p_inner_w = (p_comp_w - p_off_w).max(0.0);
-                if is_p_row && p_cons.height == Size::Fit && p_inner_w > 0.0 {
-                    let mut line_w = 0.0;
-                    let mut line_max_h = 0.0f32;
-                    let mut total_wrap_h = 0.0;
-                    let mut line_items = 0;
-                    let mut lines = 0;
-
-                    let mut ch = self.first_child(parent);
-                    while let Some(c) = ch {
-                        let is_abs = self.constraints.get(c).is_some_and(|c| {
-                            matches!(c.positioning, PositionStrategy::Absolute { .. })
-                        });
-                        if !is_abs && let Some(c_comp) = self.computed.get(c) {
-                            let needed = c_comp.w + if line_items > 0 { p_cons.gap } else { 0.0 };
-                            if line_items > 0 && line_w + needed > p_inner_w {
-                                total_wrap_h += line_max_h;
-                                lines += 1;
-                                line_w = c_comp.w;
-                                line_max_h = c_comp.h;
-                                line_items = 1;
-                            } else {
-                                line_w += needed;
-                                if c_comp.h > line_max_h {
-                                    line_max_h = c_comp.h;
-                                }
-                                line_items += 1;
-                            }
-                        }
-                        ch = self.next_sibling(c);
-                    }
-
-                    if line_items > 0 {
-                        total_wrap_h += line_max_h;
-                        lines += 1;
-                    }
-                    if lines > 1 {
-                        total_wrap_h += p_cons.gap * (lines - 1) as f32;
-                    }
-
-                    let needed_h = total_wrap_h + p_off_h;
-                    if let Some(p_comp) = self.computed.get_mut(parent)
-                        && (needed_h - p_comp.h).abs() > 1e-3
-                    {
+                } else if is_p_row && p_cons.height == Size::Fit && p_comp.w > p_off_w {
+                    let needed_h = intrinsic_h + p_off_h;
+                    if (needed_h - p_comp.h).abs() > 1e-3 {
                         p_comp.h = needed_h;
                         Self::clamp_min_max(p_comp, &p_cons);
                         changed = true;
@@ -885,9 +769,15 @@ impl LayoutEngine {
             if let Some(cons) = self.constraints.get(node).cloned()
                 && let Some(comp) = self.computed.get_mut(node)
             {
+                if cons.layout_mode == LayoutMode::None {
+                    comp.w = 0.0;
+                    comp.h = 0.0;
+                    continue;
+                }
+
                 let parent_cons = parent_node.and_then(|p| self.constraints.get(p));
-                let parent_is_column = parent_cons.is_none_or(|c| !Self::is_row(c.flex_direction));
-                let parent_is_row = parent_cons.is_some_and(|c| Self::is_row(c.flex_direction));
+                let parent_is_column = parent_cons.is_none_or(|c| !flex::is_row(c.flex_direction));
+                let parent_is_row = parent_cons.is_some_and(|c| flex::is_row(c.flex_direction));
                 let is_abs = matches!(cons.positioning, PositionStrategy::Absolute { .. });
 
                 // WIDTH
@@ -967,6 +857,9 @@ impl LayoutEngine {
             let Some(cons) = self.constraints.get(node).cloned() else {
                 continue;
             };
+            if cons.layout_mode == LayoutMode::None {
+                continue;
+            }
 
             let fit_w = cons.width == Size::Fit;
             let fit_h = cons.height == Size::Fit;
@@ -1013,124 +906,15 @@ impl LayoutEngine {
                     intrinsic_w = text_metrics.width;
                     intrinsic_h = text_metrics.height;
                 } else {
-                    let is_row_dir = Self::is_row(cons.flex_direction);
-                    let is_wrapping =
-                        matches!(cons.flex_wrap, FlexWrap::Wrap | FlexWrap::WrapReverse);
-
-                    if !is_wrapping {
-                        let mut sum_main = 0.0;
-                        let mut max_cross = 0.0f32;
-                        let mut child_count = 0;
-
-                        let mut curr = self.first_child(node);
-                        while let Some(child) = curr {
-                            let c_cons = self.constraints.get(child);
-                            let is_abs = c_cons.is_some_and(|c| {
-                                matches!(c.positioning, PositionStrategy::Absolute { .. })
-                            });
-                            if !is_abs && let Some(c_comp) = self.computed.get(child) {
-                                child_count += 1;
-                                if is_row_dir {
-                                    sum_main += c_comp.w;
-                                    if c_comp.h > max_cross {
-                                        max_cross = c_comp.h;
-                                    }
-                                } else {
-                                    sum_main += c_comp.h;
-                                    if c_comp.w > max_cross {
-                                        max_cross = c_comp.w;
-                                    }
-                                }
-                            }
-                            curr = self.next_sibling(child);
+                    (intrinsic_w, intrinsic_h) = match cons.layout_mode {
+                        LayoutMode::Flex => {
+                            flex::compute_fit_size(self, node, &cons, comp_w, comp_h)
                         }
-
-                        if child_count > 1 {
-                            sum_main += cons.gap * (child_count - 1) as f32;
+                        LayoutMode::Grid => {
+                            grid::compute_fit_size(self, node, &cons, comp_w, comp_h)
                         }
-
-                        intrinsic_w = if is_row_dir { sum_main } else { max_cross };
-                        intrinsic_h = if !is_row_dir { sum_main } else { max_cross };
-                    } else {
-                        let off_w = cons.padding.left
-                            + cons.border.left
-                            + cons.padding.right
-                            + cons.border.right;
-                        let off_h = cons.padding.top
-                            + cons.border.top
-                            + cons.padding.bottom
-                            + cons.border.bottom;
-                        let mut max_line_main = if is_row_dir {
-                            comp_w - off_w
-                        } else {
-                            comp_h - off_h
-                        };
-                        if max_line_main <= 0.0 {
-                            max_line_main = f32::INFINITY;
-                        }
-
-                        let mut cur_line_main = 0.0;
-                        let mut cur_line_cross = 0.0f32;
-                        let mut cur_line_count = 0;
-                        let mut total_cross = 0.0;
-                        let mut max_main_used = 0.0f32;
-                        let mut line_count = 0;
-
-                        let mut curr = self.first_child(node);
-                        while let Some(child) = curr {
-                            let c_cons = self.constraints.get(child);
-                            let is_abs = c_cons.is_some_and(|c| {
-                                matches!(c.positioning, PositionStrategy::Absolute { .. })
-                            });
-                            if !is_abs && let Some(c_comp) = self.computed.get(child) {
-                                let child_main = if is_row_dir { c_comp.w } else { c_comp.h };
-                                let child_cross = if is_row_dir { c_comp.h } else { c_comp.w };
-                                let needed =
-                                    child_main + if cur_line_count > 0 { cons.gap } else { 0.0 };
-
-                                if cur_line_count > 0 && cur_line_main + needed > max_line_main {
-                                    total_cross += cur_line_cross;
-                                    line_count += 1;
-                                    if cur_line_main > max_main_used {
-                                        max_main_used = cur_line_main;
-                                    }
-                                    cur_line_main = child_main;
-                                    cur_line_cross = child_cross;
-                                    cur_line_count = 1;
-                                } else {
-                                    cur_line_main += needed;
-                                    if child_cross > cur_line_cross {
-                                        cur_line_cross = child_cross;
-                                    }
-                                    cur_line_count += 1;
-                                }
-                            }
-                            curr = self.next_sibling(child);
-                        }
-
-                        if cur_line_count > 0 {
-                            total_cross += cur_line_cross;
-                            line_count += 1;
-                            if cur_line_main > max_main_used {
-                                max_main_used = cur_line_main;
-                            }
-                        }
-
-                        if line_count > 1 {
-                            total_cross += cons.gap * (line_count - 1) as f32;
-                        }
-
-                        intrinsic_w = if is_row_dir {
-                            max_main_used
-                        } else {
-                            total_cross
-                        };
-                        intrinsic_h = if !is_row_dir {
-                            max_main_used
-                        } else {
-                            total_cross
-                        };
-                    }
+                        LayoutMode::None => (0.0, 0.0),
+                    };
                 }
 
                 let off_w =
@@ -1151,7 +935,7 @@ impl LayoutEngine {
             }
         }
 
-        // PASS 4: Flex Distribution (Top-Down)
+        // PASS 4: Space Distribution (Top-Down)
         for i in 0..order_len {
             let node = self.layout_order[i];
             if !self.dirties.has(node) {
@@ -1165,647 +949,14 @@ impl LayoutEngine {
                 continue;
             };
 
-            let off_w =
-                cons.padding.left + cons.border.left + cons.padding.right + cons.border.right;
-            let off_h =
-                cons.padding.top + cons.border.top + cons.padding.bottom + cons.border.bottom;
-            let mut inner_w = (comp.w - off_w).max(0.0);
-            let mut inner_h = (comp.h - off_h).max(0.0);
-
-            let is_row_dir = Self::is_row(cons.flex_direction);
-            let mut available_main = if is_row_dir { inner_w } else { inner_h };
-
-            // A) Pre-resolve cross-axis dimensions & main percentages
-            let mut curr = self.first_child(node);
-            while let Some(child) = curr {
-                let c_cons_opt = self.constraints.get(child).cloned();
-                if let Some(c_cons) = c_cons_opt {
-                    let is_abs = matches!(c_cons.positioning, PositionStrategy::Absolute { .. });
-                    if !is_abs {
-                        let effective_align = match c_cons.align_self {
-                            AlignSelf::Start => AlignItems::Start,
-                            AlignSelf::Center => AlignItems::Center,
-                            AlignSelf::End => AlignItems::End,
-                            AlignSelf::Stretch => AlignItems::Stretch,
-                            AlignSelf::Auto => cons.align_items,
-                        };
-
-                        let mut modified = false;
-                        if let Some(c_comp) = self.computed.get_mut(child) {
-                            if !is_row_dir {
-                                if c_cons.width == Size::Fill
-                                    || effective_align == AlignItems::Stretch
-                                {
-                                    if !matches!(c_cons.width, Size::Fixed(_)) {
-                                        c_comp.w = inner_w;
-                                        modified = true;
-                                    }
-                                } else if let Size::Percent(p) = c_cons.width {
-                                    c_comp.w = inner_w * p;
-                                    modified = true;
-                                }
-
-                                if let Size::Percent(p) = c_cons.height {
-                                    c_comp.h = inner_h * p;
-                                    modified = true;
-                                }
-                            } else {
-                                if c_cons.height == Size::Fill
-                                    || effective_align == AlignItems::Stretch
-                                {
-                                    if !matches!(c_cons.height, Size::Fixed(_)) {
-                                        c_comp.h = inner_h;
-                                        modified = true;
-                                    }
-                                } else if let Size::Percent(p) = c_cons.height {
-                                    c_comp.h = inner_h * p;
-                                    modified = true;
-                                }
-
-                                if let Size::Percent(p) = c_cons.width {
-                                    c_comp.w = inner_w * p;
-                                    modified = true;
-                                }
-                            }
-
-                            if modified || c_cons.aspect_ratio > 0.0 {
-                                Self::clamp_min_max(c_comp, &c_cons);
-                                Self::apply_aspect_ratio(c_comp, &c_cons);
-                            }
-                        }
-
-                        // Re-measure wrapped text with resolved available width
-                        if self.texts.has(child) {
-                            let c_comp_copied =
-                                self.computed.get(child).copied().unwrap_or_default();
-                            let c_off_w = c_cons.padding.left
-                                + c_cons.border.left
-                                + c_cons.padding.right
-                                + c_cons.border.right;
-                            let c_off_h = c_cons.padding.top
-                                + c_cons.border.top
-                                + c_cons.padding.bottom
-                                + c_cons.border.bottom;
-                            let c_avail_w = if c_cons.width == Size::Fit {
-                                f32::INFINITY
-                            } else if c_comp_copied.w > c_off_w {
-                                c_comp_copied.w - c_off_w
-                            } else {
-                                f32::INFINITY
-                            };
-                            let c_avail_h = if c_comp_copied.h > c_off_h {
-                                c_comp_copied.h - c_off_h
-                            } else {
-                                f32::INFINITY
-                            };
-
-                            let text_metrics = Self::measure_text_cached(
-                                &mut self.texts,
-                                child,
-                                c_avail_w,
-                                c_avail_h,
-                                &mut measure_text,
-                            );
-
-                            let needed_w = text_metrics.width + c_off_w;
-                            let needed_h = text_metrics.height + c_off_h;
-
-                            if let Some(c_comp) = self.computed.get_mut(child) {
-                                if c_cons.width == Size::Fit {
-                                    c_comp.w = needed_w;
-                                }
-                                if c_cons.height == Size::Fit || needed_h > c_comp.h {
-                                    c_comp.h = needed_h;
-                                }
-                                Self::clamp_min_max(c_comp, &c_cons);
-                            }
-                        }
-                    }
+            match cons.layout_mode {
+                LayoutMode::Flex => {
+                    flex::distribute_space(self, node, &cons, comp, &mut measure_text)
                 }
-                curr = self.next_sibling(child);
-            }
-
-            // Update Size::Fit dimensions if any child expanded during remeasurement
-            if cons.height == Size::Fit
-                && !matches!(cons.overflow, Overflow::Scroll | Overflow::Hidden)
-            {
-                let mut fit_h = 0.0;
-                let mut in_flow_items = 0;
-                let mut max_cross_h = 0.0f32;
-
-                let mut curr_ch = self.first_child(node);
-                while let Some(ch) = curr_ch {
-                    let is_ch_abs = self.constraints.get(ch).is_some_and(|c| {
-                        matches!(c.positioning, PositionStrategy::Absolute { .. })
-                    });
-                    if !is_ch_abs && let Some(ch_comp) = self.computed.get(ch) {
-                        in_flow_items += 1;
-                        if is_row_dir {
-                            if ch_comp.h > max_cross_h {
-                                max_cross_h = ch_comp.h;
-                            }
-                        } else {
-                            fit_h += ch_comp.h;
-                        }
-                    }
-                    curr_ch = self.next_sibling(ch);
+                LayoutMode::Grid => {
+                    grid::distribute_space(self, node, &cons, comp, &mut measure_text)
                 }
-
-                if !is_row_dir && in_flow_items > 1 {
-                    fit_h += cons.gap * (in_flow_items - 1) as f32;
-                }
-                let needed_parent_h = if is_row_dir { max_cross_h } else { fit_h } + off_h;
-
-                if needed_parent_h > comp.h {
-                    if let Some(comp_mut) = self.computed.get_mut(node) {
-                        comp_mut.h = needed_parent_h;
-                        Self::clamp_min_max(comp_mut, &cons);
-                        inner_h = (comp_mut.h - off_h).max(0.0);
-                        if !is_row_dir {
-                            available_main = inner_h;
-                        }
-                    }
-                    self.bubble_up_fit_size(node);
-                }
-            }
-
-            if cons.width == Size::Fit
-                && !matches!(cons.overflow, Overflow::Scroll | Overflow::Hidden)
-            {
-                let mut fit_w = 0.0;
-                let mut in_flow_items = 0;
-                let mut max_cross_w = 0.0f32;
-
-                let mut curr_ch = self.first_child(node);
-                while let Some(ch) = curr_ch {
-                    let is_ch_abs = self.constraints.get(ch).is_some_and(|c| {
-                        matches!(c.positioning, PositionStrategy::Absolute { .. })
-                    });
-                    if !is_ch_abs && let Some(ch_comp) = self.computed.get(ch) {
-                        in_flow_items += 1;
-                        if is_row_dir {
-                            fit_w += ch_comp.w;
-                        } else {
-                            if ch_comp.w > max_cross_w {
-                                max_cross_w = ch_comp.w;
-                            }
-                        }
-                    }
-                    curr_ch = self.next_sibling(ch);
-                }
-
-                if is_row_dir && in_flow_items > 1 {
-                    fit_w += cons.gap * (in_flow_items - 1) as f32;
-                }
-                let needed_parent_w = if is_row_dir { fit_w } else { max_cross_w } + off_w;
-
-                if needed_parent_w > comp.w {
-                    if let Some(comp_mut) = self.computed.get_mut(node) {
-                        comp_mut.w = needed_parent_w;
-                        Self::clamp_min_max(comp_mut, &cons);
-                        inner_w = (comp_mut.w - off_w).max(0.0);
-                        if is_row_dir {
-                            available_main = inner_w;
-                        }
-                    }
-                    self.bubble_up_fit_size(node);
-                }
-            }
-
-            // B) Collect in-flow flex items into scratch_flex_items
-            self.scratch_flex_items.clear();
-            let mut total_basis = 0.0;
-            let mut in_flow_count = 0;
-
-            let mut curr = self.first_child(node);
-            while let Some(child) = curr {
-                if let (Some(c_cons), Some(c_comp)) =
-                    (self.constraints.get(child), self.computed.get(child))
-                    && !matches!(c_cons.positioning, PositionStrategy::Absolute { .. })
-                {
-                    in_flow_count += 1;
-                    let basis = Self::get_flex_basis(c_cons, c_comp, is_row_dir, available_main);
-                    total_basis += basis;
-
-                    let is_main_fill = if is_row_dir {
-                        c_cons.width == Size::Fill
-                    } else {
-                        c_cons.height == Size::Fill
-                    };
-                    let grow = if c_cons.flex_grow > 0.0 {
-                        c_cons.flex_grow
-                    } else if is_main_fill {
-                        1.0
-                    } else {
-                        0.0
-                    };
-                    let shrink = c_cons.flex_shrink;
-                    let (min_size, max_size) = if is_row_dir {
-                        (c_cons.min_width, c_cons.max_width)
-                    } else {
-                        (c_cons.min_height, c_cons.max_height)
-                    };
-
-                    self.scratch_flex_items.push(FlexItemScratch {
-                        node: child,
-                        basis,
-                        min_size,
-                        max_size,
-                        flex_grow: grow,
-                        flex_shrink: shrink,
-                        target_size: basis,
-                        frozen: false,
-                    });
-                }
-                curr = self.next_sibling(child);
-            }
-
-            if in_flow_count > 1 {
-                total_basis += cons.gap * (in_flow_count - 1) as f32;
-            }
-
-            let initial_free_space = available_main - total_basis;
-
-            if initial_free_space > 0.0 {
-                // C1) W3C Multi-Iteration Flex Grow (Freeze-and-Loop)
-                for item in &mut self.scratch_flex_items {
-                    if item.flex_grow <= 0.0 {
-                        item.frozen = true;
-                    }
-                }
-
-                loop {
-                    let mut used_space = if in_flow_count > 1 {
-                        cons.gap * (in_flow_count - 1) as f32
-                    } else {
-                        0.0
-                    };
-                    let mut unfrozen_grow_sum = 0.0;
-                    let mut has_unfrozen = false;
-
-                    for item in &self.scratch_flex_items {
-                        if item.frozen {
-                            used_space += item.target_size;
-                        } else {
-                            used_space += item.basis;
-                            unfrozen_grow_sum += item.flex_grow;
-                            has_unfrozen = true;
-                        }
-                    }
-
-                    let remaining_free_space = available_main - used_space;
-
-                    if !has_unfrozen || unfrozen_grow_sum <= 0.0 || remaining_free_space <= 0.0 {
-                        break;
-                    }
-
-                    let mut violation_occurred = false;
-
-                    for i in 0..self.scratch_flex_items.len() {
-                        let item = &mut self.scratch_flex_items[i];
-                        if item.frozen {
-                            continue;
-                        }
-
-                        let share = (item.flex_grow / unfrozen_grow_sum) * remaining_free_space;
-                        let tentative_size = item.basis + share;
-
-                        if tentative_size > item.max_size {
-                            item.target_size = item.max_size;
-                            item.frozen = true;
-                            violation_occurred = true;
-                        } else if tentative_size < item.min_size {
-                            item.target_size = item.min_size;
-                            item.frozen = true;
-                            violation_occurred = true;
-                        } else {
-                            item.target_size = tentative_size;
-                        }
-                    }
-
-                    if !violation_occurred {
-                        for item in &mut self.scratch_flex_items {
-                            item.frozen = true;
-                        }
-                        break;
-                    }
-                }
-
-                for item in &self.scratch_flex_items {
-                    if item.flex_grow > 0.0
-                        && let Some(c_comp) = self.computed.get_mut(item.node)
-                    {
-                        if is_row_dir {
-                            c_comp.w = item.target_size;
-                        } else {
-                            c_comp.h = item.target_size;
-                        }
-                        if let Some(c_cons) = self.constraints.get(item.node) {
-                            Self::clamp_min_max(c_comp, c_cons);
-                            Self::apply_aspect_ratio(c_comp, c_cons);
-                        }
-                    }
-                }
-            } else if initial_free_space < 0.0
-                && available_main > 0.0
-                && !matches!(cons.overflow, Overflow::Scroll | Overflow::Auto)
-            {
-                // C2) W3C Multi-Iteration Flex Shrink (Freeze-and-Loop)
-                for item in &mut self.scratch_flex_items {
-                    if item.flex_shrink <= 0.0 || item.basis <= 0.0 {
-                        item.frozen = true;
-                    }
-                }
-
-                loop {
-                    let mut used_space = if in_flow_count > 1 {
-                        cons.gap * (in_flow_count - 1) as f32
-                    } else {
-                        0.0
-                    };
-                    let mut unfrozen_scaled_shrink_sum = 0.0;
-                    let mut has_unfrozen = false;
-
-                    for item in &self.scratch_flex_items {
-                        if item.frozen {
-                            used_space += item.target_size;
-                        } else {
-                            used_space += item.basis;
-                            unfrozen_scaled_shrink_sum += item.flex_shrink * item.basis;
-                            has_unfrozen = true;
-                        }
-                    }
-
-                    let remaining_overflow = used_space - available_main;
-
-                    if !has_unfrozen
-                        || unfrozen_scaled_shrink_sum <= 0.0
-                        || remaining_overflow <= 0.0
-                    {
-                        break;
-                    }
-
-                    let mut violation_occurred = false;
-
-                    for i in 0..self.scratch_flex_items.len() {
-                        let item = &mut self.scratch_flex_items[i];
-                        if item.frozen {
-                            continue;
-                        }
-
-                        let shrink_ratio =
-                            (item.flex_shrink * item.basis) / unfrozen_scaled_shrink_sum;
-                        let shrink_amount = shrink_ratio * remaining_overflow;
-                        let tentative_size = (item.basis - shrink_amount).max(0.0);
-
-                        if tentative_size < item.min_size {
-                            item.target_size = item.min_size;
-                            item.frozen = true;
-                            violation_occurred = true;
-                        } else if tentative_size > item.max_size {
-                            item.target_size = item.max_size;
-                            item.frozen = true;
-                            violation_occurred = true;
-                        } else {
-                            item.target_size = tentative_size;
-                        }
-                    }
-
-                    if !violation_occurred {
-                        for item in &mut self.scratch_flex_items {
-                            item.frozen = true;
-                        }
-                        break;
-                    }
-                }
-
-                for item in &self.scratch_flex_items {
-                    if item.flex_shrink > 0.0
-                        && item.basis > 0.0
-                        && let Some(c_comp) = self.computed.get_mut(item.node)
-                    {
-                        if is_row_dir {
-                            c_comp.w = item.target_size;
-                        } else {
-                            c_comp.h = item.target_size;
-                        }
-                        if let Some(c_cons) = self.constraints.get(item.node) {
-                            Self::clamp_min_max(c_comp, c_cons);
-                            Self::apply_aspect_ratio(c_comp, c_cons);
-                        }
-                    }
-                }
-            }
-
-            // C3) Post-Flex Cross-Axis Re-measurement (W3C Flexbox Step 9.4)
-            let mut any_cross_changed = false;
-            if is_row_dir {
-                for item in &self.scratch_flex_items {
-                    let Some(c_cons) = self.constraints.get(item.node).cloned() else {
-                        continue;
-                    };
-                    if self.texts.has(item.node) {
-                        let c_comp_copied =
-                            self.computed.get(item.node).copied().unwrap_or_default();
-                        let c_off_w = c_cons.padding.left
-                            + c_cons.border.left
-                            + c_cons.padding.right
-                            + c_cons.border.right;
-                        let c_off_h = c_cons.padding.top
-                            + c_cons.border.top
-                            + c_cons.padding.bottom
-                            + c_cons.border.bottom;
-                        let c_avail_w = if c_comp_copied.w > c_off_w {
-                            c_comp_copied.w - c_off_w
-                        } else {
-                            f32::INFINITY
-                        };
-                        let c_avail_h = if c_comp_copied.h > c_off_h {
-                            c_comp_copied.h - c_off_h
-                        } else {
-                            f32::INFINITY
-                        };
-
-                        let text_metrics = Self::measure_text_cached(
-                            &mut self.texts,
-                            item.node,
-                            c_avail_w,
-                            c_avail_h,
-                            &mut measure_text,
-                        );
-
-                        let needed_h = text_metrics.height + c_off_h;
-                        if let Some(c_comp) = self.computed.get_mut(item.node)
-                            && (c_cons.height == Size::Fit || needed_h > c_comp.h)
-                            && (needed_h - c_comp.h).abs() > 1e-3
-                        {
-                            c_comp.h = needed_h;
-                            Self::clamp_min_max(c_comp, &c_cons);
-                            any_cross_changed = true;
-                        }
-                    } else if c_cons.aspect_ratio > 0.0
-                        && !matches!(c_cons.height, Size::Fixed(_) | Size::Percent(_))
-                        && let Some(c_comp) = self.computed.get_mut(item.node)
-                    {
-                        let needed_h = c_comp.w / c_cons.aspect_ratio;
-                        if (needed_h - c_comp.h).abs() > 1e-3 {
-                            c_comp.h = needed_h;
-                            Self::clamp_min_max(c_comp, &c_cons);
-                            any_cross_changed = true;
-                        }
-                    }
-                }
-
-                if any_cross_changed
-                    && cons.height == Size::Fit
-                    && !matches!(cons.overflow, Overflow::Scroll | Overflow::Hidden)
-                {
-                    let mut max_cross_h = 0.0f32;
-                    let mut curr_ch = self.first_child(node);
-                    while let Some(ch) = curr_ch {
-                        let is_ch_abs = self.constraints.get(ch).is_some_and(|c| {
-                            matches!(c.positioning, PositionStrategy::Absolute { .. })
-                        });
-                        if !is_ch_abs
-                            && let Some(ch_comp) = self.computed.get(ch)
-                            && ch_comp.h > max_cross_h
-                        {
-                            max_cross_h = ch_comp.h;
-                        }
-                        curr_ch = self.next_sibling(ch);
-                    }
-                    let needed_parent_h = max_cross_h + off_h;
-                    if (needed_parent_h - comp.h).abs() > 1e-3 {
-                        if let Some(comp_mut) = self.computed.get_mut(node) {
-                            comp_mut.h = needed_parent_h;
-                            Self::clamp_min_max(comp_mut, &cons);
-                        }
-                        self.bubble_up_fit_size(node);
-                    }
-                }
-            } else {
-                for item in &self.scratch_flex_items {
-                    let Some(c_cons) = self.constraints.get(item.node).cloned() else {
-                        continue;
-                    };
-                    if c_cons.aspect_ratio > 0.0
-                        && !matches!(c_cons.width, Size::Fixed(_) | Size::Percent(_))
-                        && let Some(c_comp) = self.computed.get_mut(item.node)
-                    {
-                        let needed_w = c_comp.h * c_cons.aspect_ratio;
-                        if (needed_w - c_comp.w).abs() > 1e-3 {
-                            c_comp.w = needed_w;
-                            Self::clamp_min_max(c_comp, &c_cons);
-                            any_cross_changed = true;
-                        }
-                    }
-                }
-
-                if any_cross_changed
-                    && cons.width == Size::Fit
-                    && !matches!(cons.overflow, Overflow::Scroll | Overflow::Hidden)
-                {
-                    let mut max_cross_w = 0.0f32;
-                    let mut curr_ch = self.first_child(node);
-                    while let Some(ch) = curr_ch {
-                        let is_ch_abs = self.constraints.get(ch).is_some_and(|c| {
-                            matches!(c.positioning, PositionStrategy::Absolute { .. })
-                        });
-                        if !is_ch_abs
-                            && let Some(ch_comp) = self.computed.get(ch)
-                            && ch_comp.w > max_cross_w
-                        {
-                            max_cross_w = ch_comp.w;
-                        }
-                        curr_ch = self.next_sibling(ch);
-                    }
-                    let needed_parent_w = max_cross_w + off_w;
-                    if (needed_parent_w - comp.w).abs() > 1e-3 {
-                        if let Some(comp_mut) = self.computed.get_mut(node) {
-                            comp_mut.w = needed_parent_w;
-                            Self::clamp_min_max(comp_mut, &cons);
-                        }
-                        self.bubble_up_fit_size(node);
-                    }
-                }
-            }
-
-            // D) Absolute children percent and fill
-            let mut curr = self.first_child(node);
-            while let Some(child) = curr {
-                let c_cons_opt = self.constraints.get(child).cloned();
-                if let Some(c_cons) = c_cons_opt
-                    && matches!(c_cons.positioning, PositionStrategy::Absolute { .. })
-                    && let Some(c_comp) = self.computed.get_mut(child)
-                {
-                    match c_cons.width {
-                        Size::Percent(p) => c_comp.w = inner_w * p,
-                        Size::Fill => c_comp.w = inner_w,
-                        _ => {}
-                    }
-                    match c_cons.height {
-                        Size::Percent(p) => c_comp.h = inner_h * p,
-                        Size::Fill => c_comp.h = inner_h,
-                        _ => {}
-                    }
-                    Self::clamp_min_max(c_comp, &c_cons);
-                    Self::apply_aspect_ratio(c_comp, &c_cons);
-                }
-                curr = self.next_sibling(child);
-            }
-
-            // E) Recompute wrapping container cross dimension
-            if matches!(cons.flex_wrap, FlexWrap::Wrap | FlexWrap::WrapReverse)
-                && is_row_dir
-                && cons.height == Size::Fit
-                && inner_w > 0.0
-            {
-                let mut line_w = 0.0;
-                let mut line_max_h = 0.0f32;
-                let mut total_wrap_h = 0.0;
-                let mut line_items = 0;
-                let mut lines = 0;
-
-                let mut curr = self.first_child(node);
-                while let Some(c) = curr {
-                    let is_abs = self.constraints.get(c).is_some_and(|c| {
-                        matches!(c.positioning, PositionStrategy::Absolute { .. })
-                    });
-                    if !is_abs && let Some(c_comp) = self.computed.get(c) {
-                        let needed = c_comp.w + if line_items > 0 { cons.gap } else { 0.0 };
-                        if line_items > 0 && line_w + needed > inner_w {
-                            total_wrap_h += line_max_h;
-                            lines += 1;
-                            line_w = c_comp.w;
-                            line_max_h = c_comp.h;
-                            line_items = 1;
-                        } else {
-                            line_w += needed;
-                            if c_comp.h > line_max_h {
-                                line_max_h = c_comp.h;
-                            }
-                            line_items += 1;
-                        }
-                    }
-                    curr = self.next_sibling(c);
-                }
-
-                if line_items > 0 {
-                    total_wrap_h += line_max_h;
-                    lines += 1;
-                }
-                if lines > 1 {
-                    total_wrap_h += cons.gap * (lines - 1) as f32;
-                }
-
-                if let Some(comp_mut) = self.computed.get_mut(node) {
-                    let new_h = total_wrap_h + off_h;
-                    if (new_h - comp_mut.h).abs() > 1e-3 {
-                        comp_mut.h = new_h;
-                        Self::clamp_min_max(comp_mut, &cons);
-                        self.bubble_up_fit_size(node);
-                    }
-                }
+                LayoutMode::None => {}
             }
         }
 
@@ -1828,360 +979,10 @@ impl LayoutEngine {
                 continue;
             };
 
-            let off_l = cons.padding.left + cons.border.left;
-            let off_t = cons.padding.top + cons.border.top;
-            let off_r = cons.padding.right + cons.border.right;
-            let off_b = cons.padding.bottom + cons.border.bottom;
-
-            let inner_w = (comp.w - (off_l + off_r)).max(0.0);
-            let inner_h = (comp.h - (off_t + off_b)).max(0.0);
-
-            let is_row_dir = Self::is_row(cons.flex_direction);
-            let is_rev = Self::is_reverse(cons.flex_direction);
-
-            let inner_main = if is_row_dir { inner_w } else { inner_h };
-            let inner_cross = if is_row_dir { inner_h } else { inner_w };
-
-            let base_x = comp.x
-                - if cons.scroll.x < 0.0 {
-                    0.0
-                } else {
-                    cons.scroll.x
-                };
-            let base_y = comp.y
-                - if cons.scroll.y < 0.0 {
-                    0.0
-                } else {
-                    cons.scroll.y
-                };
-            let cross_start = if is_row_dir {
-                base_y + off_t
-            } else {
-                base_x + off_l
-            };
-
-            // Flex Wrap Layout
-            if matches!(cons.flex_wrap, FlexWrap::Wrap | FlexWrap::WrapReverse) {
-                self.scratch_children.clear();
-                let mut curr = self.first_child(node);
-                while let Some(c) = curr {
-                    let c_cons_opt = self.constraints.get(c).cloned();
-                    if let Some(c_cons) = c_cons_opt
-                        && let PositionStrategy::Absolute {
-                            top,
-                            left,
-                            bottom,
-                            right,
-                        } = c_cons.positioning
-                    {
-                        if let Some(c_comp) = self.computed.get_mut(c) {
-                            let mut abs_x = base_x;
-                            let mut abs_y = base_y;
-                            if left.is_finite() {
-                                abs_x = base_x + left;
-                            } else if right.is_finite() {
-                                abs_x = base_x + comp.w - c_comp.w - right;
-                            }
-                            if top.is_finite() {
-                                abs_y = base_y + top;
-                            } else if bottom.is_finite() {
-                                abs_y = base_y + comp.h - c_comp.h - bottom;
-                            }
-                            c_comp.x = abs_x;
-                            c_comp.y = abs_y;
-                        }
-                        curr = self.next_sibling(c);
-                        continue;
-                    }
-                    self.scratch_children.push(c);
-                    curr = self.next_sibling(c);
-                }
-
-                let child_cnt = self.scratch_children.len();
-                let mut line_start = 0;
-                let mut cur_cross_start = cross_start;
-
-                while line_start < child_cnt {
-                    let mut line_main_used = 0.0;
-                    let mut line_cross_max = 0.0f32;
-                    let mut line_child_count = 0;
-                    let mut line_end = line_start;
-
-                    while line_end < child_cnt {
-                        let c = self.scratch_children[line_end];
-                        if let Some(c_comp) = self.computed.get(c) {
-                            let child_main = if is_row_dir { c_comp.w } else { c_comp.h };
-                            let child_cross = if is_row_dir { c_comp.h } else { c_comp.w };
-                            let needed =
-                                child_main + if line_child_count > 0 { cons.gap } else { 0.0 };
-
-                            if line_child_count > 0 && line_main_used + needed > inner_main {
-                                break;
-                            }
-
-                            line_main_used += needed;
-                            if child_cross > line_cross_max {
-                                line_cross_max = child_cross;
-                            }
-                            line_child_count += 1;
-                        }
-                        line_end += 1;
-                    }
-
-                    let remaining_main = (inner_main - line_main_used).max(0.0);
-                    let mut start_main_offset = 0.0;
-                    let mut space_between = cons.gap;
-
-                    match cons.justify_content {
-                        JustifyContent::Center => start_main_offset = remaining_main / 2.0,
-                        JustifyContent::End => start_main_offset = remaining_main,
-                        JustifyContent::SpaceBetween => {
-                            if line_child_count > 1 {
-                                space_between =
-                                    remaining_main / (line_child_count - 1) as f32 + cons.gap;
-                            }
-                        }
-                        JustifyContent::SpaceAround => {
-                            if line_child_count > 0 {
-                                space_between = remaining_main / line_child_count as f32 + cons.gap;
-                                start_main_offset = (space_between - cons.gap) / 2.0;
-                            }
-                        }
-                        JustifyContent::SpaceEvenly => {
-                            if line_child_count > 0 {
-                                space_between =
-                                    remaining_main / (line_child_count + 1) as f32 + cons.gap;
-                                start_main_offset = space_between - cons.gap;
-                            }
-                        }
-                        JustifyContent::Start => {}
-                    }
-
-                    let mut cursor_main = if is_row_dir {
-                        if is_rev {
-                            base_x + comp.w - off_r - start_main_offset
-                        } else {
-                            base_x + off_l + start_main_offset
-                        }
-                    } else {
-                        if is_rev {
-                            base_y + comp.h - off_b - start_main_offset
-                        } else {
-                            base_y + off_t + start_main_offset
-                        }
-                    };
-
-                    for idx in line_start..line_end {
-                        let c = self.scratch_children[idx];
-                        let c_cons = self.constraints.get(c).cloned().unwrap();
-                        if let Some(c_comp) = self.computed.get_mut(c) {
-                            let child_cross = if is_row_dir { c_comp.h } else { c_comp.w };
-                            let mut cross_offset = 0.0;
-                            let effective_align = match c_cons.align_self {
-                                AlignSelf::Start => AlignItems::Start,
-                                AlignSelf::Center => AlignItems::Center,
-                                AlignSelf::End => AlignItems::End,
-                                AlignSelf::Stretch => AlignItems::Stretch,
-                                AlignSelf::Auto => cons.align_items,
-                            };
-
-                            match effective_align {
-                                AlignItems::Center => {
-                                    cross_offset = (line_cross_max - child_cross) / 2.0
-                                }
-                                AlignItems::End => cross_offset = line_cross_max - child_cross,
-                                AlignItems::Stretch => {
-                                    if is_row_dir && !matches!(c_cons.height, Size::Fixed(_)) {
-                                        c_comp.h = line_cross_max;
-                                    } else if !is_row_dir && !matches!(c_cons.width, Size::Fixed(_))
-                                    {
-                                        c_comp.w = line_cross_max;
-                                    }
-                                }
-                                AlignItems::Start => {}
-                            }
-
-                            if is_row_dir {
-                                let child_x = if is_rev {
-                                    cursor_main - c_comp.w
-                                } else {
-                                    cursor_main
-                                };
-                                c_comp.x = child_x;
-                                c_comp.y = cur_cross_start + cross_offset;
-                                if is_rev {
-                                    cursor_main -= c_comp.w + space_between;
-                                } else {
-                                    cursor_main += c_comp.w + space_between;
-                                }
-                            } else {
-                                let child_y = if is_rev {
-                                    cursor_main - c_comp.h
-                                } else {
-                                    cursor_main
-                                };
-                                c_comp.x = cur_cross_start + cross_offset;
-                                c_comp.y = child_y;
-                                if is_rev {
-                                    cursor_main -= c_comp.h + space_between;
-                                } else {
-                                    cursor_main += c_comp.h + space_between;
-                                }
-                            }
-                        }
-                    }
-
-                    cur_cross_start += line_cross_max + cons.gap;
-                    line_start = line_end;
-                }
-                continue;
-            }
-
-            // Standard Flex Layout (No-Wrap)
-            let mut total_main = 0.0;
-            let mut child_count = 0;
-
-            let mut curr = self.first_child(node);
-            while let Some(child) = curr {
-                let is_abs = self
-                    .constraints
-                    .get(child)
-                    .is_some_and(|c| matches!(c.positioning, PositionStrategy::Absolute { .. }));
-                if !is_abs && let Some(c_comp) = self.computed.get(child) {
-                    total_main += if is_row_dir { c_comp.w } else { c_comp.h };
-                    child_count += 1;
-                }
-                curr = self.next_sibling(child);
-            }
-
-            if child_count > 1 {
-                total_main += cons.gap * (child_count - 1) as f32;
-            }
-
-            let remaining_main = (inner_main - total_main).max(0.0);
-            let mut start_main_offset = 0.0;
-            let mut space_between = cons.gap;
-
-            match cons.justify_content {
-                JustifyContent::Center => start_main_offset = remaining_main / 2.0,
-                JustifyContent::End => start_main_offset = remaining_main,
-                JustifyContent::SpaceBetween => {
-                    if child_count > 1 {
-                        space_between = remaining_main / (child_count - 1) as f32 + cons.gap;
-                    }
-                }
-                JustifyContent::SpaceAround => {
-                    if child_count > 0 {
-                        space_between = remaining_main / child_count as f32 + cons.gap;
-                        start_main_offset = (space_between - cons.gap) / 2.0;
-                    }
-                }
-                JustifyContent::SpaceEvenly => {
-                    if child_count > 0 {
-                        space_between = remaining_main / (child_count + 1) as f32 + cons.gap;
-                        start_main_offset = space_between - cons.gap;
-                    }
-                }
-                JustifyContent::Start => {}
-            }
-
-            let mut cursor_main = if is_row_dir {
-                if is_rev {
-                    base_x + comp.w - off_r - start_main_offset
-                } else {
-                    base_x + off_l + start_main_offset
-                }
-            } else {
-                if is_rev {
-                    base_y + comp.h - off_b - start_main_offset
-                } else {
-                    base_y + off_t + start_main_offset
-                }
-            };
-
-            // Layout children forward or reverse
-            let mut children_order = self.children(node);
-            if is_rev {
-                children_order.reverse();
-            }
-
-            for child in children_order {
-                let c_cons = self.constraints.get(child).cloned().unwrap();
-                if let Some(c_comp) = self.computed.get_mut(child) {
-                    if let PositionStrategy::Absolute {
-                        top,
-                        left,
-                        bottom,
-                        right,
-                    } = c_cons.positioning
-                    {
-                        let mut abs_x = base_x;
-                        let mut abs_y = base_y;
-                        if left.is_finite() {
-                            abs_x = base_x + left;
-                        } else if right.is_finite() {
-                            abs_x = base_x + comp.w - c_comp.w - right;
-                        }
-                        if top.is_finite() {
-                            abs_y = base_y + top;
-                        } else if bottom.is_finite() {
-                            abs_y = base_y + comp.h - c_comp.h - bottom;
-                        }
-                        c_comp.x = abs_x;
-                        c_comp.y = abs_y;
-                    } else {
-                        let child_cross = if is_row_dir { c_comp.h } else { c_comp.w };
-                        let mut cross_offset = 0.0;
-                        let effective_align = match c_cons.align_self {
-                            AlignSelf::Start => AlignItems::Start,
-                            AlignSelf::Center => AlignItems::Center,
-                            AlignSelf::End => AlignItems::End,
-                            AlignSelf::Stretch => AlignItems::Stretch,
-                            AlignSelf::Auto => cons.align_items,
-                        };
-
-                        match effective_align {
-                            AlignItems::Center => cross_offset = (inner_cross - child_cross) / 2.0,
-                            AlignItems::End => cross_offset = inner_cross - child_cross,
-                            AlignItems::Stretch => {
-                                if is_row_dir && !matches!(c_cons.height, Size::Fixed(_)) {
-                                    c_comp.h = inner_cross;
-                                } else if !is_row_dir && !matches!(c_cons.width, Size::Fixed(_)) {
-                                    c_comp.w = inner_cross;
-                                }
-                            }
-                            AlignItems::Start => {}
-                        }
-
-                        if is_row_dir {
-                            let child_x = if is_rev {
-                                cursor_main - c_comp.w
-                            } else {
-                                cursor_main
-                            };
-                            c_comp.x = child_x;
-                            c_comp.y = cross_start + cross_offset;
-                            if is_rev {
-                                cursor_main -= c_comp.w + space_between;
-                            } else {
-                                cursor_main += c_comp.w + space_between;
-                            }
-                        } else {
-                            let child_y = if is_rev {
-                                cursor_main - c_comp.h
-                            } else {
-                                cursor_main
-                            };
-                            c_comp.x = cross_start + cross_offset;
-                            c_comp.y = child_y;
-                            if is_rev {
-                                cursor_main -= c_comp.h + space_between;
-                            } else {
-                                cursor_main += c_comp.h + space_between;
-                            }
-                        }
-                    }
-                }
+            match cons.layout_mode {
+                LayoutMode::Flex => flex::align_and_place(self, node, &cons, comp),
+                LayoutMode::Grid => grid::align_and_place(self, node, &cons, comp),
+                LayoutMode::None => {}
             }
         }
 
@@ -2314,6 +1115,9 @@ impl LayoutEngine {
         }
 
         let cons = self.constraints.get(node);
+        if cons.is_some_and(|c| c.layout_mode == LayoutMode::None) {
+            return;
+        }
         let unclipped = cons.is_some_and(|c| c.unclipped);
         let current_clip = if unclipped { viewport } else { current_clip };
         let has_clip = if unclipped { true } else { has_clip };
@@ -2522,6 +1326,7 @@ impl LayoutEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{AlignItems, FlexDirection};
 
     fn dummy_measure(
         _node: NodeId,
@@ -2813,7 +1618,7 @@ mod tests {
         row_cons.width = Size::Fill;
         row_cons.height = Size::Fit;
         row_cons.flex_direction = FlexDirection::Row;
-        row_cons.gap = 4.0;
+        row_cons.set_gap(4.0);
         row_cons.align_items = AlignItems::Center;
         engine.set_constraints(row, row_cons);
 

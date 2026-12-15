@@ -178,6 +178,80 @@ impl MulAssign<f32> for Vector2 {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LayoutMode {
+    #[default]
+    Flex,
+    Grid,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum GridTrack {
+    Fixed(f32),
+    Fr(f32),
+    Percent(f32),
+    #[default]
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum GridAutoFlow {
+    #[default]
+    Row,
+    Column,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridPlacement {
+    pub start: Option<u16>,
+    pub span: u16,
+}
+
+impl Default for GridPlacement {
+    fn default() -> Self {
+        Self {
+            start: None,
+            span: 1,
+        }
+    }
+}
+
+impl GridPlacement {
+    pub fn auto() -> Self {
+        Self::default()
+    }
+
+    pub fn at(index: u16) -> Self {
+        Self {
+            start: Some(index),
+            span: 1,
+        }
+    }
+
+    pub fn span(span: u16) -> Self {
+        Self {
+            start: None,
+            span: span.max(1),
+        }
+    }
+
+    pub fn at_span(index: u16, span: u16) -> Self {
+        Self {
+            start: Some(index),
+            span: span.max(1),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GridTemplate {
+    pub columns: Vec<GridTrack>,
+    pub rows: Vec<GridTrack>,
+    pub auto_columns: GridTrack,
+    pub auto_rows: GridTrack,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FlexDirection {
     Row,
@@ -305,13 +379,21 @@ pub struct Constraints {
     pub max_height: f32,
     pub aspect_ratio: f32,
 
+    pub layout_mode: LayoutMode,
     pub positioning: PositionStrategy,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
+    pub justify_items: AlignItems,
+    pub justify_self: AlignSelf,
     pub align_items: AlignItems,
     pub align_self: AlignSelf,
-    pub gap: f32,
+    pub row_gap: f32,
+    pub column_gap: f32,
+
+    pub grid_auto_flow: GridAutoFlow,
+    pub grid_column: GridPlacement,
+    pub grid_row: GridPlacement,
 
     pub flex_grow: f32,
     pub flex_shrink: f32,
@@ -338,13 +420,21 @@ impl Default for Constraints {
             max_height: f32::INFINITY,
             aspect_ratio: 0.0,
 
+            layout_mode: LayoutMode::Flex,
             positioning: PositionStrategy::Inflow,
             flex_direction: FlexDirection::Column,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::Start,
+            justify_items: AlignItems::Start,
+            justify_self: AlignSelf::Auto,
             align_items: AlignItems::Start,
             align_self: AlignSelf::Auto,
-            gap: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+
+            grid_auto_flow: GridAutoFlow::Row,
+            grid_column: GridPlacement::default(),
+            grid_row: GridPlacement::default(),
 
             flex_grow: 0.0,
             flex_shrink: 0.0,
@@ -363,6 +453,19 @@ impl Default for Constraints {
 }
 
 impl Constraints {
+    /// Sets both `row_gap` and `column_gap` to `gap`.
+    pub fn with_gap(mut self, gap: f32) -> Self {
+        self.row_gap = gap;
+        self.column_gap = gap;
+        self
+    }
+
+    /// Sets both `row_gap` and `column_gap` to `gap` in place.
+    pub fn set_gap(&mut self, gap: f32) {
+        self.row_gap = gap;
+        self.column_gap = gap;
+    }
+
     /// Sets whether this node bypasses ancestor scissor clipping, escaping to viewport boundaries.
     pub fn with_unclipped(mut self, unclipped: bool) -> Self {
         self.unclipped = unclipped;
@@ -411,11 +514,26 @@ impl Constraints {
         if other.aspect_ratio != 0.0 {
             self.aspect_ratio = other.aspect_ratio;
         }
+        if other.layout_mode != LayoutMode::Flex {
+            self.layout_mode = other.layout_mode;
+        }
         if other.positioning != PositionStrategy::Inflow {
             self.positioning = other.positioning;
         }
+        if other.flex_direction != FlexDirection::Column {
+            self.flex_direction = other.flex_direction;
+        }
+        if other.flex_wrap != FlexWrap::NoWrap {
+            self.flex_wrap = other.flex_wrap;
+        }
         if other.justify_content != JustifyContent::Start {
             self.justify_content = other.justify_content;
+        }
+        if other.justify_items != AlignItems::Start {
+            self.justify_items = other.justify_items;
+        }
+        if other.justify_self != AlignSelf::Auto {
+            self.justify_self = other.justify_self;
         }
         if other.align_items != AlignItems::Start {
             self.align_items = other.align_items;
@@ -423,8 +541,20 @@ impl Constraints {
         if other.align_self != AlignSelf::Auto {
             self.align_self = other.align_self;
         }
-        if other.gap != 0.0 {
-            self.gap = other.gap;
+        if other.row_gap != 0.0 {
+            self.row_gap = other.row_gap;
+        }
+        if other.column_gap != 0.0 {
+            self.column_gap = other.column_gap;
+        }
+        if other.grid_auto_flow != GridAutoFlow::Row {
+            self.grid_auto_flow = other.grid_auto_flow;
+        }
+        if other.grid_column != GridPlacement::default() {
+            self.grid_column = other.grid_column;
+        }
+        if other.grid_row != GridPlacement::default() {
+            self.grid_row = other.grid_row;
         }
         if other.flex_grow != 0.0 {
             self.flex_grow = other.flex_grow;
