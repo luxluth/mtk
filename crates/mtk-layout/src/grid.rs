@@ -1,5 +1,5 @@
 use super::engine::LayoutEngine;
-use super::flex::{effective_align, justify_offsets, place_absolute_child};
+use super::flex::{self, effective_align, justify_offsets, place_absolute_child};
 use super::sparse_set::NodeId;
 use super::types::{
     AlignItems, Computed, Constraints, GridAutoFlow, GridTemplate, GridTrack, GridTrackMax,
@@ -20,6 +20,8 @@ pub(crate) struct GridScratch {
     pub items: Vec<GridItemPlacement>,
     pub occupied: Vec<bool>,
     pub col_sizes: Vec<f32>,
+    /// Per-item track sizing contributions, in `items` order.
+    pub contributions: Vec<f32>,
     pub row_sizes: Vec<f32>,
     pub col_offsets: Vec<f32>,
     pub row_offsets: Vec<f32>,
@@ -384,9 +386,13 @@ fn grow_tracks(sizes: &mut [f32], specs: &[TrackSpec], tracks: &[usize], mut ext
 /// percentage tracks first, then intrinsic tracks from the items placed in them
 /// (items spanning a flexible track are left to the flexible step), then
 /// flexible tracks, either from the free space (definite size) or from the
-/// items in them (indefinite size).
+/// items in them (indefinite size). With `stretch_auto`, space left over in a
+/// definite size goes to the tracks whose maximum is `auto`, as CSS does under
+/// `align-content: normal`.
+///
+/// `contributions` holds each item's size along this axis, in `items` order.
+#[allow(clippy::too_many_arguments)]
 fn resolve_tracks(
-    engine: &LayoutEngine,
     explicit: &[GridTrack],
     auto_track: GridTrack,
     count: usize,
@@ -394,6 +400,8 @@ fn resolve_tracks(
     gap: f32,
     is_col: bool,
     items: &[GridItemPlacement],
+    contributions: &[f32],
+    stretch_auto: bool,
     out_sizes: &mut Vec<f32>,
 ) -> f32 {
     out_sizes.clear();
@@ -414,36 +422,25 @@ fn resolve_tracks(
         };
         (start.min(count), (start + span).min(count))
     };
-    let item_size = |item: &GridItemPlacement| {
-        engine
-            .computed
-            .get(item.node)
-            .map(|c| if is_col { c.w } else { c.h })
-    };
     let spans_flexible = |start: usize, end: usize| specs[start..end].iter().any(|t| t.flexible);
 
     // Intrinsic tracks: single-span items first.
-    for item in items {
+    for (item, &size) in items.iter().zip(contributions) {
         let (start, end) = item_span(item);
         if end - start != 1 || !specs[start].intrinsic {
             continue;
         }
-        if let Some(size) = item_size(item) {
-            let t = specs[start];
-            out_sizes[start] = out_sizes[start].max(size.min(t.cap)).max(t.base);
-        }
+        let t = specs[start];
+        out_sizes[start] = out_sizes[start].max(size.min(t.cap)).max(t.base);
     }
 
     // Intrinsic tracks: items spanning several tracks, none of them flexible.
     let mut grow = Vec::new();
-    for item in items {
+    for (item, &size) in items.iter().zip(contributions) {
         let (start, end) = item_span(item);
         if end - start <= 1 || spans_flexible(start, end) {
             continue;
         }
-        let Some(size) = item_size(item) else {
-            continue;
-        };
         let current: f32 =
             out_sizes[start..end].iter().sum::<f32>() + gap * (end - start - 1) as f32;
         if size > current {
@@ -502,14 +499,11 @@ fn resolve_tracks(
                 .filter(|t| t.flexible && t.flex > 0.0)
                 .map(|t| t.base / t.flex)
                 .fold(0.0f32, f32::max);
-            for item in items {
+            for (item, &size) in items.iter().zip(contributions) {
                 let (start, end) = item_span(item);
                 if start == end || !spans_flexible(start, end) {
                     continue;
                 }
-                let Some(size) = item_size(item) else {
-                    continue;
-                };
                 let weight: f32 = specs[start..end].iter().map(|t| t.flex).sum();
                 if weight <= 0.0 {
                     continue;
@@ -529,7 +523,92 @@ fn resolve_tracks(
         }
     }
 
+    if stretch_auto && avail.is_finite() {
+        let free = avail - out_sizes.iter().sum::<f32>() - total_gaps;
+        if free > 0.0 {
+            let auto_max: Vec<usize> = (0..count)
+                .filter(|&i| specs[i].intrinsic && specs[i].cap.is_infinite())
+                .collect();
+            grow_tracks(out_sizes, &specs, &auto_max, free);
+        }
+    }
+
     out_sizes.iter().sum::<f32>() + total_gaps
+}
+
+/// Fills `out` with the size each item contributes to track sizing along one
+/// axis, in `items` order.
+///
+/// An item sized `Fill` on that axis takes its size from its grid area, which is
+/// what is being resolved, so it contributes the size of its content instead, as
+/// a stretched item does in CSS. Other items contribute their computed size.
+fn item_contributions(
+    engine: &mut LayoutEngine,
+    items: &[GridItemPlacement],
+    is_col: bool,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    for item in items {
+        let comp = engine.computed.get(item.node).copied().unwrap_or_default();
+        let Some(cons) = engine.constraints.get(item.node).cloned() else {
+            out.push(0.0);
+            continue;
+        };
+        let fill = if is_col {
+            cons.width == Size::Fill
+        } else {
+            cons.height == Size::Fill
+        };
+        // Text items are measured against their resolved width later on, and
+        // grow their computed height to fit, so their computed size stands.
+        let size = if fill && !engine.texts.has(item.node) {
+            let (w, h) = match cons.layout_mode {
+                LayoutMode::Flex => {
+                    flex::compute_fit_size(engine, item.node, &cons, comp.w, comp.h)
+                }
+                LayoutMode::Grid => compute_fit_size(engine, item.node, &cons, comp.w, comp.h),
+                LayoutMode::None => (0.0, 0.0),
+            };
+            let mut content = comp;
+            if is_col {
+                content.w = w
+                    + cons.padding.left
+                    + cons.border.left
+                    + cons.padding.right
+                    + cons.border.right;
+            } else {
+                content.h = h
+                    + cons.padding.top
+                    + cons.border.top
+                    + cons.padding.bottom
+                    + cons.border.bottom;
+            }
+            LayoutEngine::clamp_min_max(&mut content, &cons);
+            if is_col { content.w } else { content.h }
+        } else if is_col {
+            comp.w
+        } else {
+            comp.h
+        };
+        out.push(size);
+    }
+}
+
+/// Fills `out` with each item's computed size along one axis, in `items` order.
+fn computed_sizes(
+    engine: &LayoutEngine,
+    items: &[GridItemPlacement],
+    is_col: bool,
+    out: &mut Vec<f32>,
+) {
+    out.clear();
+    out.extend(items.iter().map(|item| {
+        engine
+            .computed
+            .get(item.node)
+            .map_or(0.0, |c| if is_col { c.w } else { c.h })
+    }));
 }
 
 fn span_size(sizes: &[f32], start: usize, span: usize, gap: f32) -> f32 {
@@ -570,9 +649,10 @@ pub(crate) fn compute_fit_size(
     let items = std::mem::take(&mut engine.scratch_grid.items);
     let mut col_sizes = std::mem::take(&mut engine.scratch_grid.col_sizes);
     let mut row_sizes = std::mem::take(&mut engine.scratch_grid.row_sizes);
+    let mut contributions = std::mem::take(&mut engine.scratch_grid.contributions);
 
+    item_contributions(engine, &items, true, &mut contributions);
     let total_w = resolve_tracks(
-        engine,
         &template.columns,
         template.auto_columns,
         num_cols,
@@ -580,10 +660,12 @@ pub(crate) fn compute_fit_size(
         cons.column_gap,
         true,
         &items,
+        &contributions,
+        false,
         &mut col_sizes,
     );
+    item_contributions(engine, &items, false, &mut contributions);
     let total_h = resolve_tracks(
-        engine,
         &template.rows,
         template.auto_rows,
         num_rows,
@@ -591,12 +673,15 @@ pub(crate) fn compute_fit_size(
         cons.row_gap,
         false,
         &items,
+        &contributions,
+        true,
         &mut row_sizes,
     );
 
     engine.scratch_grid.items = items;
     engine.scratch_grid.col_sizes = col_sizes;
     engine.scratch_grid.row_sizes = row_sizes;
+    engine.scratch_grid.contributions = contributions;
 
     (total_w, total_h)
 }
@@ -622,6 +707,7 @@ pub(crate) fn distribute_space<F>(
     let items = std::mem::take(&mut engine.scratch_grid.items);
     let mut col_sizes = std::mem::take(&mut engine.scratch_grid.col_sizes);
     let mut row_sizes = std::mem::take(&mut engine.scratch_grid.row_sizes);
+    let mut contributions = std::mem::take(&mut engine.scratch_grid.contributions);
 
     let col_avail = if cons.width == Size::Fit
         && template
@@ -633,8 +719,8 @@ pub(crate) fn distribute_space<F>(
     } else {
         inner_w
     };
+    item_contributions(engine, &items, true, &mut contributions);
     resolve_tracks(
-        engine,
         &template.columns,
         template.auto_columns,
         num_cols,
@@ -642,6 +728,8 @@ pub(crate) fn distribute_space<F>(
         cons.column_gap,
         true,
         &items,
+        &contributions,
+        false,
         &mut col_sizes,
     );
 
@@ -727,8 +815,8 @@ pub(crate) fn distribute_space<F>(
     } else {
         inner_h
     };
+    item_contributions(engine, &items, false, &mut contributions);
     let total_row_h = resolve_tracks(
-        engine,
         &template.rows,
         template.auto_rows,
         num_rows,
@@ -736,6 +824,8 @@ pub(crate) fn distribute_space<F>(
         cons.row_gap,
         false,
         &items,
+        &contributions,
+        true,
         &mut row_sizes,
     );
 
@@ -804,6 +894,7 @@ pub(crate) fn distribute_space<F>(
     engine.scratch_grid.items = items;
     engine.scratch_grid.col_sizes = col_sizes;
     engine.scratch_grid.row_sizes = row_sizes;
+    engine.scratch_grid.contributions = contributions;
 }
 
 /// Pass 5: Computes track offsets and aligns/places in-flow and absolute children.
@@ -854,9 +945,11 @@ pub(crate) fn align_and_place(
     let mut row_sizes = std::mem::take(&mut engine.scratch_grid.row_sizes);
     let mut col_offsets = std::mem::take(&mut engine.scratch_grid.col_offsets);
     let mut row_offsets = std::mem::take(&mut engine.scratch_grid.row_offsets);
+    let mut contributions = std::mem::take(&mut engine.scratch_grid.contributions);
 
+    // Items hold their final sizes from pass 4, `Fill` ones included.
+    computed_sizes(engine, &items, true, &mut contributions);
     let total_col_w = resolve_tracks(
-        engine,
         &template.columns,
         template.auto_columns,
         num_cols,
@@ -864,10 +957,12 @@ pub(crate) fn align_and_place(
         cons.column_gap,
         true,
         &items,
+        &contributions,
+        false,
         &mut col_sizes,
     );
+    computed_sizes(engine, &items, false, &mut contributions);
     resolve_tracks(
-        engine,
         &template.rows,
         template.auto_rows,
         num_rows,
@@ -875,6 +970,8 @@ pub(crate) fn align_and_place(
         cons.row_gap,
         false,
         &items,
+        &contributions,
+        true,
         &mut row_sizes,
     );
 
@@ -947,6 +1044,7 @@ pub(crate) fn align_and_place(
     engine.scratch_grid.row_sizes = row_sizes;
     engine.scratch_grid.col_offsets = col_offsets;
     engine.scratch_grid.row_offsets = row_offsets;
+    engine.scratch_grid.contributions = contributions;
 }
 
 #[cfg(test)]
@@ -1535,5 +1633,157 @@ mod tests {
         );
         assert!(GridTrack::minmax(10.0, crate::GridTrackMax::Fr(1.0)).is_flexible());
         assert!(!GridTrack::minmax(10.0, crate::GridTrackMax::Auto).is_flexible());
+    }
+
+    /// Auto rows must fit the content of items whose height is `Fill`.
+    /// The item holds a 35 px child; the row (and the item) stay at 0.
+    #[test]
+    fn test_grid_auto_row_fits_fill_item_content() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(600),
+                height: Size::Fit,
+                layout_mode: LayoutMode::Grid,
+                column_gap: 10.0,
+                ..Default::default()
+            },
+        );
+        engine.set_grid(
+            root,
+            GridTemplate {
+                columns: GridTrack::repeat(2, GridTrack::Fr(1.0)),
+                ..Default::default()
+            },
+        );
+
+        let mut items = Vec::new();
+        for _ in 0..2 {
+            let item = engine.create_node();
+            engine.set_constraints(
+                item,
+                Constraints {
+                    width: Size::Fill,
+                    height: Size::Fill,
+                    ..Default::default()
+                },
+            );
+            engine.append(root, item);
+            let child = engine.create_node();
+            engine.set_constraints(
+                child,
+                Constraints {
+                    width: Size::Fixed(35),
+                    height: Size::Fixed(35),
+                    ..Default::default()
+                },
+            );
+            engine.append(item, child);
+            items.push(item);
+        }
+        engine.root_attach(root);
+        engine.compute_layout(600.0, 400.0, dummy_measure);
+
+        let c0 = engine.get_computed(items[0]).unwrap();
+        assert_eq!((c0.w, c0.h), (295.0, 35.0));
+        assert_eq!(engine.get_computed(root).unwrap().h, 35.0);
+    }
+
+    /// In a container with a definite height, auto rows stretch to fill the
+    /// leftover space (CSS `align-content: normal`). Here the row stays at 0.
+    #[test]
+    fn test_grid_auto_rows_stretch_in_definite_container() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(600),
+                height: Size::Fixed(50),
+                layout_mode: LayoutMode::Grid,
+                column_gap: 10.0,
+                align_items: AlignItems::Stretch,
+                ..Default::default()
+            },
+        );
+        engine.set_grid(
+            root,
+            GridTemplate {
+                columns: GridTrack::repeat(2, GridTrack::Fr(1.0)),
+                ..Default::default()
+            },
+        );
+        let item = engine.create_node();
+        engine.set_constraints(
+            item,
+            Constraints {
+                width: Size::Fill,
+                height: Size::Fill,
+                ..Default::default()
+            },
+        );
+        engine.append(root, item);
+        engine.root_attach(root);
+        engine.compute_layout(600.0, 400.0, dummy_measure);
+
+        assert_eq!(engine.get_computed(item).unwrap().h, 50.0);
+    }
+
+    /// Auto columns fit the content of items whose width is `Fill`, rather than
+    /// a width the item had before its column was sized.
+    #[test]
+    fn test_grid_auto_columns_fit_fill_item_content() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(600),
+                height: Size::Fixed(100),
+                layout_mode: LayoutMode::Grid,
+                ..Default::default()
+            },
+        );
+        engine.set_grid(
+            root,
+            GridTemplate {
+                columns: vec![GridTrack::Auto, GridTrack::Auto],
+                ..Default::default()
+            },
+        );
+
+        let mut items = Vec::new();
+        for w in [40, 60] {
+            let item = engine.create_node();
+            engine.set_constraints(
+                item,
+                Constraints {
+                    width: Size::Fill,
+                    height: Size::Fill,
+                    ..Default::default()
+                },
+            );
+            engine.append(root, item);
+            let child = engine.create_node();
+            engine.set_constraints(
+                child,
+                Constraints {
+                    width: Size::Fixed(w),
+                    height: Size::Fixed(20),
+                    ..Default::default()
+                },
+            );
+            engine.append(item, child);
+            items.push(item);
+        }
+        engine.root_attach(root);
+        engine.compute_layout(600.0, 400.0, dummy_measure);
+
+        let c0 = *engine.get_computed(items[0]).unwrap();
+        let c1 = *engine.get_computed(items[1]).unwrap();
+        assert_eq!((c0.x, c0.w, c0.h), (0.0, 40.0, 100.0));
+        assert_eq!((c1.x, c1.w, c1.h), (40.0, 60.0, 100.0));
     }
 }
