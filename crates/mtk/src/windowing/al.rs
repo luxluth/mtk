@@ -384,7 +384,7 @@ where
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
-        event_loop.run_app(self).unwrap();
+        event_loop.run_app(Box::new(self)).unwrap();
     }
 
     pub fn present(self) {

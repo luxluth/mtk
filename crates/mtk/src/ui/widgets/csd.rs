@@ -522,34 +522,50 @@ impl<V> CsdFrame<V> {
 
         let (radius, border_edges, shadow) = if is_max_or_fullscreen || tiled.is_all() {
             (Radius::all(0.0), Edges::all(0.0), BoxShadow::default())
-        } else if tiled.is_any() {
+        } else if !tiled.is_empty() {
             let r = Radius {
-                tl: if tiled.top || tiled.left {
+                tl: if tiled.contains(TiledEdges::TOP) || tiled.contains(TiledEdges::LEFT) {
                     0.0
                 } else {
                     base_radius
                 },
-                tr: if tiled.top || tiled.right {
+                tr: if tiled.contains(TiledEdges::TOP) || tiled.contains(TiledEdges::RIGHT) {
                     0.0
                 } else {
                     base_radius
                 },
-                bl: if tiled.bottom || tiled.left {
+                bl: if tiled.contains(TiledEdges::BOTTOM) || tiled.contains(TiledEdges::LEFT) {
                     0.0
                 } else {
                     base_radius
                 },
-                br: if tiled.bottom || tiled.right {
+                br: if tiled.contains(TiledEdges::BOTTOM) || tiled.contains(TiledEdges::RIGHT) {
                     0.0
                 } else {
                     base_radius
                 },
             };
             let b = Edges {
-                top: if tiled.top { 0.0 } else { base_border_width },
-                right: if tiled.right { 0.0 } else { base_border_width },
-                bottom: if tiled.bottom { 0.0 } else { base_border_width },
-                left: if tiled.left { 0.0 } else { base_border_width },
+                top: if tiled.contains(TiledEdges::TOP) {
+                    0.0
+                } else {
+                    base_border_width
+                },
+                right: if tiled.contains(TiledEdges::RIGHT) {
+                    0.0
+                } else {
+                    base_border_width
+                },
+                bottom: if tiled.contains(TiledEdges::BOTTOM) {
+                    0.0
+                } else {
+                    base_border_width
+                },
+                left: if tiled.contains(TiledEdges::LEFT) {
+                    0.0
+                } else {
+                    base_border_width
+                },
             };
             (r, b, BoxShadow::default())
         } else {
@@ -582,7 +598,7 @@ impl<V> CsdFrame<V> {
             st = st.border(0.0, Color::transparent);
             st.base_effects.box_shadow = BoxShadow::default();
             st.base_effects.additional_shadows.clear();
-        } else if tiled.is_any() {
+        } else if !tiled.is_empty() {
             st = st.corner_radius_precise(radius);
             st = st.border_edges(border_edges, border_color);
             st.base_effects.box_shadow = BoxShadow::default();
@@ -630,7 +646,7 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
 
         let is_max_or_fullscreen = ctx.is_window_maximized() || ctx.is_window_fullscreen();
         let tiled_edges = ctx.window_tiled_edges();
-        let is_tiled_or_max = is_max_or_fullscreen || tiled_edges.is_any();
+        let is_tiled_or_max = is_max_or_fullscreen || !tiled_edges.is_empty();
         let root_padding = if is_tiled_or_max || self.shadow_margin <= 0.0 {
             Edges::all(0.0)
         } else {
@@ -662,7 +678,7 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         let is_max_or_fullscreen = ctx.is_window_maximized() || ctx.is_window_fullscreen();
         let current_tiled_edges = ctx.window_tiled_edges();
-        let current_tiled_or_max = is_max_or_fullscreen || current_tiled_edges.is_any();
+        let current_tiled_or_max = is_max_or_fullscreen || !current_tiled_edges.is_empty();
 
         if is_max_or_fullscreen != element.is_max_or_fullscreen
             || current_tiled_edges != element.tiled_edges
@@ -779,10 +795,10 @@ impl<V> CsdFrame<V> {
             return None;
         }
 
-        let near_left = !tiled.left && x <= fx + bw;
-        let near_right = !tiled.right && x >= fx + fw - bw;
-        let near_top = !tiled.top && y <= fy + bw;
-        let near_bottom = !tiled.bottom && y >= fy + fh - bw;
+        let near_left = !tiled.contains(TiledEdges::LEFT) && x <= fx + bw;
+        let near_right = !tiled.contains(TiledEdges::RIGHT) && x >= fx + fw - bw;
+        let near_top = !tiled.contains(TiledEdges::TOP) && y <= fy + bw;
+        let near_bottom = !tiled.contains(TiledEdges::BOTTOM) && y >= fy + fh - bw;
 
         match (near_top, near_bottom, near_left, near_right) {
             (true, _, true, _) => Some(ResizeDirection::NorthWest),
@@ -945,7 +961,7 @@ mod tests {
         let node = View::<()>::get_node(&frame, &element);
         assert!(ctx.layout.is_valid(node.0));
         assert!(!element.is_max_or_fullscreen);
-        assert!(!element.tiled_edges.is_any());
+        assert!(element.tiled_edges.is_empty());
         View::<()>::teardown(&frame, &mut ctx, &mut element);
     }
 
@@ -956,23 +972,18 @@ mod tests {
 
         let mut element = View::<()>::build(&frame, &mut ctx);
         assert!(!element.is_max_or_fullscreen);
-        assert!(!element.tiled_edges.is_any());
+        assert!(element.tiled_edges.is_empty());
 
         // Simulate snapping to left edge (half-screen tiled)
-        ctx.set_window_tiled_edges_override(Some(TiledEdges {
-            top: false,
-            right: false,
-            bottom: false,
-            left: true,
-        }));
+        ctx.set_window_tiled_edges_override(Some(TiledEdges::LEFT));
         View::<()>::rebuild(&frame, &frame, &mut ctx, &mut element);
-        assert!(element.tiled_edges.left);
-        assert!(!element.tiled_edges.right);
+        assert!(element.tiled_edges.contains(TiledEdges::LEFT));
+        assert!(!element.tiled_edges.contains(TiledEdges::RIGHT));
 
         // Simulate restoring to floating
         ctx.set_window_tiled_override(Some(false));
         View::<()>::rebuild(&frame, &frame, &mut ctx, &mut element);
-        assert!(!element.tiled_edges.is_any());
+        assert!(element.tiled_edges.is_empty());
 
         View::<()>::teardown(&frame, &mut ctx, &mut element);
     }

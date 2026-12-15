@@ -17,10 +17,10 @@ pub mod ui;
 pub mod windowing;
 
 use crate::ui::morph::{MorphId, MorphInfo, MorphPair, MorphTransition};
-use ::winit::keyboard::ModifiersState;
 pub use ::winit::cursor::CursorIcon;
-pub use ::winit::window::{ResizeDirection, Theme, TiledEdges};
+use ::winit::keyboard::ModifiersState;
 use ::winit::window::Window;
+pub use ::winit::window::{ResizeDirection, Theme, TiledEdges};
 pub use mtk_macro::Lens;
 
 pub use crate::accessibility::{AccessibleInfo, AccessibleView, AccessibleViewExt};
@@ -46,16 +46,16 @@ pub use crate::ui::widgets::{
     TooltipPlacement,
 };
 pub use crate::ui::{
-    Adaptive, AdaptiveElement, BoxedElement, BoxedView, BoxedViewExt, DragContext, DragPhase,
+    ActionButton, ActionButtons, ActionButtonsElement, Adaptive, AdaptiveElement, BoxedElement,
+    BoxedView, BoxedViewExt, CsdFrame, CsdFrameElement, CsdFrameExt, DragContext, DragPhase,
     Either, Focusable, FocusableExt, KeyEvent, KeyEventContext, Keyed, KeyedViewSequence, Motion,
     MotionOffset, MouseActionKind, MouseEventContext, MouseHandler, OsDraggable,
     OsDraggableElement, OsDraggableExt, Overlay, OverlayElement, OverlayPlacement, PageTransition,
     Presence, PresenceViewExt, ResizeElement, ResizeHandler, Router, ScrollContext, ScrollHandler,
     ScrollSource, ThumbScrollContext, ThumbScrollHandler, Transition, TransitionOrder,
-    ViewEitherExt, ViewEventExt, ViewOverlayExt, ViewStyleExt, adaptive, boxed,
-    compute_overlay_position, either, keyed, keyed_sequence, os_draggable, overlay, presence,
-    router, ActionButton, ActionButtons, ActionButtonsElement, CsdFrame, CsdFrameElement,
-    CsdFrameExt, WindowControls, WindowControlsElement, action_buttons, csd_frame, window_controls,
+    ViewEitherExt, ViewEventExt, ViewOverlayExt, ViewStyleExt, WindowControls,
+    WindowControlsElement, action_buttons, adaptive, boxed, compute_overlay_position, csd_frame,
+    either, keyed, keyed_sequence, os_draggable, overlay, presence, router, window_controls,
 };
 pub use accesskit::{Action, ActionData, ActionRequest, Role, TreeUpdate};
 use std::cell::RefCell;
@@ -222,7 +222,7 @@ impl Context {
             theme: None,
             close_requested: false,
             window_tiled_override: None,
-            window_tiled_edges: TiledEdges::default(),
+            window_tiled_edges: TiledEdges::empty(),
 
             morph_registry: HashMap::new(),
             morph_nodes_by_id: HashMap::new(),
@@ -715,7 +715,9 @@ impl Context {
 
     /// Returns `true` if the application window is currently in fullscreen mode.
     pub fn is_window_fullscreen(&self) -> bool {
-        self.window.as_ref().map_or(false, |w| w.fullscreen().is_some())
+        self.window
+            .as_ref()
+            .map_or(false, |w| w.fullscreen().is_some())
     }
 
     /// Toggles fullscreen mode on the application window.
@@ -728,21 +730,16 @@ impl Context {
     pub fn window_tiled_edges(&self) -> TiledEdges {
         if let Some(tiled) = self.window_tiled_override {
             if tiled {
-                if self.window_tiled_edges.is_any() {
+                if !self.window_tiled_edges.is_empty() {
                     self.window_tiled_edges
                 } else {
-                    TiledEdges {
-                        top: true,
-                        right: true,
-                        bottom: true,
-                        left: true,
-                    }
+                    TiledEdges::all()
                 }
             } else {
-                TiledEdges::default()
+                TiledEdges::empty()
             }
         } else if let Some(window) = self.window.as_ref() {
-            window.tiled_edges()
+            window.tiled_edges().unwrap_or(TiledEdges::empty())
         } else {
             self.window_tiled_edges
         }
@@ -754,10 +751,10 @@ impl Context {
             return tiled;
         }
         if let Some(window) = self.window.as_ref() {
-            if window.is_tiled() {
+            if window.tiled_edges().is_some_and(|e| !e.is_empty()) {
                 return true;
             }
-        } else if self.window_tiled_edges.is_any() {
+        } else if !self.window_tiled_edges.is_empty() {
             return true;
         }
         self.is_window_maximized() || self.is_window_fullscreen()
@@ -767,7 +764,7 @@ impl Context {
     pub fn set_window_tiled_override(&mut self, tiled: Option<bool>) {
         self.window_tiled_override = tiled;
         if tiled == Some(false) {
-            self.window_tiled_edges = TiledEdges::default();
+            self.window_tiled_edges = TiledEdges::empty();
         }
     }
 
@@ -775,10 +772,10 @@ impl Context {
     pub fn set_window_tiled_edges_override(&mut self, edges: Option<TiledEdges>) {
         if let Some(e) = edges {
             self.window_tiled_edges = e;
-            self.window_tiled_override = Some(e.is_any());
+            self.window_tiled_override = Some(!e.is_empty());
         } else {
             self.window_tiled_override = None;
-            self.window_tiled_edges = TiledEdges::default();
+            self.window_tiled_edges = TiledEdges::empty();
         }
     }
 
