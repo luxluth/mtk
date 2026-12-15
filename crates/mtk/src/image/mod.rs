@@ -305,6 +305,11 @@ impl std::fmt::Debug for SvgData {
     }
 }
 
+/// System fonts for `<text>` in SVGs, shared by every parse. The font database is
+/// only loaded the first time an SVG actually contains text.
+static SVG_FONTS: std::sync::LazyLock<resvg::usvg::FontdbResolver> =
+    std::sync::LazyLock::new(resvg::usvg::FontdbResolver::system);
+
 impl std::str::FromStr for SvgData {
     type Err = String;
 
@@ -357,7 +362,11 @@ impl SvgData {
         bytes: &[u8],
         opt: resvg::usvg::Options,
     ) -> Result<Self, String> {
-        let tree = resvg::usvg::Tree::from_data(bytes, &opt, &resvg::usvg::Resolvers::default())
+        let resolvers = resvg::usvg::Resolvers {
+            font: &*SVG_FONTS,
+            ..Default::default()
+        };
+        let tree = resvg::usvg::Tree::from_data(bytes, &opt, &resolvers)
             .map_err(|e| format!("Failed to parse SVG data: {e:?}"))?;
 
         let size = tree.size();
@@ -579,6 +588,32 @@ mod tests {
         assert_eq!(pixmap.width(), 200);
         assert_eq!(pixmap.height(), 200);
         assert!(!pixmap.data().is_empty());
+    }
+
+    #[test]
+    fn test_svg_text_is_rendered_with_system_fonts() {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        if db.is_empty() {
+            eprintln!("no system fonts available, skipping");
+            return;
+        }
+
+        let svg_str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+            <text x="4" y="30" font-family="sans-serif" font-size="28" fill="black">Hello</text>
+        </svg>"#;
+        let svg = SvgData::from_str(svg_str).expect("Valid SVG");
+        let pixmap = svg
+            .render_to_pixmap(120, 40, ObjectFit::Contain)
+            .expect("Render success");
+        let drawn = pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(drawn > 50, "expected text pixels, got {drawn}");
     }
 
     #[test]
