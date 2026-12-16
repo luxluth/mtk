@@ -147,12 +147,8 @@ impl Renderer {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Primary GPU Device"),
                 required_features: wgpu::Features::IMMEDIATES
-                    | if crate::windowing::frame_stats::stats_enabled() {
-                        // GPU frame timing, only when asked for.
-                        adapter.features() & wgpu::Features::TIMESTAMP_QUERY
-                    } else {
-                        wgpu::Features::empty()
-                    },
+                    // GPU frame timing, only when asked for.
+                    | crate::windowing::frame_stats::GpuTimer::wanted_features(&adapter),
                 required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::default(),
                 ..Default::default()
@@ -311,7 +307,7 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Render Encoder"),
             });
-        if let Some(timer) = &self.gpu_timer {
+        if let Some(timer) = &mut self.gpu_timer {
             timer.begin(&mut encoder);
         }
 
@@ -405,7 +401,7 @@ impl Renderer {
                         depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("scene pass")),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -422,6 +418,7 @@ impl Renderer {
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
+                    self.gpu_timer.as_mut(),
                 );
             }
 
@@ -466,7 +463,7 @@ impl Renderer {
                         depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("foreground pass")),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -504,6 +501,9 @@ impl Renderer {
                 surface_pass.set_bind_group(0, &self.scene.blit_bind_group, &[]);
                 surface_pass.set_immediates(0, bytemuck::bytes_of(&blit_immediate));
                 surface_pass.draw(0..6, 0..1);
+                if let Some(timer) = self.gpu_timer.as_mut() {
+                    timer.mark(&mut surface_pass, "scene blit");
+                }
 
                 execute_draw_batches(
                     &mut surface_pass,
@@ -517,6 +517,7 @@ impl Renderer {
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
+                    self.gpu_timer.as_mut(),
                 );
             }
 
@@ -562,7 +563,7 @@ impl Renderer {
                         depth_slice: None,
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("surface pass")),
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
@@ -579,6 +580,7 @@ impl Renderer {
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
+                    self.gpu_timer.as_mut(),
                 );
             }
 
@@ -595,6 +597,12 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.after_submit(&self.device);
             self.timings.gpu = timer.last;
+            let n = timer
+                .last_breakdown
+                .len()
+                .min(self.timings.gpu_breakdown.len());
+            self.timings.gpu_breakdown[..n].copy_from_slice(&timer.last_breakdown[..n]);
+            self.timings.gpu_breakdown_len = n;
         }
         self.window.pre_present_notify();
         self.queue.present(surface_texture);
@@ -2021,6 +2029,7 @@ fn execute_draw_batches<'a>(
     canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
     image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
     svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
     let default_rect = (0, 0, screen_width.max(1), screen_height.max(1));
     render_pass.set_scissor_rect(
@@ -2032,6 +2041,13 @@ fn execute_draw_batches<'a>(
     let mut current_scissor_is_default = true;
 
     for batch in batches {
+        let kind = match batch {
+            DrawBatch::SolidQuads { .. } => "quads",
+            DrawBatch::TextGlyphs { .. } => "text",
+            DrawBatch::CanvasTexture { .. } => "canvas",
+            DrawBatch::ImageTexture { .. } => "image",
+            DrawBatch::SvgTexture { .. } => "svg",
+        };
         match batch {
             DrawBatch::SolidQuads { start, count } => {
                 if !current_scissor_is_default {
@@ -2161,6 +2177,9 @@ fn execute_draw_batches<'a>(
                     render_pass.draw(0..6, 0..1);
                 }
             }
+        }
+        if let Some(timer) = timer.as_deref_mut() {
+            timer.mark(render_pass, kind);
         }
     }
 }

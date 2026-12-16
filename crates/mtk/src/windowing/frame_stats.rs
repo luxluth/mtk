@@ -39,6 +39,9 @@ pub(crate) struct RenderTimings {
     /// GPU time of the most recently completed frame (lags a frame or two),
     /// when the GPU supports timestamp queries.
     pub gpu: Option<Duration>,
+    /// That frame's GPU time by pass and draw batch kind.
+    pub gpu_breakdown: [(&'static str, Duration); 12],
+    pub gpu_breakdown_len: usize,
 }
 
 pub(crate) struct FrameStats {
@@ -120,11 +123,23 @@ impl FrameStats {
 
         if work > SLOW_WORK || gap.is_some_and(|g| g > LATE_GAP) {
             self.reported += 1;
+            let mut gpu = render.gpu.map(ms).unwrap_or_else(|| "n/a".into());
+            let parts = &render.gpu_breakdown[..render.gpu_breakdown_len];
+            if !parts.is_empty() {
+                gpu += " [";
+                for (i, (label, d)) in parts.iter().enumerate() {
+                    if i > 0 {
+                        gpu += ", ";
+                    }
+                    gpu += &format!("{label} {}", ms(*d));
+                }
+                gpu += "]";
+            }
             let mut line = format!(
                 "[mtk frame] work {} gap {} gpu {} | events {} ({}) |",
                 ms(work),
                 gap.map(ms).unwrap_or_else(|| "-".into()),
-                render.gpu.map(ms).unwrap_or_else(|| "n/a".into()),
+                gpu,
                 ms(events_time),
                 events,
             );
@@ -174,31 +189,51 @@ fn ms(d: Duration) -> String {
     format!("{:.2}ms", d.as_secs_f64() * 1000.0)
 }
 
-/// Measures how long the GPU spends on each frame's command buffer, with a
-/// timestamp at its start and end. Results are read back asynchronously
-/// through a small ring of buffers, so the figure lags a frame or two behind
-/// and never stalls the GPU.
+/// Measures the GPU time of each frame, broken down by what ran: render
+/// passes, and (where the GPU can write timestamps inside a pass) each draw
+/// batch. Every timestamp closes a segment that is charged to its label, so
+/// the labels add up to the frame's total. Results are read back
+/// asynchronously through a small ring of buffers: they lag a frame or two
+/// and never stall the GPU.
 pub(crate) struct GpuTimer {
     query_set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     slots: Vec<GpuSlot>,
+    inside_passes: bool,
+    /// Timestamps written so far this frame, in GPU order: (query, label of
+    /// the segment the timestamp ends).
+    marks: Vec<(u32, &'static str)>,
     copied_slot: Option<usize>,
     period_ns: f32,
     /// GPU time of the most recently completed frame.
     pub last: Option<Duration>,
+    /// Its breakdown by label, in first-seen order.
+    pub last_breakdown: Vec<(&'static str, Duration)>,
 }
 
 struct GpuSlot {
     buffer: wgpu::Buffer,
     /// 0: free, 1: waiting for the GPU, 2: ready to read.
     state: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    marks: Vec<(u32, &'static str)>,
 }
 
 const SLOT_FREE: u8 = 0;
 const SLOT_PENDING: u8 = 1;
 const SLOT_READY: u8 = 2;
+/// Timestamps per frame; marks past this are dropped.
+const MAX_QUERIES: u32 = 1024;
 
 impl GpuTimer {
+    /// The device features the timer can use, out of what the adapter has.
+    pub(crate) fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+        if !stats_enabled() {
+            return wgpu::Features::empty();
+        }
+        adapter.features()
+            & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
+    }
+
     /// `None` when frame stats are off or the GPU has no timestamp queries.
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
         if !stats_enabled() || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
@@ -207,9 +242,9 @@ impl GpuTimer {
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("Frame Stats Timestamps"),
             ty: wgpu::QueryType::Timestamp,
-            count: 2,
+            count: MAX_QUERIES,
         });
-        let size = 2 * wgpu::QUERY_SIZE as u64;
+        let size = MAX_QUERIES as u64 * wgpu::QUERY_SIZE as u64;
         let resolve = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Frame Stats Resolve"),
             size,
@@ -225,48 +260,95 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Default::default(),
+                marks: Vec::new(),
             })
             .collect();
         Some(Self {
             query_set,
             resolve,
             slots,
+            inside_passes: device
+                .features()
+                .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES),
+            marks: Vec::new(),
             copied_slot: None,
             period_ns: queue.get_timestamp_period(),
             last: None,
+            last_breakdown: Vec::new(),
         })
     }
 
-    /// Writes the start timestamp: call first on the frame's encoder.
-    pub(crate) fn begin(&self, encoder: &mut wgpu::CommandEncoder) {
+    fn next_query(&mut self, label: &'static str) -> Option<u32> {
+        let index = self.marks.len() as u32;
+        (index < MAX_QUERIES).then(|| {
+            self.marks.push((index, label));
+            index
+        })
+    }
+
+    /// Writes the frame's first timestamp: call first on the frame's encoder.
+    pub(crate) fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.marks.clear();
+        let index = self.next_query("start");
         encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Frame Stats Begin"),
             timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
                 query_set: &self.query_set,
-                beginning_of_pass_write_index: Some(0),
+                beginning_of_pass_write_index: index,
                 end_of_pass_write_index: None,
             }),
         });
     }
 
-    /// Writes the end timestamp and copies both into a free readback slot:
-    /// call last on the frame's encoder, before `finish`.
+    /// Timestamp writes for a render pass: its start closes the segment
+    /// since the previous timestamp (charged to "between passes"), its end
+    /// closes the pass's last segment (charged to `label`).
+    pub(crate) fn pass(&mut self, label: &'static str) -> wgpu::RenderPassTimestampWrites<'_> {
+        let begin = self.next_query("between passes");
+        let end = self.next_query(label);
+        wgpu::RenderPassTimestampWrites {
+            query_set: &self.query_set,
+            beginning_of_pass_write_index: begin,
+            end_of_pass_write_index: end,
+        }
+    }
+
+    /// Inside a render pass: closes the segment since the previous timestamp
+    /// and charges it to `label`. Does nothing if the GPU cannot write
+    /// timestamps inside passes.
+    pub(crate) fn mark(&mut self, pass: &mut wgpu::RenderPass<'_>, label: &'static str) {
+        if !self.inside_passes {
+            return;
+        }
+        if let Some(index) = self.next_query(label) {
+            pass.write_timestamp(&self.query_set, index);
+        }
+    }
+
+    /// Writes the last timestamp and copies them all into a free readback
+    /// slot: call last on the frame's encoder, before `finish`.
     pub(crate) fn end(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        let Some(last) = self.next_query("between passes") else {
+            return;
+        };
         encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Frame Stats End"),
             timestamp_writes: Some(wgpu::ComputePassTimestampWrites {
                 query_set: &self.query_set,
                 beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(1),
+                end_of_pass_write_index: Some(last),
             }),
         });
-        encoder.resolve_query_set(&self.query_set, 0..2, &self.resolve, 0);
+        let count = self.marks.len() as u32;
+        encoder.resolve_query_set(&self.query_set, 0..count, &self.resolve, 0);
         self.copied_slot = self
             .slots
             .iter()
             .position(|s| s.state.load(std::sync::atomic::Ordering::Acquire) == SLOT_FREE);
         if let Some(i) = self.copied_slot {
-            encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.slots[i].buffer, 0, None);
+            let bytes = count as u64 * wgpu::QUERY_SIZE as u64;
+            encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.slots[i].buffer, 0, bytes);
+            self.slots[i].marks = std::mem::take(&mut self.marks);
         }
     }
 
@@ -278,8 +360,9 @@ impl GpuTimer {
             let slot = &self.slots[i];
             slot.state.store(SLOT_PENDING, Ordering::Release);
             let state = slot.state.clone();
+            let bytes = slot.marks.len() as u64 * wgpu::QUERY_SIZE as u64;
             slot.buffer
-                .map_async(wgpu::MapMode::Read, .., move |result| {
+                .map_async(wgpu::MapMode::Read, ..bytes, move |result| {
                     let next = if result.is_ok() {
                         SLOT_READY
                     } else {
@@ -289,15 +372,34 @@ impl GpuTimer {
                 });
         }
         let _ = device.poll(wgpu::PollType::Poll);
-        for slot in &self.slots {
+        for slot in &mut self.slots {
             if slot.state.load(Ordering::Acquire) != SLOT_READY {
                 continue;
             }
-            if let Ok(view) = slot.buffer.get_mapped_range(..) {
-                let start = u64::from_le_bytes(view[0..8].try_into().unwrap());
-                let end = u64::from_le_bytes(view[8..16].try_into().unwrap());
-                let ns = end.saturating_sub(start) as f64 * self.period_ns as f64;
-                self.last = Some(Duration::from_nanos(ns as u64));
+            let bytes = slot.marks.len() as u64 * wgpu::QUERY_SIZE as u64;
+            if let Ok(view) = slot.buffer.get_mapped_range(..bytes) {
+                let stamps: Vec<u64> = view
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c))
+                    .collect();
+                let to_duration = |ticks: u64| {
+                    Duration::from_nanos((ticks as f64 * self.period_ns as f64) as u64)
+                };
+                let mut breakdown: Vec<(&'static str, Duration)> = Vec::new();
+                for w in slot.marks.windows(2) {
+                    let (prev, (index, label)) = (w[0].0, w[1]);
+                    let ticks = stamps[index as usize].saturating_sub(stamps[prev as usize]);
+                    match breakdown.iter_mut().find(|(l, _)| *l == label) {
+                        Some((_, d)) => *d += to_duration(ticks),
+                        None => breakdown.push((label, to_duration(ticks))),
+                    }
+                }
+                let first = stamps.first().copied().unwrap_or(0);
+                let last = stamps.last().copied().unwrap_or(0);
+                self.last = Some(to_duration(last.saturating_sub(first)));
+                self.last_breakdown = breakdown;
             }
             slot.buffer.unmap();
             slot.state.store(SLOT_FREE, Ordering::Release);
