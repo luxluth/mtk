@@ -22,6 +22,8 @@ pub struct Atlas {
     pub size: u32,
 
     glyphs: HashMap<CacheKey, GlyphInfo>,
+    /// Glyphs rasterised since the counter was last reset (frame stats).
+    pub rasterized: u32,
 
     next_x: u32,
     next_y: u32,
@@ -80,6 +82,7 @@ impl Atlas {
             sampler,
             size,
             glyphs: HashMap::new(),
+            rasterized: 0,
             next_x: 2,
             next_y: 2,
             row_height: 0,
@@ -100,6 +103,7 @@ impl Atlas {
             return Some(*info);
         }
 
+        self.rasterized += 1;
         let subpx_offset = (cache_key.subpx as f32) * 0.25;
         let rendered_glyph = Render::new(&[
             Source::ColorOutline(0),

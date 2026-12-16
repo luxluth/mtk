@@ -49,6 +49,9 @@ pub struct SvgGpuResource {
 }
 
 pub struct Renderer {
+    /// What the last `render` call spent its time on (frame stats).
+    pub(crate) timings: crate::windowing::frame_stats::RenderTimings,
+    gpu_timer: Option<crate::windowing::frame_stats::GpuTimer>,
     _instance: wgpu::Instance,
     window: Arc<dyn Window>,
     pub surface: wgpu::Surface<'static>,
@@ -143,7 +146,13 @@ impl Renderer {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Primary GPU Device"),
-                required_features: wgpu::Features::IMMEDIATES,
+                required_features: wgpu::Features::IMMEDIATES
+                    | if crate::windowing::frame_stats::stats_enabled() {
+                        // GPU frame timing, only when asked for.
+                        adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+                    } else {
+                        wgpu::Features::empty()
+                    },
                 required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::default(),
                 ..Default::default()
@@ -206,6 +215,8 @@ impl Renderer {
 
         let svg_pool = SvgRasterPool::new(Arc::clone(&window));
 
+        let gpu_timer = crate::windowing::frame_stats::GpuTimer::new(&device, &queue);
+
         Self {
             _instance: instance,
             window,
@@ -223,6 +234,8 @@ impl Renderer {
             quad_batch,
             canvas_textures: HashMap::new(),
             image_textures: HashMap::new(),
+            timings: Default::default(),
+            gpu_timer,
             svg_textures: HashMap::new(),
             svg_pool,
             svg_generations: HashMap::new(),
@@ -252,7 +265,12 @@ impl Renderer {
     }
 
     pub fn render(&mut self, context: &crate::Context) -> Option<[f32; 4]> {
-        let surface_texture = match self.surface.get_current_texture() {
+        self.timings = crate::windowing::frame_stats::RenderTimings::default();
+        self.atlas.rasterized = 0;
+        let t_acquire = std::time::Instant::now();
+        let acquired = self.surface.get_current_texture();
+        self.timings.acquire = t_acquire.elapsed();
+        let surface_texture = match acquired {
             wgpu::CurrentSurfaceTexture::Success(texture) => texture,
             wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
                 drop(texture);
@@ -269,6 +287,7 @@ impl Renderer {
         };
 
         // 1. Prepare text batch and extract focused caret
+        let t_text = std::time::Instant::now();
         let (text_ranges, focused_caret) = self.text_batch.prepare(
             &self.device,
             &self.queue,
@@ -276,6 +295,9 @@ impl Renderer {
             &self.pipelines.text_bind_group_layout,
             context,
         );
+
+        self.timings.text = t_text.elapsed();
+        self.timings.glyphs = self.atlas.rasterized;
 
         let view = surface_texture
             .texture
@@ -289,11 +311,17 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Render Encoder"),
             });
+        if let Some(timer) = &self.gpu_timer {
+            timer.begin(&mut encoder);
+        }
 
         // 2. Update and paint active canvas, image, and svg widgets
+        let t_uploads = std::time::Instant::now();
         self.update_canvas_textures(context, &mut encoder);
         self.update_image_textures(context);
         self.update_svg_textures(context);
+        self.timings.uploads = t_uploads.elapsed();
+        let t_encode = std::time::Instant::now();
 
         // 3. Determine if multi-pass background blur is required
         let first_vibrancy_index = context.render_list().enumerate().find_map(|(idx, cmd)| {
@@ -464,6 +492,7 @@ impl Renderer {
                     vibrancy: 0.0,
                     vibrancy_darkness: 0.0,
                     passes: 0.0,
+                    image_rect: [0.0; 4],
                 };
                 surface_pass.set_scissor_rect(
                     0,
@@ -557,9 +586,19 @@ impl Renderer {
             self.scratch_batches = batches;
         }
 
+        self.timings.encode = t_encode.elapsed();
+        let t_submit = std::time::Instant::now();
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.end(&mut encoder);
+        }
         self.queue.submit(std::iter::once(encoder.finish()));
+        if let Some(timer) = &mut self.gpu_timer {
+            timer.after_submit(&self.device);
+            self.timings.gpu = timer.last;
+        }
         self.window.pre_present_notify();
         self.queue.present(surface_texture);
+        self.timings.submit = t_submit.elapsed();
 
         focused_caret
     }
@@ -754,6 +793,7 @@ impl Renderer {
             };
 
             if needs_upload {
+                self.timings.images += 1;
                 let w = image_data.width.max(1);
                 let h = image_data.height.max(1);
                 let mipmaps = generate_rgba8_mipmaps(w, h, &image_data.pixels);
@@ -995,6 +1035,7 @@ impl Renderer {
 
                 match self.svg_textures.get(node) {
                     None => {
+                        self.timings.svgs_sync += 1;
                         if let Some(pixmap) = svg_data.render_to_pixmap(target_w, target_h, *fit) {
                             self.upload_svg_texture(
                                 *node,
@@ -1023,6 +1064,7 @@ impl Renderer {
                                 self.svg_requested_sizes
                                     .insert(*node, (svg_data.id, target_w, target_h, *fit));
 
+                                self.timings.svgs_async += 1;
                                 self.svg_pool.schedule(SvgRasterRequest {
                                     node: *node,
                                     svg_data: svg_data.clone(),
@@ -1342,6 +1384,7 @@ fn prepare_command_slice<'a, I>(
                     vibrancy,
                     vibrancy_darkness: 0.0,
                     passes,
+                    image_rect: [0.0; 4],
                 };
                 draw_batches.push(DrawBatch::CanvasTexture {
                     node,
@@ -1359,6 +1402,20 @@ fn prepare_command_slice<'a, I>(
                     },
                 });
             } else if image_textures.contains_key(&node) {
+                let image_rect = context
+                    .images
+                    .borrow()
+                    .get(&node)
+                    .map(|(data, fit)| {
+                        object_fit_rect(
+                            *fit,
+                            data.width as f32,
+                            data.height as f32,
+                            scaled_w,
+                            scaled_h,
+                        )
+                    })
+                    .unwrap_or([0.0; 4]);
                 let immediate = ImmediateData {
                     color: [1.0, 1.0, 1.0, 1.0],
                     pos: [scaled_x, scaled_y],
@@ -1377,6 +1434,7 @@ fn prepare_command_slice<'a, I>(
                     vibrancy,
                     vibrancy_darkness: 0.0,
                     passes,
+                    image_rect,
                 };
                 draw_batches.push(DrawBatch::ImageTexture {
                     node,
@@ -1412,6 +1470,7 @@ fn prepare_command_slice<'a, I>(
                     vibrancy,
                     vibrancy_darkness: 0.0,
                     passes,
+                    image_rect: [0.0; 4],
                 };
                 draw_batches.push(DrawBatch::SvgTexture {
                     node,
@@ -2930,5 +2989,62 @@ mod tests {
             .find(|q| q.gradient_params[0] == 1.0 && q.effects[3] == 3.0)
             .expect("Text clip quad");
         assert_eq!(tb_quad.effects[3], 3.0); // 3.0 = Text
+    }
+}
+
+/// Where an image of `img_w` x `img_h` lands inside a `box_w` x `box_h` box
+/// for `fit`, as `[x, y, w, h]` from the box's top-left, like CSS
+/// `object-fit` (centred). May extend past the box (`Cover`, `None`).
+fn object_fit_rect(
+    fit: crate::image::ObjectFit,
+    img_w: f32,
+    img_h: f32,
+    box_w: f32,
+    box_h: f32,
+) -> [f32; 4] {
+    use crate::image::ObjectFit;
+    if img_w <= 0.0 || img_h <= 0.0 || box_w <= 0.0 || box_h <= 0.0 {
+        return [0.0; 4];
+    }
+    let (sx, sy) = (box_w / img_w, box_h / img_h);
+    let scale = match fit {
+        ObjectFit::Fill => return [0.0, 0.0, box_w, box_h],
+        ObjectFit::Contain => sx.min(sy),
+        ObjectFit::Cover => sx.max(sy),
+        ObjectFit::None => 1.0,
+        ObjectFit::ScaleDown => sx.min(sy).min(1.0),
+    };
+    let (w, h) = (img_w * scale, img_h * scale);
+    [(box_w - w) * 0.5, (box_h - h) * 0.5, w, h]
+}
+
+#[cfg(test)]
+mod object_fit_tests {
+    use super::object_fit_rect;
+    use crate::image::ObjectFit;
+
+    #[test]
+    fn test_object_fit_rects() {
+        // A square image in a 300 x 150 box.
+        assert_eq!(
+            object_fit_rect(ObjectFit::Cover, 100.0, 100.0, 300.0, 150.0),
+            [0.0, -75.0, 300.0, 300.0]
+        );
+        assert_eq!(
+            object_fit_rect(ObjectFit::Contain, 100.0, 100.0, 300.0, 150.0),
+            [75.0, 0.0, 150.0, 150.0]
+        );
+        assert_eq!(
+            object_fit_rect(ObjectFit::Fill, 100.0, 100.0, 300.0, 150.0),
+            [0.0, 0.0, 300.0, 150.0]
+        );
+        assert_eq!(
+            object_fit_rect(ObjectFit::None, 100.0, 100.0, 300.0, 150.0),
+            [100.0, 25.0, 100.0, 100.0]
+        );
+        assert_eq!(
+            object_fit_rect(ObjectFit::ScaleDown, 100.0, 100.0, 300.0, 150.0),
+            [100.0, 25.0, 100.0, 100.0]
+        );
     }
 }

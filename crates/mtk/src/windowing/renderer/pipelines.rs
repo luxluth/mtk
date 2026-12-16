@@ -23,6 +23,9 @@ pub struct ImmediateData {
     pub vibrancy: f32,
     pub vibrancy_darkness: f32,
     pub passes: f32,
+    /// Where the image lands inside the box (x, y, w, h from its top-left, in
+    /// physical pixels), from its `ObjectFit`. Zero width: the whole box.
+    pub image_rect: [f32; 4],
 }
 
 /// GPU Render Pipelines and associated Bind Group Layouts.

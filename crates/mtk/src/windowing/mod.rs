@@ -1,4 +1,5 @@
 mod al;
+mod frame_stats;
 pub(crate) mod renderer;
 pub use al::*;
 

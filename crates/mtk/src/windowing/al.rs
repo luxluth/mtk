@@ -92,6 +92,7 @@ where
     attr: WindowAttributes,
     cursor_pos: (f32, f32),
     last_frame_time: Instant,
+    frame_stats: super::frame_stats::FrameStats,
     scroll_trackers: HashMap<Node, crate::ui::KineticTracker>,
     scroll_tracker_sources: HashMap<Node, ScrollSource>,
     touch_scroll_states: HashMap<Node, TouchScrollState>,
@@ -245,6 +246,27 @@ where
 
         let mut ctx = Context::new();
 
+        // Pay the font system's one-off costs off the main thread while the
+        // window and GPU start up: the first text measured scans system fonts,
+        // and the first character missing from the default font (a symbol like
+        // "✕" or "▾") builds the fallback index, ~30 ms in all. Without this,
+        // that lands mid-animation the first time such text appears. The
+        // thread holds the text context's lock, so a layout that starts sooner
+        // just waits for it.
+        {
+            let text_context = ctx.text_context.clone();
+            std::thread::spawn(move || {
+                crate::text::measure_text(
+                    "Aa \u{2715}",
+                    &TextStyle::default(),
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    &text_context,
+                    &[],
+                );
+            });
+        }
+
         let view = view_fn(&state);
         let element = view.build(&mut ctx);
 
@@ -282,6 +304,7 @@ where
             element: Some(element),
             cursor_pos: (0.0, 0.0),
             last_frame_time: Instant::now(),
+            frame_stats: super::frame_stats::FrameStats::from_env(),
             scroll_trackers: HashMap::new(),
             scroll_tracker_sources: HashMap::new(),
             touch_scroll_states: HashMap::new(),
@@ -1636,7 +1659,9 @@ where
     }
 
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let messages_start = Instant::now();
         self.process_pending_messages();
+        self.frame_stats.add_event(messages_start.elapsed());
         #[cfg(feature = "accessibility")]
         self.process_a11y_events();
         self.process_clipboard_requests(event_loop);
@@ -1706,6 +1731,9 @@ where
         if id != window.id() {
             return;
         }
+
+        // Frame stats: input handling between frames (a redraw times itself).
+        let event_start = (!matches!(event, WindowEvent::RedrawRequested)).then(Instant::now);
 
         match event {
             WindowEvent::CloseRequested => {
@@ -2031,6 +2059,7 @@ where
                 }
             }
             WindowEvent::RedrawRequested => {
+                let frame_start = Instant::now();
                 // Process incoming commands from TUI debugger
                 if let Some(rx_cmd) = &self.debug_rx_cmd {
                     while let Ok(cmd) = rx_cmd.try_recv() {
@@ -2068,7 +2097,9 @@ where
                 let dt = now.duration_since(self.last_frame_time).as_secs_f32();
                 self.last_frame_time = now;
                 self.context.dt = dt;
+                let t_tick = Instant::now();
                 self.dispatch_and_rebuild(Event::Tick { dt });
+                let tick_time = t_tick.elapsed();
 
                 let scale_factor = window.scale_factor() as f32;
                 self.context.scale_factor = scale_factor;
@@ -2103,8 +2134,11 @@ where
                     }
                 }
 
+                let t_layout = Instant::now();
                 self.context.compute_layout(logical_w, logical_h);
+                let layout_time = t_layout.elapsed();
 
+                let mut post_layout_time = std::time::Duration::ZERO;
                 // Post-layout hook: notify views of their resolved geometry (adaptive, on_resize, etc.).
                 // A second stabilization pass runs if any adaptive view mutated the layout tree.
                 if let (Some(view), Some(element)) = (&self.view, &mut self.element) {
@@ -2116,6 +2150,7 @@ where
                         .copied()
                         .unwrap_or_default();
 
+                    let t_post = Instant::now();
                     let mut iterations = 0;
                     while iterations < 3 {
                         view.on_layout(element, root_comp, &mut self.context);
@@ -2126,6 +2161,7 @@ where
                             break;
                         }
                     }
+                    post_layout_time = t_post.elapsed();
                 }
 
                 if let Some(tx) = &self.debug_tx {
@@ -2143,10 +2179,17 @@ where
                     w: logical_w,
                     h: logical_h,
                 };
+                let t_render_list = Instant::now();
                 self.context.build_render_list(viewport);
+                let render_list_time = t_render_list.elapsed();
 
+                let mut render_time = std::time::Duration::ZERO;
+                let mut render_timings = super::frame_stats::RenderTimings::default();
                 if let Some(renderer) = &mut self.renderer {
+                    let t_render = Instant::now();
                     let focused_caret = renderer.render(&self.context);
+                    render_time = t_render.elapsed();
+                    render_timings = renderer.timings;
                     if let Some(window) = &self.window
                         && let Some(caret) = focused_caret
                     {
@@ -2171,8 +2214,26 @@ where
                         self.context.build_accesskit_tree_update(is_full)
                     });
                 }
+
+                if self.frame_stats.enabled() {
+                    self.frame_stats.record(
+                        frame_start,
+                        &[
+                            ("tick", tick_time),
+                            ("layout", layout_time),
+                            ("post-layout", post_layout_time),
+                            ("render-list", render_list_time),
+                        ],
+                        &render_timings,
+                        render_time,
+                    );
+                }
             }
             _ => {}
+        }
+
+        if let Some(start) = event_start {
+            self.frame_stats.add_event(start.elapsed());
         }
 
         self.process_clipboard_requests(event_loop);
