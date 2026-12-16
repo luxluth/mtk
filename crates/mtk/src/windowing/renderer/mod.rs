@@ -1156,8 +1156,7 @@ pub(crate) fn transform_point_ancestors(
     let scale_factor = context.scale_factor.max(0.1);
     while let Some(parent) = node.parent(context) {
         if let Some(computed) = parent.get_computed(context) {
-            let eff = context.effects.get(&parent).cloned().unwrap_or_default();
-            let s = eff.scale;
+            let s = context.effects.get(&parent).map_or(1.0, |e| e.scale);
             if (s - 1.0).abs() > 1e-4 {
                 let cx = (computed.x + computed.w / 2.0) * scale_factor;
                 let cy = (computed.y + computed.h / 2.0) * scale_factor;
@@ -1171,6 +1170,9 @@ pub(crate) fn transform_point_ancestors(
 }
 
 #[inline]
+/// The per-point reference for what text computes once per node (see
+/// `text_batch::node_render_state`).
+#[cfg(test)]
 pub(crate) fn transform_node_point(
     context: &crate::Context,
     node: crate::Node,
@@ -1179,8 +1181,7 @@ pub(crate) fn transform_node_point(
     let scale_factor = context.scale_factor.max(0.1);
     let mut curr_pt = pt;
     if let Some(computed) = node.get_computed(context) {
-        let eff = context.effects.get(&node).cloned().unwrap_or_default();
-        let s = eff.scale;
+        let s = context.effects.get(&node).map_or(1.0, |e| e.scale);
         if (s - 1.0).abs() > 1e-4 {
             let cx = (computed.x + computed.w / 2.0) * scale_factor;
             let cy = (computed.y + computed.h / 2.0) * scale_factor;
@@ -1278,13 +1279,22 @@ fn prepare_command_slice<'a, I>(
         if cmd.kind() == RenderCommandKind::DrawQuad {
             let node = cmd.node();
             let computed = cmd.computed();
-            let mut effects = context.effects.get(&node).cloned().unwrap_or_default();
-            if context.morph_suppressed_nodes.contains(&node) {
-                effects.background = crate::Background::Color(crate::Color::transparent);
-                effects.box_shadow = crate::BoxShadow::default();
-                effects.additional_shadows.clear();
-                effects.border.color = crate::Color::transparent;
-            }
+            // Borrowed: a copy is only needed when a morph hides the box.
+            let stored = context.effects.get(&node);
+            let effects: std::borrow::Cow<'_, crate::effects::Effects> =
+                if context.morph_suppressed_nodes.contains(&node) {
+                    let mut e = stored.cloned().unwrap_or_default();
+                    e.background = crate::Background::Color(crate::Color::transparent);
+                    e.box_shadow = crate::BoxShadow::default();
+                    e.additional_shadows.clear();
+                    e.border.color = crate::Color::transparent;
+                    std::borrow::Cow::Owned(e)
+                } else {
+                    match stored {
+                        Some(e) => std::borrow::Cow::Borrowed(e),
+                        None => std::borrow::Cow::Owned(Default::default()),
+                    }
+                };
             let total_scale = compute_effective_scale(context, node);
 
             let cx = (computed.x + computed.w / 2.0) * scale_factor;
@@ -2253,6 +2263,59 @@ mod tests {
             &mut batches,
         );
         quads
+    }
+
+    #[test]
+    fn test_node_transform_is_scale_plus_offset() {
+        // Text maps glyphs through `origin + total_scale * p` instead of
+        // walking the ancestors per glyph: that must match the full walk.
+        let mut ctx = Context::new();
+        ctx.scale_factor = 1.25;
+        let outer = ctx.create_node();
+        outer.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(400);
+            c.height = Size::Fixed(300);
+            c.padding = crate::style::Edges::all(30.0).into();
+        });
+        outer.update_effects(&mut ctx, |e| e.scale = 0.9);
+        let mid = ctx.create_node();
+        mid.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(200);
+            c.height = Size::Fixed(120);
+            c.padding = crate::style::Edges::all(12.0).into();
+        });
+        mid.update_effects(&mut ctx, |e| e.scale = 1.07);
+        let label = ctx.create_node();
+        label.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(80);
+            c.height = Size::Fixed(20);
+        });
+        label.update_effects(&mut ctx, |e| e.scale = 0.95);
+        outer.append(&mut ctx, mid);
+        mid.append(&mut ctx, label);
+        ctx.root_attach(outer);
+        ctx.compute_layout(400.0, 300.0);
+
+        let scale = compute_effective_scale(&ctx, label);
+        let origin = transform_node_point(&ctx, label, (0.0, 0.0));
+        // The single-walk version text uses agrees with the separate helpers.
+        let state = text_batch::node_render_state(&ctx, label);
+        assert!((state.scale - scale).abs() < 1e-6);
+        assert!((state.origin.0 - origin.0).abs() < 1e-3);
+        assert!((state.origin.1 - origin.1).abs() < 1e-3);
+        assert!((state.alpha - compute_effective_opacity(&ctx, label)).abs() < 1e-6);
+        for p in [(0.0, 0.0), (55.0, 20.0), (61.25, 33.5), (300.0, -4.0)] {
+            let walked = transform_node_point(&ctx, label, p);
+            let affine = (origin.0 + p.0 * scale, origin.1 + p.1 * scale);
+            assert!(
+                (walked.0 - affine.0).abs() < 1e-3,
+                "{walked:?} vs {affine:?}"
+            );
+            assert!(
+                (walked.1 - affine.1).abs() < 1e-3,
+                "{walked:?} vs {affine:?}"
+            );
+        }
     }
 
     #[test]

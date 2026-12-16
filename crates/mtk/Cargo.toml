@@ -16,6 +16,7 @@ path = "src/lib.rs"
 [dependencies]
 bytemuck = { workspace = true }
 parley = { workspace = true }
+foldhash = { workspace = true }
 pollster = { workspace = true }
 resvg = { workspace = true }
 swash = { workspace = true }

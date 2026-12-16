@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use swash::scale::image::Content;
 use swash::scale::{Render, Scaler, Source, StrikeWith};
 use swash::zeno::{Format, Vector};
@@ -21,7 +20,8 @@ pub struct Atlas {
 
     pub size: u32,
 
-    glyphs: HashMap<CacheKey, GlyphInfo>,
+    /// Looked up once per glyph per frame: a fast hasher matters here.
+    glyphs: foldhash::HashMap<CacheKey, GlyphInfo>,
     /// Glyphs rasterised since the counter was last reset (frame stats).
     pub rasterized: u32,
 
@@ -81,7 +81,7 @@ impl Atlas {
             view,
             sampler,
             size,
-            glyphs: HashMap::new(),
+            glyphs: foldhash::HashMap::default(),
             rasterized: 0,
             next_x: 2,
             next_y: 2,

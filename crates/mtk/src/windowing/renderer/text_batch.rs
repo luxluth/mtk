@@ -7,6 +7,7 @@ use parley::layout::{Affinity, PositionedLayoutItem};
 use parley::{Cursor, Selection};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// Individual glyph GPU instance payload.
 #[repr(C)]
@@ -44,6 +45,10 @@ pub struct TextBatch {
     pub bind_group: wgpu::BindGroup,
     pub capacity: usize,
     pub scratch_instances: Vec<TextInstance>,
+    /// Each drawn text node's glyphs, reused while nothing about them
+    /// changes; nodes not drawn in a frame are dropped.
+    node_glyphs: foldhash::HashMap<crate::Node, NodeGlyphs>,
+    frame: u64,
 }
 
 impl TextBatch {
@@ -85,6 +90,8 @@ impl TextBatch {
             bind_group,
             capacity,
             scratch_instances: Vec::with_capacity(capacity),
+            node_glyphs: Default::default(),
+            frame: 0,
         }
     }
 
@@ -103,6 +110,7 @@ impl TextBatch {
         let mut text_ranges = HashMap::new();
         let mut focused_caret = None;
         let scale_factor = context.scale_factor.max(0.1);
+        self.frame += 1;
 
         {
             let mut text_ctx = context.text_context.lock().unwrap();
@@ -180,144 +188,85 @@ impl TextBatch {
                 let text_y =
                     computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
 
-                let total_scale = super::compute_effective_scale(context, node);
+                let NodeRenderState {
+                    origin,
+                    scale: total_scale,
+                    alpha,
+                    clip_text: text_effects,
+                } = node_render_state(context, node);
 
-                let mut curr = Some(node);
-                let mut text_effects = None;
-                while let Some(n) = curr {
-                    if let Some(eff) = context.effects.get(&n)
-                        && eff.background_clip == crate::effects::BackgroundClip::Text
+                // Glyphs are laid out from the text origin snapped to the
+                // quarter-pixel grid; the remainder is added back when they
+                // are placed, so the outlines land exactly where they did.
+                let base_x = text_x * scale_factor;
+                let base_y = text_y * scale_factor;
+                let base_quarters = (base_x * 4.0).round();
+                let snapped_x = base_quarters * 0.25;
+                let phase = (base_quarters as i64).rem_euclid(4) as u8;
+
+                let fresh;
+                let glyphs: &[CachedGlyph] = if let Some(eff) = text_effects {
+                    // Coloured by an ancestor's background: not cached.
+                    let mut out = Vec::new();
+                    build_glyphs(
+                        &mut out,
+                        layout,
+                        scale_factor,
+                        snapped_x - base_x,
+                        Some((eff, actual_text_width, actual_text_height)),
+                        atlas,
+                        queue,
+                        &mut text_ctx_ref.scale_cx,
+                    );
+                    fresh = out;
+                    &fresh
+                } else {
+                    let entry = self.node_glyphs.entry(node).or_insert_with(|| NodeGlyphs {
+                        layout: layout_entry.clone(),
+                        scale_factor,
+                        phase,
+                        frame: 0,
+                        stale: true,
+                        glyphs: Vec::new(),
+                    });
+                    if entry.stale
+                        || !Arc::ptr_eq(&entry.layout, &layout_entry)
+                        || entry.scale_factor != scale_factor
+                        || entry.phase != phase
                     {
-                        text_effects = Some(eff.clone());
-                        break;
+                        entry.layout = layout_entry.clone();
+                        entry.scale_factor = scale_factor;
+                        entry.phase = phase;
+                        entry.stale = false;
+                        entry.glyphs.clear();
+                        build_glyphs(
+                            &mut entry.glyphs,
+                            layout,
+                            scale_factor,
+                            snapped_x - base_x,
+                            None,
+                            atlas,
+                            queue,
+                            &mut text_ctx_ref.scale_cx,
+                        );
                     }
-                    curr = n.parent(context);
-                }
-                let is_bg_clip_text = text_effects.is_some();
+                    entry.frame = self.frame;
+                    &entry.glyphs
+                };
 
-                // 1. Glyphs extraction
-                for line in layout.lines() {
-                    for item in line.items() {
-                        let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                            continue;
-                        };
-
-                        let font_data = glyph_run.run().font();
-                        let font_size = glyph_run.run().font_size() * scale_factor;
-                        let font_ptr = font_data.data.as_ref().as_ptr() as usize;
-                        let brush = glyph_run.style().brush;
-
-                        let norm_coords: Vec<_> = glyph_run
-                            .run()
-                            .normalized_coords()
-                            .iter()
-                            .map(move |x| x.to_bits())
-                            .collect();
-                        let norm_coords_slice = &norm_coords[..];
-                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                        norm_coords_slice.hash(&mut hasher);
-                        let coords_hash = hasher.finish();
-
-                        let should_hint = false;
-                        let mut scaler_opt = None;
-
-                        for glyph in glyph_run.positioned_glyphs() {
-                            let local_x = (text_x + glyph.x) * scale_factor;
-                            let local_y = (text_y + glyph.y) * scale_factor;
-
-                            let total_quarters = (local_x * 4.0).round() as i32;
-                            let subpx = total_quarters.rem_euclid(4) as u8;
-                            let subpx_offset = (subpx as f32) * 0.25;
-
-                            let cache_key = CacheKey {
-                                font_ptr,
-                                font_size: (font_size * 1000.0) as u32,
-                                glyph_id: glyph.id as u16,
-                                subpx,
-                                coords_hash,
-                                hinted: should_hint,
-                            };
-
-                            let info_opt = if let Some(info) = atlas.get(cache_key) {
-                                Some(info)
-                            } else {
-                                if scaler_opt.is_none() {
-                                    let swash_font = swash::FontRef::from_index(
-                                        font_data.data.as_ref(),
-                                        font_data.index as usize,
-                                    )
-                                    .unwrap();
-
-                                    scaler_opt = Some(
-                                        text_ctx_ref
-                                            .scale_cx
-                                            .builder(swash_font)
-                                            .size(font_size)
-                                            .hint(should_hint)
-                                            .normalized_coords(norm_coords_slice)
-                                            .build(),
-                                    );
-                                }
-
-                                atlas.get_or_insert(queue, scaler_opt.as_mut().unwrap(), cache_key)
-                            };
-
-                            if let Some(info) = info_opt {
-                                if info.physical_w == 0 || info.physical_h == 0 {
-                                    continue;
-                                }
-
-                                let anchor_local_x = local_x - subpx_offset;
-                                let anchor_local_y = local_y;
-
-                                let (trans_anchor_x, trans_anchor_y) = super::transform_node_point(
-                                    context,
-                                    node,
-                                    (anchor_local_x, anchor_local_y),
-                                );
-
-                                let transformed_x =
-                                    trans_anchor_x + info.offset_x as f32 * total_scale;
-                                let transformed_y =
-                                    trans_anchor_y + info.offset_y as f32 * total_scale;
-
-                                let mut color: [f32; 4] = if info.is_color {
-                                    [1.0, 1.0, 1.0, brush.a as f32 / 255.0]
-                                } else if is_bg_clip_text {
-                                    let uv_x = if actual_text_width > 0.0 {
-                                        (glyph.x / actual_text_width).clamp(0.0, 1.0)
-                                    } else {
-                                        0.5
-                                    };
-                                    let uv_y = if actual_text_height > 0.0 {
-                                        (glyph.y / actual_text_height).clamp(0.0, 1.0)
-                                    } else {
-                                        0.5
-                                    };
-                                    text_effects
-                                        .as_ref()
-                                        .unwrap()
-                                        .background
-                                        .sample_uv((uv_x, uv_y))
-                                        .into()
-                                } else {
-                                    brush.into()
-                                };
-                                color[3] *= super::compute_effective_opacity(context, node);
-
-                                text_instances.push(TextInstance {
-                                    pos: [transformed_x, transformed_y],
-                                    size: [
-                                        info.physical_w as f32 * total_scale,
-                                        info.physical_h as f32 * total_scale,
-                                    ],
-                                    uv_pos: [info.uv_x, info.uv_y],
-                                    uv_size: [info.uv_w, info.uv_h],
-                                    color,
-                                });
-                            }
-                        }
-                    }
+                for g in glyphs {
+                    let mut color = g.color;
+                    color[3] *= alpha;
+                    text_instances.push(TextInstance {
+                        pos: [
+                            origin.0 + (base_x + g.x) * total_scale,
+                            origin.1 + (base_y + g.y) * total_scale,
+                        ],
+                        size: [g.w * total_scale, g.h * total_scale],
+                        uv_pos: g.uv_pos,
+                        uv_size: g.uv_size,
+                        color,
+                    });
                 }
 
                 // 2. Caret geometry
@@ -470,11 +419,14 @@ impl TextBatch {
                         underlines,
                         caret: caret_rect,
                         style: text_style.clone(),
-                        alpha: super::compute_effective_opacity(context, node),
+                        alpha,
                     },
                 );
             }
         }
+
+        let frame = self.frame;
+        self.node_glyphs.retain(|_, g| g.frame == frame);
 
         // Upload instances to GPU buffer (reallocating if capacity exceeded)
         if !text_instances.is_empty() {
@@ -511,5 +463,328 @@ impl TextBatch {
 
         self.scratch_instances = text_instances;
         (text_ranges, focused_caret)
+    }
+}
+
+/// What a text node inherits from its ancestors, gathered in one walk up
+/// the tree.
+pub(crate) struct NodeRenderState<'a> {
+    /// Where the node's local origin lands on screen. Its transform is a
+    /// chain of uniform scales about points, so a local point `p` lands at
+    /// `origin + scale * p`.
+    pub origin: (f32, f32),
+    pub scale: f32,
+    pub alpha: f32,
+    /// The nearest `background-clip: text` box, the node included.
+    pub clip_text: Option<&'a crate::effects::Effects>,
+}
+
+pub(crate) fn node_render_state(
+    context: &crate::Context,
+    node: crate::Node,
+) -> NodeRenderState<'_> {
+    let scale_factor = context.scale_factor.max(0.1);
+    let mut state = NodeRenderState {
+        origin: (0.0, 0.0),
+        scale: 1.0,
+        alpha: 1.0,
+        clip_text: None,
+    };
+    let mut curr = Some(node);
+    while let Some(n) = curr {
+        if let Some(eff) = context.effects.get(&n) {
+            state.alpha *= eff.opacity;
+            state.scale *= eff.scale;
+            if state.clip_text.is_none()
+                && eff.background_clip == crate::effects::BackgroundClip::Text
+            {
+                state.clip_text = Some(eff);
+            }
+            let s = eff.scale;
+            if (s - 1.0).abs() > 1e-4
+                && let Some(c) = n.get_computed(context)
+            {
+                let cx = (c.x + c.w / 2.0) * scale_factor;
+                let cy = (c.y + c.h / 2.0) * scale_factor;
+                state.origin = (
+                    cx + (state.origin.0 - cx) * s,
+                    cy + (state.origin.1 - cy) * s,
+                );
+            }
+        }
+        curr = n.parent(context);
+    }
+    state
+}
+
+/// A glyph ready to draw, relative to its text's origin and before the
+/// node's transform and opacity.
+#[derive(Clone, Copy)]
+struct CachedGlyph {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv_pos: [f32; 2],
+    uv_size: [f32; 2],
+    color: [f32; 4],
+}
+
+/// A text node's glyphs from the last frame it was drawn. They stay valid
+/// while its layout, scale factor and quarter-pixel phase are unchanged
+/// (the atlas never moves a glyph once placed).
+struct NodeGlyphs {
+    layout: Arc<crate::text::TextLayoutCacheEntry>,
+    scale_factor: f32,
+    phase: u8,
+    frame: u64,
+    stale: bool,
+    glyphs: Vec<CachedGlyph>,
+}
+
+/// Rasterises (or finds in the atlas) every glyph of `layout`, placed from
+/// an origin `snap` pixels off the text's real one. `clip_text` colours
+/// glyphs from a `background-clip: text` ancestor's background.
+#[allow(clippy::too_many_arguments)]
+fn build_glyphs(
+    out: &mut Vec<CachedGlyph>,
+    layout: &parley::Layout<crate::Color>,
+    scale_factor: f32,
+    snap: f32,
+    clip_text: Option<(&crate::effects::Effects, f32, f32)>,
+    atlas: &mut Atlas,
+    queue: &wgpu::Queue,
+    scale_cx: &mut swash::scale::ScaleContext,
+) {
+    for line in layout.lines() {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+
+            let font_data = glyph_run.run().font();
+            let font_size = glyph_run.run().font_size() * scale_factor;
+            let font_ptr = font_data.data.as_ref().as_ptr() as usize;
+            let brush = glyph_run.style().brush;
+
+            // Variable-font coordinates are part of the glyph's identity:
+            // hash them in place (most runs have none).
+            let norm_coords = glyph_run.run().normalized_coords();
+            let coords_hash = if norm_coords.is_empty() {
+                0
+            } else {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                norm_coords.hash(&mut hasher);
+                hasher.finish()
+            };
+
+            let mut scaler = None;
+            for glyph in glyph_run.positioned_glyphs() {
+                // Relative to the snapped origin, which sits on the
+                // quarter-pixel grid: the sub-pixel variant depends only on
+                // the glyph's own offset.
+                let local_x = snap + glyph.x * scale_factor;
+                let quarters = (local_x * 4.0).round() as i32;
+                let subpx = quarters.rem_euclid(4) as u8;
+                let cache_key = CacheKey {
+                    font_ptr,
+                    font_size: (font_size * 1000.0) as u32,
+                    glyph_id: glyph.id as u16,
+                    subpx,
+                    coords_hash,
+                    hinted: false,
+                };
+
+                let info = match atlas.get(cache_key) {
+                    Some(info) => info,
+                    None => {
+                        if scaler.is_none() {
+                            let font = swash::FontRef::from_index(
+                                font_data.data.as_ref(),
+                                font_data.index as usize,
+                            )
+                            .unwrap();
+                            scaler = Some(
+                                scale_cx
+                                    .builder(font)
+                                    .size(font_size)
+                                    .hint(false)
+                                    .normalized_coords(norm_coords.iter().map(|c| c.to_bits()))
+                                    .build(),
+                            );
+                        }
+                        let Some(info) =
+                            atlas.get_or_insert(queue, scaler.as_mut().unwrap(), cache_key)
+                        else {
+                            continue;
+                        };
+                        info
+                    }
+                };
+                if info.physical_w == 0 || info.physical_h == 0 {
+                    continue;
+                }
+
+                let color: [f32; 4] = if info.is_color {
+                    [1.0, 1.0, 1.0, brush.a as f32 / 255.0]
+                } else if let Some((effects, text_w, text_h)) = clip_text {
+                    let uv_x = if text_w > 0.0 {
+                        (glyph.x / text_w).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let uv_y = if text_h > 0.0 {
+                        (glyph.y / text_h).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    effects.background.sample_uv((uv_x, uv_y)).into()
+                } else {
+                    brush.into()
+                };
+
+                let subpx_offset = subpx as f32 * 0.25;
+                out.push(CachedGlyph {
+                    x: local_x - snap - subpx_offset + info.offset_x as f32,
+                    y: glyph.y * scale_factor + info.offset_y as f32,
+                    w: info.physical_w as f32,
+                    h: info.physical_h as f32,
+                    uv_pos: [info.uv_x, info.uv_y],
+                    uv_size: [info.uv_w, info.uv_h],
+                    color,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Context;
+    use crate::style::Size;
+
+    /// A headless device, or `None` where there is no GPU (CI).
+    fn gpu() -> Option<(wgpu::Device, wgpu::Queue, wgpu::BindGroupLayout)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        Some((device, queue, layout))
+    }
+
+    fn instances(
+        batch: &mut TextBatch,
+        gpu: &(wgpu::Device, wgpu::Queue, wgpu::BindGroupLayout),
+        atlas: &mut Atlas,
+        ctx: &mut Context,
+    ) -> Vec<[f32; 12]> {
+        ctx.compute_layout(400.0, 300.0);
+        ctx.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 300.0,
+        });
+        batch.prepare(&gpu.0, &gpu.1, atlas, &gpu.2, ctx);
+        batch
+            .scratch_instances
+            .iter()
+            .map(|g| {
+                let mut v = [0.0; 12];
+                v[..2].copy_from_slice(&g.pos);
+                v[2..4].copy_from_slice(&g.size);
+                v[4..6].copy_from_slice(&g.uv_pos);
+                v[6..8].copy_from_slice(&g.uv_size);
+                v[8..].copy_from_slice(&g.color);
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_cached_glyphs_match_a_cold_build() {
+        let Some(gpu) = gpu() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut atlas = Atlas::new(&gpu.0);
+        let mut warm = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+
+        let mut ctx = Context::new();
+        ctx.scale_factor = 1.25;
+        let root = ctx.create_node();
+        root.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(400);
+            c.height = Size::Fixed(300);
+        });
+        let card = ctx.create_node();
+        root.append(&mut ctx, card);
+        let label = ctx.create_node();
+        label.set_text(&mut ctx, "Cached glyphs, moved");
+        card.append(&mut ctx, label);
+        ctx.root_attach(root);
+
+        let changes: Vec<Box<dyn Fn(&mut Context)>> = vec![
+            Box::new(|_| {}),
+            // Moves by whole and by fractional pixels (new sub-pixel phase).
+            Box::new(move |c| {
+                card.update_constraints(c, |k| k.padding = crate::style::Edges::all(8.0).into())
+            }),
+            Box::new(move |c| {
+                card.update_constraints(c, |k| k.padding = crate::style::Edges::all(8.3).into())
+            }),
+            Box::new(move |c| {
+                card.update_constraints(c, |k| k.padding = crate::style::Edges::all(8.55).into())
+            }),
+            Box::new(move |c| label.set_text(c, "Different text now")),
+            Box::new(move |c| card.update_effects(c, |e| e.scale = 0.9)),
+            Box::new(move |c| card.update_effects(c, |e| e.opacity = 0.5)),
+            Box::new(move |c| c.scale_factor = 2.0),
+        ];
+        for (step, change) in changes.iter().enumerate() {
+            change(&mut ctx);
+            let reused = instances(&mut warm, &gpu, &mut atlas, &mut ctx);
+            let mut cold = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+            let fresh = instances(&mut cold, &gpu, &mut atlas, &mut ctx);
+            assert!(!fresh.is_empty());
+            assert_eq!(reused.len(), fresh.len(), "step {step}");
+            for (a, b) in reused.iter().zip(&fresh) {
+                for (x, y) in a.iter().zip(b) {
+                    assert!((x - y).abs() < 1e-3, "step {step}: {a:?} vs {b:?}");
+                }
+            }
+        }
     }
 }
