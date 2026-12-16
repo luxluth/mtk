@@ -391,26 +391,19 @@ fn apply_overlay_motion_step(
     width: f32,
     height: f32,
 ) {
-    let offset_x = motion.resolve_offset_x(progress, width);
-    let offset_y = motion.resolve_offset_y(progress, height);
-    let opacity = motion.resolve_opacity(progress);
-    let scale = motion.resolve_scale(progress);
-
+    // The resting place only changes when the anchor or the placement does:
+    // the animation itself moves the flyout by translation.
     node.update_constraints(ctx, |c| {
         c.positioning = PositionStrategy::Absolute {
-            top: crate::style::Length::Px(base_top + offset_y),
-            left: crate::style::Length::Px(base_left + offset_x),
+            top: crate::style::Length::Px(base_top),
+            left: crate::style::Length::Px(base_left),
             bottom: crate::style::Length::Auto,
             right: crate::style::Length::Auto,
         };
         c.unclipped = true;
         c.z_index = z_index;
     });
-
-    node.update_effects(ctx, |eff| {
-        eff.opacity = opacity.clamp(0.0, 1.0);
-        eff.transform.scale = [scale; 2];
-    });
+    motion.apply(ctx, node, progress, width, height);
 }
 
 fn update_overlay_geometry<AnchorEl, FlyoutEl, AnchorV, FlyoutV, Msg, F>(

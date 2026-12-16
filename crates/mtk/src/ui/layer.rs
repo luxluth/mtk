@@ -145,6 +145,17 @@ pub struct LayerElement<BaseEl, LayerEl> {
     pub(crate) saved_focus: Option<Node>,
 }
 
+/// One frame of a slide: the content starts `from` away and comes to rest
+/// as `progress` reaches 1, fading in on the way. It moves by translation,
+/// so a frame needs no layout.
+fn slide_frame(ctx: &mut Context, wrapper: Node, progress: f32, from: [f32; 2]) {
+    let rest = 1.0 - progress;
+    wrapper.update_effects(ctx, |eff| {
+        eff.opacity = progress.clamp(0.0, 1.0);
+        eff.transform.translate = [from[0] * rest, from[1] * rest];
+    });
+}
+
 impl<BaseV, LayerV, State, Msg, F> View<State> for Layer<BaseV, LayerV, Msg, F>
 where
     BaseV: View<State, Message = Msg>,
@@ -219,8 +230,15 @@ where
 
         overlay_node.append(ctx, scrim_node);
 
-        // 4. Setup Content Wrapper
+        // 4. Setup Content Wrapper: it covers the overlay plane; slide
+        // transitions move it by translation.
         let mut wrapper_style = Style::new()
+            .position(PositionStrategy::Absolute {
+                top: crate::style::Length::Px(0.0),
+                left: crate::style::Length::Px(0.0),
+                bottom: crate::style::Length::Px(0.0),
+                right: crate::style::Length::Px(0.0),
+            })
             .width(Size::Percent(1.0))
             .height(Size::Percent(1.0))
             .z_index(9002);
@@ -402,94 +420,19 @@ where
                     .unwrap_or(1600.0)
                     .max(1000.0);
 
+                let wrapper = element.content_wrapper_node;
                 match self.transition {
                     Transition::SlideUp { .. } => {
-                        let offset_y = (1.0 - progress) * screen_h;
-                        let mut style = Style::new()
-                            .position(PositionStrategy::Absolute {
-                                top: crate::style::Length::Px(offset_y),
-                                left: crate::style::Length::Px(0.0),
-                                bottom: crate::style::Length::Px(0.0),
-                                right: crate::style::Length::Px(0.0),
-                            })
-                            .width(Size::Percent(1.0))
-                            .height(Size::Percent(1.0))
-                            .z_index(9002);
-                        if self.is_modal {
-                            style = style
-                                .align_items(AlignItems::Center)
-                                .justify_content(JustifyContent::Center);
-                        }
-                        style.apply_to_node(ctx, element.content_wrapper_node);
-                        element.content_wrapper_node.update_effects(ctx, |eff| {
-                            eff.opacity = progress.clamp(0.0, 1.0);
-                        });
+                        slide_frame(ctx, wrapper, progress, [0.0, screen_h])
                     }
                     Transition::SlideDown { .. } => {
-                        let offset_y = -(1.0 - progress) * screen_h;
-                        let mut style = Style::new()
-                            .position(PositionStrategy::Absolute {
-                                top: crate::style::Length::Px(offset_y),
-                                left: crate::style::Length::Px(0.0),
-                                bottom: crate::style::Length::Px(0.0),
-                                right: crate::style::Length::Px(0.0),
-                            })
-                            .width(Size::Percent(1.0))
-                            .height(Size::Percent(1.0))
-                            .z_index(9002);
-                        if self.is_modal {
-                            style = style
-                                .align_items(AlignItems::Center)
-                                .justify_content(JustifyContent::Center);
-                        }
-                        style.apply_to_node(ctx, element.content_wrapper_node);
-                        element.content_wrapper_node.update_effects(ctx, |eff| {
-                            eff.opacity = progress.clamp(0.0, 1.0);
-                        });
+                        slide_frame(ctx, wrapper, progress, [0.0, -screen_h])
                     }
                     Transition::SlideRight { .. } => {
-                        let offset_x = (1.0 - progress) * screen_w;
-                        let mut style = Style::new()
-                            .position(PositionStrategy::Absolute {
-                                top: crate::style::Length::Px(0.0),
-                                left: crate::style::Length::Px(offset_x),
-                                bottom: crate::style::Length::Px(0.0),
-                                right: crate::style::Length::Px(0.0),
-                            })
-                            .width(Size::Percent(1.0))
-                            .height(Size::Percent(1.0))
-                            .z_index(9002);
-                        if self.is_modal {
-                            style = style
-                                .align_items(AlignItems::Center)
-                                .justify_content(JustifyContent::Center);
-                        }
-                        style.apply_to_node(ctx, element.content_wrapper_node);
-                        element.content_wrapper_node.update_effects(ctx, |eff| {
-                            eff.opacity = progress.clamp(0.0, 1.0);
-                        });
+                        slide_frame(ctx, wrapper, progress, [screen_w, 0.0])
                     }
                     Transition::SlideLeft { .. } => {
-                        let offset_x = -(1.0 - progress) * screen_w;
-                        let mut style = Style::new()
-                            .position(PositionStrategy::Absolute {
-                                top: crate::style::Length::Px(0.0),
-                                left: crate::style::Length::Px(offset_x),
-                                bottom: crate::style::Length::Px(0.0),
-                                right: crate::style::Length::Px(0.0),
-                            })
-                            .width(Size::Percent(1.0))
-                            .height(Size::Percent(1.0))
-                            .z_index(9002);
-                        if self.is_modal {
-                            style = style
-                                .align_items(AlignItems::Center)
-                                .justify_content(JustifyContent::Center);
-                        }
-                        style.apply_to_node(ctx, element.content_wrapper_node);
-                        element.content_wrapper_node.update_effects(ctx, |eff| {
-                            eff.opacity = progress.clamp(0.0, 1.0);
-                        });
+                        slide_frame(ctx, wrapper, progress, [-screen_w, 0.0])
                     }
                     Transition::Fade { .. } => {
                         element.content_wrapper_node.update_effects(ctx, |eff| {

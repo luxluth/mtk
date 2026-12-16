@@ -311,6 +311,30 @@ impl Motion {
         self
     }
 
+    /// Draws `node` at `progress` through this motion: opacity, scale and
+    /// offset all go through its effects, so a frame moves the node without
+    /// laying anything out. Offsets resolve against `width` and `height`.
+    pub(crate) fn apply(
+        &self,
+        ctx: &mut crate::Context,
+        node: crate::Node,
+        progress: f32,
+        width: f32,
+        height: f32,
+    ) {
+        let opacity = self.resolve_opacity(progress).clamp(0.0, 1.0);
+        let scale = self.resolve_scale(progress);
+        let translate = [
+            self.resolve_offset_x(progress, width),
+            self.resolve_offset_y(progress, height),
+        ];
+        node.update_effects(ctx, |eff| {
+            eff.opacity = opacity;
+            eff.transform.scale = [scale; 2];
+            eff.transform.translate = translate;
+        });
+    }
+
     #[inline]
     pub fn resolve_offset_x(&self, progress: f32, width: f32) -> f32 {
         let start = self.start_offset_x.resolve(width);

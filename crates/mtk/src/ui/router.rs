@@ -110,45 +110,25 @@ fn apply_transition_step(
         TransitionOrder::SameLevel => (0, 0),
     };
 
-    let out_offset_x = transition.exit.resolve_offset_x(progress, screen_w);
-    let out_offset_y = transition.exit.resolve_offset_y(progress, screen_h);
-    let out_opacity = transition.exit.resolve_opacity(progress);
-    let out_scale = transition.exit.resolve_scale(progress);
-
-    let cur_offset_x = transition.enter.resolve_offset_x(progress, screen_w);
-    let cur_offset_y = transition.enter.resolve_offset_y(progress, screen_h);
-    let cur_opacity = transition.enter.resolve_opacity(progress);
-    let cur_scale = transition.enter.resolve_scale(progress);
-
-    out_node.update_constraints(ctx, |c| {
-        c.positioning = PositionStrategy::Absolute {
-            top: crate::style::Length::Px(out_offset_y),
-            left: crate::style::Length::Px(out_offset_x),
-            bottom: crate::style::Length::Auto,
-            right: crate::style::Length::Auto,
-        };
-        c.z_index = out_z;
-    });
-
-    current_node.update_constraints(ctx, |c| {
-        c.positioning = PositionStrategy::Absolute {
-            top: crate::style::Length::Px(cur_offset_y),
-            left: crate::style::Length::Px(cur_offset_x),
-            bottom: crate::style::Length::Auto,
-            right: crate::style::Length::Auto,
-        };
-        c.z_index = cur_z;
-    });
-
-    out_node.update_effects(ctx, |eff| {
-        eff.opacity = out_opacity.clamp(0.0, 1.0);
-        eff.transform.scale = [out_scale; 2];
-    });
-
-    current_node.update_effects(ctx, |eff| {
-        eff.opacity = cur_opacity.clamp(0.0, 1.0);
-        eff.transform.scale = [cur_scale; 2];
-    });
+    // Both pages sit stacked at the container's origin for the whole
+    // transition; frames move them by translation, without a layout pass.
+    for (node, z) in [(out_node, out_z), (current_node, cur_z)] {
+        node.update_constraints(ctx, |c| {
+            c.positioning = PositionStrategy::Absolute {
+                top: crate::style::Length::Px(0.0),
+                left: crate::style::Length::Px(0.0),
+                bottom: crate::style::Length::Auto,
+                right: crate::style::Length::Auto,
+            };
+            c.z_index = z;
+        });
+    }
+    transition
+        .exit
+        .apply(ctx, out_node, progress, screen_w, screen_h);
+    transition
+        .enter
+        .apply(ctx, current_node, progress, screen_w, screen_h);
 }
 
 impl<Key, V, State, Msg> View<State> for Router<Key, V, Msg>
@@ -306,6 +286,7 @@ where
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
                     eff.transform.scale = [1.0; 2];
+                    eff.transform.translate = [0.0; 2];
                 });
             }
         }
@@ -383,6 +364,7 @@ where
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
                     eff.transform.scale = [1.0; 2];
+                    eff.transform.translate = [0.0; 2];
                 });
             } else {
                 ctx.request_frame();
@@ -490,10 +472,11 @@ mod tests {
         View::<()>::rebuild(&router2, &router1, &mut ctx, &mut el);
         assert!(el.outgoing.is_some());
 
-        // Immediately in rebuild at progress 0, new_node is placed at left=1000.0 (offscreen right)
+        // At progress 0 the new page rests at the container's origin and is
+        // moved off-screen right by translation.
         let new_cons = el.current_node.get_constraints(&ctx).unwrap();
         if let PositionStrategy::Absolute { left, right, .. } = new_cons.positioning {
-            assert_eq!(left, crate::style::Length::Px(1000.0));
+            assert_eq!(left, crate::style::Length::Px(0.0));
             assert!(
                 right.is_auto(),
                 "right must be unset so width is not squeezed"
@@ -501,6 +484,8 @@ mod tests {
         } else {
             panic!("Expected Absolute positioning");
         }
+        let eff = el.current_node.get_effects(&ctx).unwrap();
+        assert_eq!(eff.transform.translate, [1000.0, 0.0]);
 
         ctx.compute_layout(1000.0, 500.0);
         let new_comp = el.current_node.get_computed(&ctx).unwrap();
@@ -508,7 +493,47 @@ mod tests {
             new_comp.w, 1000.0,
             "Slide transition must preserve full width"
         );
-        assert_eq!(new_comp.x, 1000.0);
+        assert_eq!(new_comp.x, 0.0);
+        ctx.build_render_list(crate::style::Rect::new(0.0, 0.0, 1000.0, 500.0));
+        let drawn = ctx
+            .layout
+            .world_transform(el.current_node.0)
+            .apply(0.0, 0.0);
+        assert_eq!(drawn, (1000.0, 0.0), "drawn off-screen right");
+    }
+
+    #[test]
+    fn test_router_transition_frames_skip_layout() {
+        let mut ctx = Context::new();
+        let page1 = column((text::<_, ()>("Page 1"),))
+            .style(Style::new().width(Size::Fill).height(Size::Fill));
+        let page2 = column((text::<_, ()>("Page 2"),))
+            .style(Style::new().width(Size::Fill).height(Size::Fill));
+        let router1 = router("a", page1).transition(Transition::slide_right());
+        let router2 = router("b", page2).transition(Transition::slide_right());
+
+        let mut el = View::<()>::build(&router1, &mut ctx);
+        let container = View::<()>::get_node(&router1, &el);
+        ctx.root_attach(container);
+        ctx.compute_layout(1000.0, 500.0);
+        View::<()>::rebuild(&router2, &router1, &mut ctx, &mut el);
+        ctx.compute_layout(1000.0, 500.0);
+
+        // A frame half-way through moves both pages without touching layout.
+        let out_node = el.outgoing.as_ref().unwrap().0;
+        apply_transition_step(
+            &mut ctx,
+            &el.current_transition,
+            0.5,
+            out_node,
+            el.current_node,
+            1000.0,
+            500.0,
+        );
+        assert!(!ctx.layout.is_dirty(el.current_node.0));
+        assert!(!ctx.layout.is_dirty(out_node.0));
+        let eff = el.current_node.get_effects(&ctx).unwrap();
+        assert_eq!(eff.transform.translate, [500.0, 0.0]);
     }
 
     #[test]
@@ -534,14 +559,10 @@ mod tests {
         View::<()>::rebuild(&router2, &router1, &mut ctx, &mut el);
         assert!(el.outgoing.is_some());
 
-        // At progress 0:
-        // Incoming view is entering with slide_in_right, so left = 1000.0
-        let new_cons = el.current_node.get_constraints(&ctx).unwrap();
-        if let PositionStrategy::Absolute { left, .. } = new_cons.positioning {
-            assert_eq!(left, crate::style::Length::Px(1000.0));
-        } else {
-            panic!("Expected Absolute positioning for incoming slide");
-        }
+        // At progress 0 the incoming page slides in from the right: it is
+        // translated a full width.
+        let new_eff = el.current_node.get_effects(&ctx).unwrap();
+        assert_eq!(new_eff.transform.translate, [1000.0, 0.0]);
 
         // Outgoing view is fading out, remaining stationary at top=0, left=0
         let (out_node, _) = el.outgoing.as_ref().unwrap();
@@ -552,6 +573,8 @@ mod tests {
         } else {
             panic!("Expected Absolute positioning for outgoing fade");
         }
+        let out_eff = out_node.get_effects(&ctx).unwrap();
+        assert_eq!(out_eff.transform.translate, [0.0, 0.0]);
     }
 
     #[test]

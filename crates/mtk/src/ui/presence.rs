@@ -12,7 +12,6 @@ use std::time::Instant;
 
 use crate::animation::{AnimatedValue, Curve};
 use crate::debugger::SourceLocation;
-use crate::style::PositionStrategy;
 use crate::ui::event::EventResult;
 use crate::ui::transition::Motion;
 use crate::ui::{Event, View, ViewSequence};
@@ -109,9 +108,7 @@ pub struct PresenceElement<V: View<State>, State> {
     pub(crate) anim_progress: AnimatedValue<f32>,
     pub(crate) anim_start: Instant,
     pub(crate) is_entering: bool,
-    pub(crate) child_orig_positioning: PositionStrategy,
     pub(crate) parent_node: Option<Node>,
-    pub(crate) inflow_pos: Option<(f32, f32)>,
     _marker: PhantomData<State>,
 }
 
@@ -128,46 +125,6 @@ fn resolve_node_bounds(ctx: &Context, node: Node) -> (f32, f32) {
         return (p_comp.w.max(1.0), p_comp.h.max(1.0));
     }
     (100.0, 100.0)
-}
-
-fn apply_motion_step(
-    ctx: &mut Context,
-    motion: &Motion,
-    progress: f32,
-    node: Node,
-    width: f32,
-    height: f32,
-    orig_positioning: PositionStrategy,
-    inflow_pos: Option<(f32, f32)>,
-) {
-    let offset_x = motion.resolve_offset_x(progress, width);
-    let offset_y = motion.resolve_offset_y(progress, height);
-    let opacity = motion.resolve_opacity(progress);
-    let scale = motion.resolve_scale(progress);
-
-    let has_offset = offset_x.abs() > 1e-3 || offset_y.abs() > 1e-3;
-    if has_offset {
-        let (base_x, base_y) = match orig_positioning {
-            // An unset or percentage offset starts from 0: there is no
-            // resolved position to start from here.
-            PositionStrategy::Absolute { top, left, .. } => (left.px(), top.px()),
-            PositionStrategy::Inflow => inflow_pos.unwrap_or((0.0, 0.0)),
-        };
-
-        node.update_constraints(ctx, |c| {
-            c.positioning = PositionStrategy::Absolute {
-                top: crate::style::Length::Px(base_y + offset_y),
-                left: crate::style::Length::Px(base_x + offset_x),
-                bottom: crate::style::Length::Auto,
-                right: crate::style::Length::Auto,
-            };
-        });
-    }
-
-    node.update_effects(ctx, |eff| {
-        eff.opacity = opacity.clamp(0.0, 1.0);
-        eff.transform.scale = [scale; 2];
-    });
 }
 
 fn rebuild_presence_internal<V, State, Msg>(
@@ -199,12 +156,6 @@ fn rebuild_presence_internal<V, State, Msg>(
                     view.view.rebuild(&prev.view, ctx, el);
                 }
                 *node = view.view.get_node(el);
-                if !element.anim_progress.is_animating() {
-                    element.child_orig_positioning = node
-                        .get_constraints(ctx)
-                        .map(|c| c.positioning)
-                        .unwrap_or(PositionStrategy::Inflow);
-                }
             }
         }
         (false, false) => {}
@@ -225,12 +176,6 @@ fn rebuild_presence_internal<V, State, Msg>(
             {
                 ctx.set_node_source(node, loc);
             }
-            let orig_pos = node
-                .get_constraints(ctx)
-                .map(|c| c.positioning)
-                .unwrap_or(PositionStrategy::Inflow);
-            element.child_orig_positioning = orig_pos;
-
             if node.is_valid() {
                 if let Some((parent, next_sibling)) = parent_info {
                     if let Some(sibling) = next_sibling {
@@ -248,7 +193,6 @@ fn rebuild_presence_internal<V, State, Msg>(
             element.child = Some((node, el));
             element.is_visible = true;
             element.is_entering = true;
-            element.inflow_pos = None;
 
             if view.duration_ms > 0.0 && node.is_valid() {
                 element.anim_progress = AnimatedValue::new(0.0);
@@ -258,15 +202,11 @@ fn rebuild_presence_internal<V, State, Msg>(
                     .set_target(1.0, 0.0, view.duration_ms as f64, view.curve);
 
                 let (w, h) = resolve_node_bounds(ctx, node);
-                apply_motion_step(ctx, &view.enter_motion, 0.0, node, w, h, orig_pos, None);
+                view.enter_motion.apply(ctx, node, 0.0, w, h);
                 ctx.request_frame();
             } else if node.is_valid() {
-                let final_opacity = view.enter_motion.resolve_opacity(1.0);
-                let final_scale = view.enter_motion.resolve_scale(1.0);
-                node.update_effects(ctx, |eff| {
-                    eff.opacity = final_opacity.clamp(0.0, 1.0);
-                    eff.transform.scale = [final_scale; 2];
-                });
+                let (w, h) = resolve_node_bounds(ctx, node);
+                view.enter_motion.apply(ctx, node, 1.0, w, h);
             }
         }
         (false, true) => {
@@ -276,11 +216,6 @@ fn rebuild_presence_internal<V, State, Msg>(
                     && let Some(parent) = node.parent(ctx)
                 {
                     element.parent_node = Some(parent);
-                    if let (Some(c), Some(p)) = (node.get_computed(ctx), parent.get_computed(ctx))
-                        && (c.w > 0.0 || c.h > 0.0)
-                    {
-                        element.inflow_pos = Some((c.x - p.x, c.y - p.y));
-                    }
                 }
 
                 if view.duration_ms > 0.0 && node.is_valid() {
@@ -295,16 +230,7 @@ fn rebuild_presence_internal<V, State, Msg>(
                         .set_target(1.0, 0.0, view.duration_ms as f64, view.curve);
 
                     let (w, h) = resolve_node_bounds(ctx, node);
-                    apply_motion_step(
-                        ctx,
-                        &view.exit_motion,
-                        0.0,
-                        node,
-                        w,
-                        h,
-                        element.child_orig_positioning,
-                        element.inflow_pos,
-                    );
+                    view.exit_motion.apply(ctx, node, 0.0, w, h);
                     ctx.request_frame();
                 } else {
                     element.is_visible = false;
@@ -329,7 +255,7 @@ where
     type Message = Msg;
 
     fn build(&self, ctx: &mut Context) -> Self::Element {
-        let (child, child_orig_positioning) = if self.is_visible {
+        let child = if self.is_visible {
             let el = self.view.build(ctx);
             let node = self.view.get_node(&el);
             if let Some(loc) = self.source_loc
@@ -337,13 +263,9 @@ where
             {
                 ctx.set_node_source(node, loc);
             }
-            let orig_pos = node
-                .get_constraints(ctx)
-                .map(|c| c.positioning)
-                .unwrap_or(PositionStrategy::Inflow);
-            (Some((node, el)), orig_pos)
+            Some((node, el))
         } else {
-            (None, PositionStrategy::Inflow)
+            None
         };
 
         PresenceElement {
@@ -353,9 +275,7 @@ where
             anim_progress: AnimatedValue::new(1.0),
             anim_start: Instant::now(),
             is_entering: false,
-            child_orig_positioning,
             parent_node: None,
-            inflow_pos: None,
             _marker: PhantomData,
         }
     }
@@ -427,26 +347,9 @@ where
                             }
                         } else {
                             let (w, h) = resolve_node_bounds(ctx, node);
-                            apply_motion_step(
-                                ctx,
-                                &self.enter_motion,
-                                progress,
-                                node,
-                                w,
-                                h,
-                                element.child_orig_positioning,
-                                element.inflow_pos,
-                            );
+                            self.enter_motion.apply(ctx, node, progress, w, h);
                             if !animating || progress >= 0.999 {
-                                node.update_constraints(ctx, |c| {
-                                    c.positioning = element.child_orig_positioning;
-                                });
-                                let final_opacity = self.enter_motion.resolve_opacity(1.0);
-                                let final_scale = self.enter_motion.resolve_scale(1.0);
-                                node.update_effects(ctx, |eff| {
-                                    eff.opacity = final_opacity.clamp(0.0, 1.0);
-                                    eff.transform.scale = [final_scale; 2];
-                                });
+                                self.enter_motion.apply(ctx, node, 1.0, w, h);
                             } else {
                                 ctx.request_frame();
                             }
@@ -458,16 +361,7 @@ where
                         ctx.request_frame();
                     } else {
                         let (w, h) = resolve_node_bounds(ctx, out_node);
-                        apply_motion_step(
-                            ctx,
-                            &self.exit_motion,
-                            progress,
-                            out_node,
-                            w,
-                            h,
-                            element.child_orig_positioning,
-                            element.inflow_pos,
-                        );
+                        self.exit_motion.apply(ctx, out_node, progress, w, h);
                         if !animating || progress >= 0.999 {
                             if let Some((node, mut el)) = element.outgoing.take() {
                                 self.view.teardown(ctx, &mut el);
@@ -568,7 +462,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::style::{Size, Style};
+    use crate::style::{PositionStrategy, Size, Style};
     use crate::ui::style::ViewStyleExt;
     use crate::ui::widgets::text;
 
@@ -602,6 +496,44 @@ mod tests {
         let eff_after = node.get_effects(&ctx).unwrap();
         assert_eq!(eff_after.opacity, 1.0);
         assert_eq!(eff_after.transform.scale[0], 1.0);
+    }
+
+    #[test]
+    fn test_presence_slide_keeps_the_child_in_flow() {
+        // A sliding child keeps its layout slot (siblings don't jump) and is
+        // moved by translation; frames leave layout clean.
+        let mut ctx = Context::new();
+        let hidden = presence(false, text::<_, ()>("Sliding"))
+            .enter(Motion::slide_in_right())
+            .duration_ms(200.0);
+        let shown = presence(true, text::<_, ()>("Sliding"))
+            .enter(Motion::slide_in_right())
+            .duration_ms(200.0);
+        let root = ctx.create_node();
+        root.update_constraints(&mut ctx, |c| {
+            c.width = crate::style::Size::Fixed(400);
+            c.height = crate::style::Size::Fixed(100);
+        });
+        ctx.root_attach(root);
+        let mut el = View::<()>::build(&hidden, &mut ctx);
+        el.parent_node = Some(root);
+        View::<()>::rebuild(&shown, &hidden, &mut ctx, &mut el);
+        let node = el.child.as_ref().unwrap().0;
+        assert_eq!(
+            node.get_constraints(&ctx).unwrap().positioning,
+            PositionStrategy::Inflow
+        );
+        ctx.compute_layout(400.0, 100.0);
+        let (w, h) = resolve_node_bounds(&ctx, node);
+        assert!(node.get_effects(&ctx).unwrap().transform.translate[0] > 0.0);
+
+        Motion::slide_in_right().apply(&mut ctx, node, 0.5, w, h);
+        assert!(!ctx.layout.is_dirty(node.0));
+        Motion::slide_in_right().apply(&mut ctx, node, 1.0, w, h);
+        assert_eq!(
+            node.get_effects(&ctx).unwrap().transform.translate,
+            [0.0, 0.0]
+        );
     }
 
     #[test]
