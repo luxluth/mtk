@@ -172,10 +172,10 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
     .style(
         Style::new()
             .position(PositionStrategy::Absolute {
-                top: 0.0,
-                left: 0.0,
-                bottom: 0.0,
-                right: 0.0,
+                top: mtk::style::Length::Px(0.0),
+                left: mtk::style::Length::Px(0.0),
+                bottom: mtk::style::Length::Px(0.0),
+                right: mtk::style::Length::Px(0.0),
             })
             .width(Size::Percent(1.0))
             .height(Size::Percent(1.0))

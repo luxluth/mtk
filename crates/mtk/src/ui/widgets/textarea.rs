@@ -227,16 +227,16 @@ impl View<String> for TextArea {
                         if let Some(computed) = element.node.get_computed(ctx) {
                             let constraints = element.node.get_constraints(ctx).unwrap_or_default();
                             let rel_x =
-                                x - computed.x - constraints.padding.left + constraints.scroll.x;
+                                x - computed.x - computed.padding.left + constraints.scroll.x;
                             let rel_y =
-                                y - computed.y - constraints.padding.top + constraints.scroll.y;
+                                y - computed.y - computed.padding.top + constraints.scroll.y;
                             let shift = ctx.modifiers().shift_key();
 
                             let inner_w =
-                                (computed.w - constraints.padding.left - constraints.padding.right)
+                                (computed.w - computed.padding.left - computed.padding.right)
                                     .max(0.0);
                             let inner_h =
-                                (computed.h - constraints.padding.top - constraints.padding.bottom)
+                                (computed.h - computed.padding.top - computed.padding.bottom)
                                     .max(0.0);
 
                             let mut text_style = TextStyle::default();
@@ -308,15 +308,13 @@ impl View<String> for TextArea {
                     && let Some(computed) = element.node.get_computed(ctx)
                 {
                     let constraints = element.node.get_constraints(ctx).unwrap_or_default();
-                    let rel_x = x - computed.x - constraints.padding.left + constraints.scroll.x;
-                    let rel_y = y - computed.y - constraints.padding.top + constraints.scroll.y;
+                    let rel_x = x - computed.x - computed.padding.left + constraints.scroll.x;
+                    let rel_y = y - computed.y - computed.padding.top + constraints.scroll.y;
 
                     let inner_w =
-                        (computed.w - constraints.padding.left - constraints.padding.right)
-                            .max(0.0);
+                        (computed.w - computed.padding.left - computed.padding.right).max(0.0);
                     let inner_h =
-                        (computed.h - constraints.padding.top - constraints.padding.bottom)
-                            .max(0.0);
+                        (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
                     let mut text_style = TextStyle::default();
                     if let Some(info) = element.node.get_text_userdata::<TextRenderInfo>(ctx) {
@@ -605,10 +603,8 @@ impl View<String> for TextArea {
             && computed.w > 0.0
         {
             let constraints = element.node.get_constraints(ctx).unwrap_or_default();
-            let inner_w =
-                (computed.w - constraints.padding.left - constraints.padding.right).max(0.0);
-            let inner_h =
-                (computed.h - constraints.padding.top - constraints.padding.bottom).max(0.0);
+            let inner_w = (computed.w - computed.padding.left - computed.padding.right).max(0.0);
+            let inner_h = (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
             let mut text_style_for_scroll = TextStyle::default();
             if let Some(info) = element.node.get_text_userdata::<TextRenderInfo>(ctx) {

@@ -408,10 +408,10 @@ pub fn apply_morph_step(
                 let shuttle = ctx.create_node();
                 shuttle.update_constraints(ctx, |c| {
                     c.positioning = PositionStrategy::Absolute {
-                        left: s_rect.x,
-                        top: s_rect.y,
-                        right: f32::NAN,
-                        bottom: f32::NAN,
+                        left: crate::style::Length::Px(s_rect.x),
+                        top: crate::style::Length::Px(s_rect.y),
+                        right: crate::style::Length::Auto,
+                        bottom: crate::style::Length::Auto,
                     };
                     c.width = Size::Fixed(s_rect.w.round().max(1.0) as u32);
                     c.height = Size::Fixed(s_rect.h.round().max(1.0) as u32);
@@ -424,10 +424,10 @@ pub fn apply_morph_step(
                 let source_box = ctx.create_node();
                 source_box.update_constraints(ctx, |c| {
                     c.positioning = PositionStrategy::Absolute {
-                        left: 0.0,
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 0.0,
+                        left: crate::style::Length::Px(0.0),
+                        top: crate::style::Length::Px(0.0),
+                        right: crate::style::Length::Px(0.0),
+                        bottom: crate::style::Length::Px(0.0),
                     };
                     c.width = Size::Percent(1.0);
                     c.height = Size::Percent(1.0);
@@ -439,10 +439,10 @@ pub fn apply_morph_step(
                 let target_box = ctx.create_node();
                 target_box.update_constraints(ctx, |c| {
                     c.positioning = PositionStrategy::Absolute {
-                        left: 0.0,
-                        top: 0.0,
-                        right: 0.0,
-                        bottom: 0.0,
+                        left: crate::style::Length::Px(0.0),
+                        top: crate::style::Length::Px(0.0),
+                        right: crate::style::Length::Px(0.0),
+                        bottom: crate::style::Length::Px(0.0),
                     };
                     c.width = Size::Percent(1.0);
                     c.height = Size::Percent(1.0);
@@ -500,10 +500,10 @@ pub fn apply_morph_step(
 
             shuttle.update_constraints(ctx, |c| {
                 c.positioning = PositionStrategy::Absolute {
-                    left: curr_x,
-                    top: curr_y,
-                    right: f32::NAN,
-                    bottom: f32::NAN,
+                    left: crate::style::Length::Px(curr_x),
+                    top: crate::style::Length::Px(curr_y),
+                    right: crate::style::Length::Auto,
+                    bottom: crate::style::Length::Auto,
                 };
                 c.width = Size::Fixed(curr_w.round().max(1.0) as u32);
                 c.height = Size::Fixed(curr_h.round().max(1.0) as u32);

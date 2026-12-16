@@ -2699,6 +2699,9 @@ dependencies = [
 [[package]]
 name = "mtk-layout"
 version = "0.1.0-beta.4"
+dependencies = [
+ "taffy",
+]
 
 [[package]]
 name = "mtk-macro"
@@ -5504,6 +5507,17 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-io-kit",
  "windows",
+]
+
+[[package]]
+name = "taffy"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0540afe6467b1fe9ac55f748212d517f3ae349e77c00aaafb3e57095576c2c8b"
+dependencies = [
+ "serde",
+ "slotmap",
+ "smallvec",
 ]
 
 [[package]]

@@ -1226,7 +1226,6 @@ fn prepare_command_slice<'a, I>(
         if cmd.kind() == RenderCommandKind::DrawQuad {
             let node = cmd.node();
             let computed = cmd.computed();
-            let constraints = node.get_constraints(context).unwrap_or_default();
             let mut effects = context.effects.get(&node).cloned().unwrap_or_default();
             if context.morph_suppressed_nodes.contains(&node) {
                 effects.background = crate::Background::Color(crate::Color::transparent);
@@ -1247,17 +1246,17 @@ fn prepare_command_slice<'a, I>(
             let scaled_y = transformed_cy - scaled_h / 2.0;
 
             let border_widths = [
-                constraints.border.top * total_scale * scale_factor,
-                constraints.border.right * total_scale * scale_factor,
-                constraints.border.bottom * total_scale * scale_factor,
-                constraints.border.left * total_scale * scale_factor,
+                computed.border.top * total_scale * scale_factor,
+                computed.border.right * total_scale * scale_factor,
+                computed.border.bottom * total_scale * scale_factor,
+                computed.border.left * total_scale * scale_factor,
             ];
 
             let padding_widths = [
-                constraints.padding.top * total_scale * scale_factor,
-                constraints.padding.right * total_scale * scale_factor,
-                constraints.padding.bottom * total_scale * scale_factor,
-                constraints.padding.left * total_scale * scale_factor,
+                computed.padding.top * total_scale * scale_factor,
+                computed.padding.right * total_scale * scale_factor,
+                computed.padding.bottom * total_scale * scale_factor,
+                computed.padding.left * total_scale * scale_factor,
             ];
 
             let bg_clip_val = match effects.background_clip {
@@ -1710,9 +1709,9 @@ fn prepare_command_slice<'a, I>(
             };
 
             if should_render {
-                let padding_top = (constraints.padding.top + constraints.border.top) * scale_factor;
+                let padding_top = (computed.padding.top + computed.border.top) * scale_factor;
                 let padding_bottom =
-                    (constraints.padding.bottom + constraints.border.bottom) * scale_factor;
+                    (computed.padding.bottom + computed.border.bottom) * scale_factor;
                 let track_h = (computed_h_scaled - padding_top - padding_bottom).max(0.0);
                 if track_h > 0.0 {
                     let min_thumb_len = scrollbar_style.min_thumb_len * scale_factor;
@@ -1727,8 +1726,7 @@ fn prepare_command_slice<'a, I>(
                     let thumb_w = scrollbar_style.width * scale_factor;
                     let margin = scrollbar_style.margin * scale_factor;
                     let gap = scrollbar_style.gap * scale_factor;
-                    let thumb_x = (computed.x + computed.w - constraints.border.right)
-                        * scale_factor
+                    let thumb_x = (computed.x + computed.w - computed.border.right) * scale_factor
                         - thumb_w
                         - margin;
                     let track_top = computed.y * scale_factor + padding_top;
@@ -1822,10 +1820,8 @@ fn prepare_command_slice<'a, I>(
             };
 
             if should_render {
-                let padding_left =
-                    (constraints.padding.left + constraints.border.left) * scale_factor;
-                let padding_right =
-                    (constraints.padding.right + constraints.border.right) * scale_factor;
+                let padding_left = (computed.padding.left + computed.border.left) * scale_factor;
+                let padding_right = (computed.padding.right + computed.border.right) * scale_factor;
                 let track_w = (computed_w_scaled - padding_left - padding_right).max(0.0);
                 if track_w > 0.0 {
                     let min_thumb_len = scrollbar_style.min_thumb_len * scale_factor;
@@ -1843,8 +1839,7 @@ fn prepare_command_slice<'a, I>(
                     let track_left = computed.x * scale_factor + padding_left;
                     let track_right = track_left + track_w;
                     let thumb_x = track_left + scroll_pct * (track_w - thumb_w);
-                    let thumb_y = (computed.y + computed.h - constraints.border.bottom)
-                        * scale_factor
+                    let thumb_y = (computed.y + computed.h - computed.border.bottom) * scale_factor
                         - thumb_h
                         - margin;
 
@@ -2463,12 +2458,7 @@ mod tests {
         container.update_constraints(&mut ctx, |c| {
             c.width = Size::Fixed(200);
             c.height = Size::Fixed(100);
-            c.border = crate::style::Edges {
-                top: 2.0,
-                right: 2.0,
-                bottom: 2.0,
-                left: 2.0,
-            };
+            c.border = crate::style::LengthEdges::all(2.0);
             c.overflow = crate::Overflow::Scroll;
         });
 
@@ -2707,10 +2697,10 @@ mod tests {
             let offset_x = 10.0 + (step as f32) * 0.05;
             card.update_constraints(&mut ctx, |c| {
                 c.positioning = crate::style::PositionStrategy::Absolute {
-                    left: offset_x,
-                    top: 20.0,
-                    right: f32::NAN,
-                    bottom: f32::NAN,
+                    left: crate::style::Length::Px(offset_x),
+                    top: crate::style::Length::Px(20.0),
+                    right: crate::style::Length::Auto,
+                    bottom: crate::style::Length::Auto,
                 };
             });
             ctx.compute_layout(800.0, 600.0);

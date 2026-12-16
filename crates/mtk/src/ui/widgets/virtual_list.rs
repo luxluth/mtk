@@ -122,6 +122,20 @@ pub struct VirtualListElement<V, E> {
     rendered_range: (usize, usize),
 }
 
+/// Makes `c` the list's scroll container.
+///
+/// A growing list starts from a zero flex basis rather than from its content:
+/// the content is the full virtual height (36,000,000 px for a million 36 px
+/// rows), and shrinking from there to the space available loses whole pixels
+/// to `f32` rounding.
+fn scroll_container(c: &mut crate::style::Constraints, scrollbar_visible: bool) {
+    c.overflow = Overflow::Scroll;
+    c.scrollbar_visible = scrollbar_visible;
+    if c.flex_grow > 0.0 && c.flex_basis == Size::Fit {
+        c.flex_basis = Size::Fixed(0);
+    }
+}
+
 impl<T, F, V, State, Msg> View<State> for VirtualList<T, F, V>
 where
     F: VirtualListRenderHelper<T, V, State, Msg>,
@@ -147,10 +161,7 @@ where
             style.apply_to_node(ctx, container_node);
         }
 
-        container_node.update_constraints(ctx, |c| {
-            c.overflow = Overflow::Scroll;
-            c.scrollbar_visible = self.scrollbar_visible;
-        });
+        container_node.update_constraints(ctx, |c| scroll_container(c, self.scrollbar_visible));
         if let Some(sb) = &self.scrollbar_style {
             container_node.set_scrollbar_style(ctx, sb.clone());
         }
@@ -170,8 +181,8 @@ where
         content_node.update_constraints(ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fixed(total_h);
-            c.min_height = total_h as f32;
-            c.max_height = total_h as f32;
+            c.min_height = (total_h as f32).into();
+            c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
             c.flex_direction = FlexDirection::Column;
@@ -182,8 +193,8 @@ where
         top_spacer.update_constraints(ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fixed(0);
-            c.min_height = 0.0;
-            c.max_height = 0.0;
+            c.min_height = 0.0.into();
+            c.max_height = 0.0.into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
         });
@@ -193,8 +204,8 @@ where
         bottom_spacer.update_constraints(ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fixed(total_h);
-            c.min_height = total_h as f32;
-            c.max_height = total_h as f32;
+            c.min_height = (total_h as f32).into();
+            c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
         });
@@ -217,10 +228,9 @@ where
         if let Some(style) = &self.custom_style {
             style.apply_to_node(ctx, element.container_node);
         }
-        element.container_node.update_constraints(ctx, |c| {
-            c.overflow = Overflow::Scroll;
-            c.scrollbar_visible = self.scrollbar_visible;
-        });
+        element
+            .container_node
+            .update_constraints(ctx, |c| scroll_container(c, self.scrollbar_visible));
         if let Some(sb) = &self.scrollbar_style {
             element.container_node.set_scrollbar_style(ctx, sb.clone());
         }
@@ -279,8 +289,8 @@ where
         let total_h = (self.count as f32 * self.item_height).round() as u32;
         element.content_node.update_constraints(ctx, |c| {
             c.height = Size::Fixed(total_h);
-            c.min_height = total_h as f32;
-            c.max_height = total_h as f32;
+            c.min_height = (total_h as f32).into();
+            c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
         });
@@ -456,8 +466,8 @@ impl<T, F, V> VirtualList<T, F, V> {
         element.top_spacer.update_constraints(ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fixed(top_spacer_h);
-            c.min_height = top_spacer_h as f32;
-            c.max_height = top_spacer_h as f32;
+            c.min_height = (top_spacer_h as f32).into();
+            c.max_height = (top_spacer_h as f32).into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
         });
@@ -465,8 +475,8 @@ impl<T, F, V> VirtualList<T, F, V> {
         element.bottom_spacer.update_constraints(ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fixed(bottom_spacer_h);
-            c.min_height = bottom_spacer_h as f32;
-            c.max_height = bottom_spacer_h as f32;
+            c.min_height = (bottom_spacer_h as f32).into();
+            c.max_height = (bottom_spacer_h as f32).into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
         });
@@ -475,8 +485,8 @@ impl<T, F, V> VirtualList<T, F, V> {
         element.content_node.update_constraints(ctx, |c| {
             c.width = Size::Percent(1.0);
             c.height = Size::Fixed(total_h);
-            c.min_height = total_h as f32;
-            c.max_height = total_h as f32;
+            c.min_height = (total_h as f32).into();
+            c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
             c.flex_grow = 0.0;
             c.flex_direction = FlexDirection::Column;

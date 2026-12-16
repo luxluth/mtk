@@ -122,20 +122,20 @@ fn apply_transition_step(
 
     out_node.update_constraints(ctx, |c| {
         c.positioning = PositionStrategy::Absolute {
-            top: out_offset_y,
-            left: out_offset_x,
-            bottom: f32::NAN,
-            right: f32::NAN,
+            top: crate::style::Length::Px(out_offset_y),
+            left: crate::style::Length::Px(out_offset_x),
+            bottom: crate::style::Length::Auto,
+            right: crate::style::Length::Auto,
         };
         c.z_index = out_z;
     });
 
     current_node.update_constraints(ctx, |c| {
         c.positioning = PositionStrategy::Absolute {
-            top: cur_offset_y,
-            left: cur_offset_x,
-            bottom: f32::NAN,
-            right: f32::NAN,
+            top: crate::style::Length::Px(cur_offset_y),
+            left: crate::style::Length::Px(cur_offset_x),
+            bottom: crate::style::Length::Auto,
+            right: crate::style::Length::Auto,
         };
         c.z_index = cur_z;
     });
@@ -493,8 +493,11 @@ mod tests {
         // Immediately in rebuild at progress 0, new_node is placed at left=1000.0 (offscreen right)
         let new_cons = el.current_node.get_constraints(&ctx).unwrap();
         if let PositionStrategy::Absolute { left, right, .. } = new_cons.positioning {
-            assert_eq!(left, 1000.0);
-            assert!(right.is_nan(), "right must be NaN so width is not squeezed");
+            assert_eq!(left, crate::style::Length::Px(1000.0));
+            assert!(
+                right.is_auto(),
+                "right must be unset so width is not squeezed"
+            );
         } else {
             panic!("Expected Absolute positioning");
         }
@@ -535,7 +538,7 @@ mod tests {
         // Incoming view is entering with slide_in_right, so left = 1000.0
         let new_cons = el.current_node.get_constraints(&ctx).unwrap();
         if let PositionStrategy::Absolute { left, .. } = new_cons.positioning {
-            assert_eq!(left, 1000.0);
+            assert_eq!(left, crate::style::Length::Px(1000.0));
         } else {
             panic!("Expected Absolute positioning for incoming slide");
         }
@@ -544,8 +547,8 @@ mod tests {
         let (out_node, _) = el.outgoing.as_ref().unwrap();
         let out_cons = out_node.get_constraints(&ctx).unwrap();
         if let PositionStrategy::Absolute { left, top, .. } = out_cons.positioning {
-            assert_eq!(left, 0.0);
-            assert_eq!(top, 0.0);
+            assert_eq!(left, crate::style::Length::Px(0.0));
+            assert_eq!(top, crate::style::Length::Px(0.0));
         } else {
             panic!("Expected Absolute positioning for outgoing fade");
         }

@@ -148,19 +148,18 @@ fn apply_motion_step(
     let has_offset = offset_x.abs() > 1e-3 || offset_y.abs() > 1e-3;
     if has_offset {
         let (base_x, base_y) = match orig_positioning {
-            PositionStrategy::Absolute { top, left, .. } => (
-                if left.is_finite() { left } else { 0.0 },
-                if top.is_finite() { top } else { 0.0 },
-            ),
+            // An unset or percentage offset starts from 0: there is no
+            // resolved position to start from here.
+            PositionStrategy::Absolute { top, left, .. } => (left.px(), top.px()),
             PositionStrategy::Inflow => inflow_pos.unwrap_or((0.0, 0.0)),
         };
 
         node.update_constraints(ctx, |c| {
             c.positioning = PositionStrategy::Absolute {
-                top: base_y + offset_y,
-                left: base_x + offset_x,
-                bottom: f32::NAN,
-                right: f32::NAN,
+                top: crate::style::Length::Px(base_y + offset_y),
+                left: crate::style::Length::Px(base_x + offset_x),
+                bottom: crate::style::Length::Auto,
+                right: crate::style::Length::Auto,
             };
         });
     }

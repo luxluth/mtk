@@ -317,9 +317,8 @@ impl Node {
             };
 
         let computed = self.get_computed(ctx).unwrap_or_default();
-        let constraints = self.get_constraints(ctx).unwrap_or_default();
-        let inner_w = (computed.w - constraints.padding.left - constraints.padding.right).max(0.0);
-        let inner_h = (computed.h - constraints.padding.top - constraints.padding.bottom).max(0.0);
+        let inner_w = (computed.w - computed.padding.left - computed.padding.right).max(0.0);
+        let inner_h = (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
         crate::text::get_range_geometry(
             text,

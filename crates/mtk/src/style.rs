@@ -5,7 +5,8 @@ use std::borrow::Cow;
 pub use mtk_layout::{
     AbsoluteBuilder, AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap,
     GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax, IntoPositionStrategy,
-    JustifyContent, LayoutMode, Overflow, PositionStrategy, Rect, Size, Vector2,
+    JustifyContent, LayoutMode, Length, LengthEdges, Overflow, PositionStrategy, Rect, Size,
+    Vector2,
 };
 
 use crate::animation::Curve;
@@ -450,6 +451,7 @@ impl StyleFlags {
     /// Scrollbar visibility was set explicitly (`scrollbar`, `scrollbar_visibility`,
     /// `no_scrollbar`). Separate from `SCROLLBAR`, which cosmetic setters also record.
     pub const SCROLLBAR_VISIBLE: Self = Self(1 << 55);
+    pub const MARGIN: Self = Self(1 << 56);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -622,6 +624,9 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::BORDER_WIDTH) {
                 self.base_constraints.border = other.base_constraints.border;
+            }
+            if other.flags.contains(StyleFlags::MARGIN) {
+                self.base_constraints.margin = other.base_constraints.margin;
             }
             if other.flags.contains(StyleFlags::GAP) {
                 self.base_constraints.row_gap = other.base_constraints.row_gap;
@@ -873,14 +878,49 @@ impl Style {
         if condition { f(self) } else { self }
     }
 
-    pub fn padding(mut self, edges: Edges) -> Self {
-        self.base_constraints.padding = edges;
+    /// Padding on each side: [`Edges`] in pixels, or [`LengthEdges`] for
+    /// percentages of the containing block's width.
+    pub fn padding(mut self, edges: impl Into<LengthEdges>) -> Self {
+        self.base_constraints.padding = edges.into();
         self.flags.insert(StyleFlags::PADDING);
         self
     }
 
-    pub fn border(mut self, width: f32, color: Color) -> Self {
-        self.base_constraints.border = Edges::all(width);
+    /// Space around the node: [`Edges`] in pixels, or [`LengthEdges`] for
+    /// percentages and `auto`. An `auto` margin takes the free space on its
+    /// side: `margin_left(Length::Auto)` in a row pushes the node to the end.
+    pub fn margin(mut self, edges: impl Into<LengthEdges>) -> Self {
+        self.base_constraints.margin = edges.into();
+        self.flags.insert(StyleFlags::MARGIN);
+        self
+    }
+
+    pub fn margin_top(mut self, v: impl Into<Length>) -> Self {
+        self.base_constraints.margin.top = v.into();
+        self.flags.insert(StyleFlags::MARGIN);
+        self
+    }
+
+    pub fn margin_bottom(mut self, v: impl Into<Length>) -> Self {
+        self.base_constraints.margin.bottom = v.into();
+        self.flags.insert(StyleFlags::MARGIN);
+        self
+    }
+
+    pub fn margin_left(mut self, v: impl Into<Length>) -> Self {
+        self.base_constraints.margin.left = v.into();
+        self.flags.insert(StyleFlags::MARGIN);
+        self
+    }
+
+    pub fn margin_right(mut self, v: impl Into<Length>) -> Self {
+        self.base_constraints.margin.right = v.into();
+        self.flags.insert(StyleFlags::MARGIN);
+        self
+    }
+
+    pub fn border(mut self, width: impl Into<Length>, color: Color) -> Self {
+        self.base_constraints.border = LengthEdges::all(width);
         self.base_effects.border.color = color;
         self.flags
             .insert(StyleFlags::BORDER_WIDTH | StyleFlags::BORDER_COLOR);
@@ -903,40 +943,40 @@ impl Style {
         self.flex_wrap(FlexWrap::Wrap)
     }
 
-    pub fn border_edges(mut self, edges: Edges, color: Color) -> Self {
-        self.base_constraints.border = edges;
+    pub fn border_edges(mut self, edges: impl Into<LengthEdges>, color: Color) -> Self {
+        self.base_constraints.border = edges.into();
         self.base_effects.border.color = color;
         self.flags
             .insert(StyleFlags::BORDER_WIDTH | StyleFlags::BORDER_COLOR);
         self
     }
 
-    pub fn border_bottom(mut self, width: f32, color: Color) -> Self {
-        self.base_constraints.border.bottom = width;
+    pub fn border_bottom(mut self, width: impl Into<Length>, color: Color) -> Self {
+        self.base_constraints.border.bottom = width.into();
         self.base_effects.border.color = color;
         self.flags
             .insert(StyleFlags::BORDER_WIDTH | StyleFlags::BORDER_COLOR);
         self
     }
 
-    pub fn border_top(mut self, width: f32, color: Color) -> Self {
-        self.base_constraints.border.top = width;
+    pub fn border_top(mut self, width: impl Into<Length>, color: Color) -> Self {
+        self.base_constraints.border.top = width.into();
         self.base_effects.border.color = color;
         self.flags
             .insert(StyleFlags::BORDER_WIDTH | StyleFlags::BORDER_COLOR);
         self
     }
 
-    pub fn border_left(mut self, width: f32, color: Color) -> Self {
-        self.base_constraints.border.left = width;
+    pub fn border_left(mut self, width: impl Into<Length>, color: Color) -> Self {
+        self.base_constraints.border.left = width.into();
         self.base_effects.border.color = color;
         self.flags
             .insert(StyleFlags::BORDER_WIDTH | StyleFlags::BORDER_COLOR);
         self
     }
 
-    pub fn border_right(mut self, width: f32, color: Color) -> Self {
-        self.base_constraints.border.right = width;
+    pub fn border_right(mut self, width: impl Into<Length>, color: Color) -> Self {
+        self.base_constraints.border.right = width.into();
         self.base_effects.border.color = color;
         self.flags
             .insert(StyleFlags::BORDER_WIDTH | StyleFlags::BORDER_COLOR);
@@ -1017,12 +1057,12 @@ impl Style {
         self
     }
 
-    pub fn absolute(mut self, left: f32, top: f32) -> Self {
+    pub fn absolute(mut self, left: impl Into<Length>, top: impl Into<Length>) -> Self {
         self.base_constraints.positioning = PositionStrategy::Absolute {
-            left,
-            top,
-            right: f32::NAN,
-            bottom: f32::NAN,
+            left: left.into(),
+            top: top.into(),
+            right: Length::Auto,
+            bottom: Length::Auto,
         };
         self.flags.insert(StyleFlags::POSITIONING);
         self
@@ -1040,14 +1080,14 @@ impl Style {
         self
     }
 
-    pub fn min_width(mut self, min_w: f32) -> Self {
-        self.base_constraints.min_width = min_w;
+    pub fn min_width(mut self, min_w: impl Into<Length>) -> Self {
+        self.base_constraints.min_width = min_w.into();
         self.flags.insert(StyleFlags::MIN_WIDTH);
         self
     }
 
-    pub fn max_width(mut self, max_w: f32) -> Self {
-        self.base_constraints.max_width = max_w;
+    pub fn max_width(mut self, max_w: impl Into<Length>) -> Self {
+        self.base_constraints.max_width = max_w.into();
         self.flags.insert(StyleFlags::MAX_WIDTH);
         self
     }
@@ -1058,14 +1098,14 @@ impl Style {
         self
     }
 
-    pub fn min_height(mut self, min_h: f32) -> Self {
-        self.base_constraints.min_height = min_h;
+    pub fn min_height(mut self, min_h: impl Into<Length>) -> Self {
+        self.base_constraints.min_height = min_h.into();
         self.flags.insert(StyleFlags::MIN_HEIGHT);
         self
     }
 
-    pub fn max_height(mut self, max_h: f32) -> Self {
-        self.base_constraints.max_height = max_h;
+    pub fn max_height(mut self, max_h: impl Into<Length>) -> Self {
+        self.base_constraints.max_height = max_h.into();
         self.flags.insert(StyleFlags::MAX_HEIGHT);
         self
     }
@@ -1106,20 +1146,20 @@ impl Style {
         self
     }
 
-    pub fn gap(mut self, val: f32) -> Self {
+    pub fn gap(mut self, val: impl Into<Length>) -> Self {
         self.base_constraints.set_gap(val);
         self.flags.insert(StyleFlags::GAP);
         self
     }
 
-    pub fn row_gap(mut self, val: f32) -> Self {
-        self.base_constraints.row_gap = val;
+    pub fn row_gap(mut self, val: impl Into<Length>) -> Self {
+        self.base_constraints.row_gap = val.into();
         self.flags.insert(StyleFlags::GAP);
         self
     }
 
-    pub fn column_gap(mut self, val: f32) -> Self {
-        self.base_constraints.column_gap = val;
+    pub fn column_gap(mut self, val: impl Into<Length>) -> Self {
+        self.base_constraints.column_gap = val.into();
         self.flags.insert(StyleFlags::GAP);
         self
     }
@@ -2093,7 +2133,10 @@ pub(crate) mod tests {
         let base = Style::new().padding(Edges::all(20.0));
         let override_style = Style::new().padding(Edges::all(0.0));
         let merged = base.merge(override_style);
-        assert_eq!(merged.base_constraints.padding, Edges::all(0.0));
+        assert_eq!(
+            merged.base_constraints.padding,
+            crate::style::LengthEdges::all(0.0)
+        );
     }
 
     #[test]
@@ -2113,7 +2156,7 @@ pub(crate) mod tests {
         assert_eq!(style.active().unwrap().base_effects.scale, 0.95);
         assert_eq!(
             style.focus().unwrap().base_constraints.border,
-            Edges::all(2.0)
+            crate::style::LengthEdges::all(2.0)
         );
         assert_eq!(style.disabled().unwrap().base_effects.opacity, 0.5);
 
@@ -2225,5 +2268,26 @@ pub(crate) mod tests {
         // A cosmetic scrollbar change must not re-show a hidden scrollbar.
         let still_hidden = hidden.merge(Style::new().scrollbar_width(4.0));
         assert!(!still_hidden.base_constraints.scrollbar_visible);
+    }
+
+    #[test]
+    fn test_margin_builders_and_merge() {
+        let base = Style::new()
+            .margin(Edges::all(4.0))
+            .padding(LengthEdges::all(Length::Percent(0.1)));
+        let pushed = Style::new().margin_left(Length::Auto);
+        let merged = base.clone().merge(pushed);
+        assert_eq!(merged.base_constraints.margin.left, Length::Auto);
+        // The other sides come from the overriding style's margin, set as a whole.
+        assert_eq!(merged.base_constraints.margin.top, Length::ZERO);
+        assert_eq!(
+            merged.base_constraints.padding,
+            LengthEdges::all(Length::Percent(0.1))
+        );
+
+        // A style that sets no margin keeps the one it is merged into.
+        let kept = base.clone().merge(Style::new().gap(2.0));
+        assert_eq!(kept.base_constraints.margin, LengthEdges::all(4.0));
+        assert_eq!(kept.base_constraints.row_gap, Length::Px(2.0));
     }
 }

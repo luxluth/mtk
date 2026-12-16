@@ -206,7 +206,6 @@ pub(crate) fn compute_absolute_position(
     tooltip_w: f32,
     tooltip_h: f32,
 ) -> PositionStrategy {
-    let nan = f32::NAN;
     let (top, left) = match placement {
         TooltipPlacement::Top => (-tooltip_h - offset, (parent_w - tooltip_w) / 2.0),
         TooltipPlacement::TopStart => (-tooltip_h - offset, 0.0),
@@ -223,10 +222,10 @@ pub(crate) fn compute_absolute_position(
     };
 
     PositionStrategy::Absolute {
-        top,
-        left,
-        bottom: nan,
-        right: nan,
+        top: crate::style::Length::Px(top),
+        left: crate::style::Length::Px(left),
+        bottom: crate::style::Length::Auto,
+        right: crate::style::Length::Auto,
     }
 }
 
@@ -239,8 +238,9 @@ fn measure_tooltip_dimensions(text: &str, style: &Style, ctx: &Context) -> (f32,
         &ctx.text_context,
         &[],
     );
-    let pad = &style.base_constraints.padding;
-    let border = &style.base_constraints.border;
+    // Measured before layout, so only pixel padding and border count.
+    let pad = style.base_constraints.padding.px();
+    let border = style.base_constraints.border.px();
     (
         out.computed_width + pad.left + pad.right + border.left + border.right,
         out.computed_height + pad.top + pad.bottom + border.top + border.bottom,
@@ -673,8 +673,14 @@ mod tests {
         assert_eq!(resolved.base_effects.border.radius.tl, 8.0);
 
         // Preserved defaults
-        assert_eq!(resolved.base_constraints.padding.left, 8.0);
-        assert_eq!(resolved.base_constraints.padding.top, 4.0);
+        assert_eq!(
+            resolved.base_constraints.padding.left,
+            crate::style::Length::Px(8.0)
+        );
+        assert_eq!(
+            resolved.base_constraints.padding.top,
+            crate::style::Length::Px(4.0)
+        );
         assert_eq!(resolved.base_constraints.z_index, 3000);
         assert_eq!(resolved.base_text_style.color, clr!(white));
         assert_eq!(resolved.base_text_style.font_size, 11.0);
@@ -687,9 +693,15 @@ mod tests {
         let resolved = t.resolve_style();
 
         assert_eq!(resolved.base_effects.background_color(), clr!(black));
-        assert_eq!(resolved.base_constraints.padding.left, 16.0);
+        assert_eq!(
+            resolved.base_constraints.padding.left,
+            crate::style::Length::Px(16.0)
+        );
         assert_eq!(resolved.base_constraints.z_index, 0);
-        assert_eq!(resolved.base_constraints.border.top, 0.0);
+        assert_eq!(
+            resolved.base_constraints.border.top,
+            crate::style::Length::Px(0.0)
+        );
     }
 
     #[test]
@@ -703,8 +715,8 @@ mod tests {
         // Top
         let pos_top = compute_absolute_position(TooltipPlacement::Top, offset, pw, ph, tw, th);
         if let PositionStrategy::Absolute { left, top, .. } = pos_top {
-            assert_eq!(left, (100.0 - 60.0) / 2.0);
-            assert_eq!(top, -(20.0 + 8.0));
+            assert_eq!(left, crate::style::Length::Px((100.0 - 60.0) / 2.0));
+            assert_eq!(top, crate::style::Length::Px(-(20.0 + 8.0)));
         } else {
             panic!("Expected absolute position");
         }
@@ -712,8 +724,8 @@ mod tests {
         // Bottom
         let pos_bot = compute_absolute_position(TooltipPlacement::Bottom, offset, pw, ph, tw, th);
         if let PositionStrategy::Absolute { left, top, .. } = pos_bot {
-            assert_eq!(left, 20.0);
-            assert_eq!(top, 48.0);
+            assert_eq!(left, crate::style::Length::Px(20.0));
+            assert_eq!(top, crate::style::Length::Px(48.0));
         } else {
             panic!("Expected absolute position");
         }
@@ -721,8 +733,8 @@ mod tests {
         // Left
         let pos_left = compute_absolute_position(TooltipPlacement::Left, offset, pw, ph, tw, th);
         if let PositionStrategy::Absolute { top, left, .. } = pos_left {
-            assert_eq!(top, 10.0);
-            assert_eq!(left, -(60.0 + 8.0));
+            assert_eq!(top, crate::style::Length::Px(10.0));
+            assert_eq!(left, crate::style::Length::Px(-(60.0 + 8.0)));
         } else {
             panic!("Expected absolute position");
         }
@@ -730,8 +742,8 @@ mod tests {
         // Right
         let pos_right = compute_absolute_position(TooltipPlacement::Right, offset, pw, ph, tw, th);
         if let PositionStrategy::Absolute { top, left, .. } = pos_right {
-            assert_eq!(top, 10.0);
-            assert_eq!(left, 108.0);
+            assert_eq!(top, crate::style::Length::Px(10.0));
+            assert_eq!(left, crate::style::Length::Px(108.0));
         } else {
             panic!("Expected absolute position");
         }

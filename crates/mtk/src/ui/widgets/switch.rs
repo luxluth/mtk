@@ -269,7 +269,7 @@ where
             .apply_to_node(ctx, track_node);
 
         track_node.update_constraints(ctx, |c| {
-            c.padding.left = initial_pad_left;
+            c.padding.left = initial_pad_left.into();
         });
 
         Style::new()
@@ -433,7 +433,7 @@ where
                 let pad_left = 2.0 + progress * 20.0;
 
                 element.track_node.update_constraints(ctx, |c| {
-                    c.padding.left = pad_left;
+                    c.padding.left = pad_left.into();
                 });
 
                 if !self.disabled {

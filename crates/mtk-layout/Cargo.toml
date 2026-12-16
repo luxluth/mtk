@@ -3,12 +3,14 @@ name = "mtk-layout"
 version = "0.1.0-beta.4"
 edition.workspace = true
 authors.workspace = true
-description = "Pure-Rust Data-Oriented Flexbox Layout Engine for MTK"
+description = "Data-oriented layout engine for MTK, running flexbox and grid through taffy"
 license.workspace = true
 repository.workspace = true
 categories.workspace = true
 
 [dependencies]
+taffy = { version = "0.16.1", default-features = false, features = ["std", "flexbox", "grid", "content_size"] }
+
 
 [lints]
 workspace = true

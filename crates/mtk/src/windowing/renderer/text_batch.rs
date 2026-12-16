@@ -122,9 +122,9 @@ impl TextBatch {
                 let constraints = node.get_constraints(context).unwrap_or_default();
 
                 let inner_w =
-                    (computed.w - constraints.padding.left - constraints.padding.right).max(0.0);
+                    (computed.w - computed.padding.left - computed.padding.right).max(0.0);
                 let inner_h =
-                    (computed.h - constraints.padding.top - constraints.padding.bottom).max(0.0);
+                    (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
                 let default_style = TextStyle::default();
                 let (text_style, cursor, selection, preedit_range, spans) =
@@ -175,10 +175,10 @@ impl TextBatch {
                     }
                 };
 
-                let text_x = computed.x + constraints.padding.left + horizontal_offset
-                    - constraints.scroll.x;
+                let text_x =
+                    computed.x + computed.padding.left + horizontal_offset - constraints.scroll.x;
                 let text_y =
-                    computed.y + constraints.padding.top + vertical_offset - constraints.scroll.y;
+                    computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
 
                 let total_scale = super::compute_effective_scale(context, node);
 

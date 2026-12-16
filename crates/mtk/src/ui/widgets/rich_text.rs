@@ -278,15 +278,12 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                 if is_hit {
                     if let Some(computed) = element.node.get_computed(ctx) {
                         let constraints = element.node.get_constraints(ctx).unwrap_or_default();
-                        let rel_x =
-                            x - computed.x - constraints.padding.left + constraints.scroll.x;
-                        let rel_y = y - computed.y - constraints.padding.top + constraints.scroll.y;
+                        let rel_x = x - computed.x - computed.padding.left + constraints.scroll.x;
+                        let rel_y = y - computed.y - computed.padding.top + constraints.scroll.y;
                         let inner_w =
-                            (computed.w - constraints.padding.left - constraints.padding.right)
-                                .max(0.0);
+                            (computed.w - computed.padding.left - computed.padding.right).max(0.0);
                         let inner_h =
-                            (computed.h - constraints.padding.top - constraints.padding.bottom)
-                                .max(0.0);
+                            (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
                         let text_style = element
                             .node
@@ -373,7 +370,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                                     inner_w,
                                     inner_h,
                                     &computed,
-                                    &constraints.padding,
+                                    &computed.padding,
                                     s.range.clone(),
                                     &ctx.text_context,
                                     active_spans,

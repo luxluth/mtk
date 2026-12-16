@@ -98,10 +98,10 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
 
         Style::new()
             .position(PositionStrategy::Absolute {
-                top: 0.0,
-                left: 0.0,
-                bottom: 0.0,
-                right: f32::NAN,
+                top: crate::style::Length::Px(0.0),
+                left: crate::style::Length::Px(0.0),
+                bottom: crate::style::Length::Px(0.0),
+                right: crate::style::Length::Auto,
             })
             .width(Size::Percent(self.progress))
             .height(Size::Percent(1.0))
@@ -171,10 +171,10 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
 
             element.fill_node.update_constraints(ctx, |c| {
                 c.positioning = PositionStrategy::Absolute {
-                    top: 0.0,
-                    left: cur_x,
-                    bottom: 0.0,
-                    right: f32::NAN,
+                    top: crate::style::Length::Px(0.0),
+                    left: crate::style::Length::Px(cur_x),
+                    bottom: crate::style::Length::Px(0.0),
+                    right: crate::style::Length::Auto,
                 };
                 c.width = Size::Fixed(bar_w as u32);
             });

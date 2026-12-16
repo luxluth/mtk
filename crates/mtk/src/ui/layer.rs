@@ -178,10 +178,10 @@ where
         // 2. Setup Top-level Overlay Container (Full Screen Overlay Plane)
         Style::new()
             .position(PositionStrategy::Absolute {
-                top: 0.0,
-                left: 0.0,
-                bottom: 0.0,
-                right: 0.0,
+                top: crate::style::Length::Px(0.0),
+                left: crate::style::Length::Px(0.0),
+                bottom: crate::style::Length::Px(0.0),
+                right: crate::style::Length::Px(0.0),
             })
             .width(Size::Percent(1.0))
             .height(Size::Percent(1.0))
@@ -201,10 +201,10 @@ where
 
         Style::new()
             .position(PositionStrategy::Absolute {
-                top: 0.0,
-                left: 0.0,
-                bottom: 0.0,
-                right: 0.0,
+                top: crate::style::Length::Px(0.0),
+                left: crate::style::Length::Px(0.0),
+                bottom: crate::style::Length::Px(0.0),
+                right: crate::style::Length::Px(0.0),
             })
             .width(Size::Percent(1.0))
             .height(Size::Percent(1.0))
@@ -407,10 +407,10 @@ where
                         let offset_y = (1.0 - progress) * screen_h;
                         let mut style = Style::new()
                             .position(PositionStrategy::Absolute {
-                                top: offset_y,
-                                left: 0.0,
-                                bottom: 0.0,
-                                right: 0.0,
+                                top: crate::style::Length::Px(offset_y),
+                                left: crate::style::Length::Px(0.0),
+                                bottom: crate::style::Length::Px(0.0),
+                                right: crate::style::Length::Px(0.0),
                             })
                             .width(Size::Percent(1.0))
                             .height(Size::Percent(1.0))
@@ -429,10 +429,10 @@ where
                         let offset_y = -(1.0 - progress) * screen_h;
                         let mut style = Style::new()
                             .position(PositionStrategy::Absolute {
-                                top: offset_y,
-                                left: 0.0,
-                                bottom: 0.0,
-                                right: 0.0,
+                                top: crate::style::Length::Px(offset_y),
+                                left: crate::style::Length::Px(0.0),
+                                bottom: crate::style::Length::Px(0.0),
+                                right: crate::style::Length::Px(0.0),
                             })
                             .width(Size::Percent(1.0))
                             .height(Size::Percent(1.0))
@@ -451,10 +451,10 @@ where
                         let offset_x = (1.0 - progress) * screen_w;
                         let mut style = Style::new()
                             .position(PositionStrategy::Absolute {
-                                top: 0.0,
-                                left: offset_x,
-                                bottom: 0.0,
-                                right: 0.0,
+                                top: crate::style::Length::Px(0.0),
+                                left: crate::style::Length::Px(offset_x),
+                                bottom: crate::style::Length::Px(0.0),
+                                right: crate::style::Length::Px(0.0),
                             })
                             .width(Size::Percent(1.0))
                             .height(Size::Percent(1.0))
@@ -473,10 +473,10 @@ where
                         let offset_x = -(1.0 - progress) * screen_w;
                         let mut style = Style::new()
                             .position(PositionStrategy::Absolute {
-                                top: 0.0,
-                                left: offset_x,
-                                bottom: 0.0,
-                                right: 0.0,
+                                top: crate::style::Length::Px(0.0),
+                                left: crate::style::Length::Px(offset_x),
+                                bottom: crate::style::Length::Px(0.0),
+                                right: crate::style::Length::Px(0.0),
                             })
                             .width(Size::Percent(1.0))
                             .height(Size::Percent(1.0))

@@ -81,6 +81,182 @@ impl Edges {
     }
 }
 
+/// A length: logical pixels, a fraction of a reference size, or `auto`.
+///
+/// What a percentage refers to follows CSS: padding, border and margin take a
+/// fraction of the containing block's width (on all four sides), gaps of the
+/// container's own inner size along their axis, min/max sizes and absolute
+/// offsets of the containing block's size along theirs. `Auto` means
+/// something for margins (take the free space), absolute offsets (unset) and
+/// max sizes (no limit); for padding, border, gaps and min sizes it counts as
+/// zero.
+///
+/// A bare number converts into pixels, so `10.0` works wherever a `Length`
+/// is expected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Length {
+    /// Logical pixels.
+    Px(f32),
+    /// A fraction (0.0 to 1.0) of the reference size.
+    Percent(f32),
+    /// Depends on the property, see [`Length`].
+    Auto,
+}
+
+impl Length {
+    /// Zero pixels.
+    pub const ZERO: Length = Length::Px(0.0);
+
+    /// Resolves to pixels against `basis`, the size a percentage refers to.
+    /// `Auto`, and a percentage of an unknown (non-finite) basis, give zero.
+    pub fn resolve(self, basis: f32) -> f32 {
+        match self {
+            Length::Px(px) => px,
+            Length::Percent(p) if basis.is_finite() => basis * p,
+            Length::Percent(_) | Length::Auto => 0.0,
+        }
+    }
+
+    /// The pixel value, for code that runs before layout, when there is no
+    /// size for a percentage to refer to: percentages and `Auto` give zero.
+    pub fn px(self) -> f32 {
+        match self {
+            Length::Px(px) => px,
+            Length::Percent(_) | Length::Auto => 0.0,
+        }
+    }
+
+    pub fn is_auto(self) -> bool {
+        self == Length::Auto
+    }
+}
+
+impl Default for Length {
+    fn default() -> Self {
+        Length::ZERO
+    }
+}
+
+impl From<f32> for Length {
+    fn from(px: f32) -> Self {
+        Length::Px(px)
+    }
+}
+
+/// Four [`Length`]s, one per side: padding, border and margin.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct LengthEdges {
+    pub top: Length,
+    pub bottom: Length,
+    pub left: Length,
+    pub right: Length,
+}
+
+impl LengthEdges {
+    /// Zero on every side.
+    pub const ZERO: LengthEdges = LengthEdges {
+        top: Length::ZERO,
+        bottom: Length::ZERO,
+        left: Length::ZERO,
+        right: Length::ZERO,
+    };
+
+    pub fn all(v: impl Into<Length>) -> Self {
+        let v = v.into();
+        Self {
+            top: v,
+            bottom: v,
+            left: v,
+            right: v,
+        }
+    }
+    pub fn lr(v: impl Into<Length>) -> Self {
+        let v = v.into();
+        Self {
+            left: v,
+            right: v,
+            ..Self::ZERO
+        }
+    }
+    pub fn tb(v: impl Into<Length>) -> Self {
+        let v = v.into();
+        Self {
+            top: v,
+            bottom: v,
+            ..Self::ZERO
+        }
+    }
+    pub fn symmetric(horizontal: impl Into<Length>, vertical: impl Into<Length>) -> Self {
+        let (h, v) = (horizontal.into(), vertical.into());
+        Self {
+            top: v,
+            bottom: v,
+            left: h,
+            right: h,
+        }
+    }
+
+    pub fn top(mut self, v: impl Into<Length>) -> Self {
+        self.top = v.into();
+        self
+    }
+    pub fn bottom(mut self, v: impl Into<Length>) -> Self {
+        self.bottom = v.into();
+        self
+    }
+    pub fn right(mut self, v: impl Into<Length>) -> Self {
+        self.right = v.into();
+        self
+    }
+    pub fn left(mut self, v: impl Into<Length>) -> Self {
+        self.left = v.into();
+        self
+    }
+
+    /// Resolves every side against `basis` (see [`Length::resolve`]).
+    pub fn resolve(self, basis: f32) -> Edges {
+        Edges {
+            top: self.top.resolve(basis),
+            bottom: self.bottom.resolve(basis),
+            left: self.left.resolve(basis),
+            right: self.right.resolve(basis),
+        }
+    }
+
+    /// The pixel values, for code that runs before layout (see [`Length::px`]).
+    pub fn px(self) -> Edges {
+        Edges {
+            top: self.top.px(),
+            bottom: self.bottom.px(),
+            left: self.left.px(),
+            right: self.right.px(),
+        }
+    }
+}
+
+impl From<Edges> for LengthEdges {
+    fn from(e: Edges) -> Self {
+        Self {
+            top: Length::Px(e.top),
+            bottom: Length::Px(e.bottom),
+            left: Length::Px(e.left),
+            right: Length::Px(e.right),
+        }
+    }
+}
+
+impl From<f32> for LengthEdges {
+    fn from(v: f32) -> Self {
+        Self::all(v)
+    }
+}
+
+impl From<Length> for LengthEdges {
+    fn from(v: Length) -> Self {
+        Self::all(v)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Vector2 {
     pub x: f32,
@@ -344,11 +520,12 @@ pub enum Overflow {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PositionStrategy {
     Inflow,
+    /// Placed against the parent's padding box. A side left `Auto` is unset.
     Absolute {
-        top: f32,
-        left: f32,
-        bottom: f32,
-        right: f32,
+        top: Length,
+        left: Length,
+        bottom: Length,
+        right: Length,
     },
 }
 
@@ -370,16 +547,16 @@ pub trait IntoPositionStrategy {
 
 #[derive(Default)]
 pub struct AbsoluteBuilder {
-    top: Option<f32>,
-    left: Option<f32>,
-    bottom: Option<f32>,
-    right: Option<f32>,
+    top: Option<Length>,
+    left: Option<Length>,
+    bottom: Option<Length>,
+    right: Option<Length>,
 }
 
 macro_rules! builder_part {
     ($what:ident) => {
-        pub fn $what(mut self, value: f32) -> Self {
-            self.$what = Some(value);
+        pub fn $what(mut self, value: impl Into<Length>) -> Self {
+            self.$what = Some(value.into());
             self
         }
     };
@@ -393,10 +570,10 @@ impl AbsoluteBuilder {
 
     pub fn build(self) -> PositionStrategy {
         PositionStrategy::Absolute {
-            top: self.top.unwrap_or(f32::NAN),
-            left: self.left.unwrap_or(f32::NAN),
-            bottom: self.bottom.unwrap_or(f32::NAN),
-            right: self.right.unwrap_or(f32::NAN),
+            top: self.top.unwrap_or(Length::Auto),
+            left: self.left.unwrap_or(Length::Auto),
+            bottom: self.bottom.unwrap_or(Length::Auto),
+            right: self.right.unwrap_or(Length::Auto),
         }
     }
 }
@@ -411,10 +588,14 @@ impl PositionStrategy {
 pub struct Constraints {
     pub width: Size,
     pub height: Size,
-    pub min_width: f32,
-    pub max_width: f32,
-    pub min_height: f32,
-    pub max_height: f32,
+    /// `Auto` counts as zero.
+    pub min_width: Length,
+    /// `Auto` means no limit.
+    pub max_width: Length,
+    /// `Auto` counts as zero.
+    pub min_height: Length,
+    /// `Auto` means no limit.
+    pub max_height: Length,
     pub aspect_ratio: f32,
 
     pub layout_mode: LayoutMode,
@@ -426,8 +607,8 @@ pub struct Constraints {
     pub justify_self: AlignSelf,
     pub align_items: AlignItems,
     pub align_self: AlignSelf,
-    pub row_gap: f32,
-    pub column_gap: f32,
+    pub row_gap: Length,
+    pub column_gap: Length,
 
     pub grid_auto_flow: GridAutoFlow,
     pub grid_column: GridPlacement,
@@ -437,8 +618,11 @@ pub struct Constraints {
     pub flex_shrink: f32,
     pub flex_basis: Size,
 
-    pub padding: Edges,
-    pub border: Edges,
+    pub padding: LengthEdges,
+    pub border: LengthEdges,
+    /// Space around the node. An `Auto` margin takes the free space on its
+    /// side, which pushes the node away from it (or centers it, with both).
+    pub margin: LengthEdges,
 
     pub overflow: Overflow,
     pub unclipped: bool,
@@ -452,10 +636,10 @@ impl Default for Constraints {
         Self {
             width: Size::Fit,
             height: Size::Fit,
-            min_width: 0.0,
-            max_width: f32::INFINITY,
-            min_height: 0.0,
-            max_height: f32::INFINITY,
+            min_width: Length::ZERO,
+            max_width: Length::Auto,
+            min_height: Length::ZERO,
+            max_height: Length::Auto,
             aspect_ratio: 0.0,
 
             layout_mode: LayoutMode::Flex,
@@ -467,8 +651,8 @@ impl Default for Constraints {
             justify_self: AlignSelf::Auto,
             align_items: AlignItems::Start,
             align_self: AlignSelf::Auto,
-            row_gap: 0.0,
-            column_gap: 0.0,
+            row_gap: Length::ZERO,
+            column_gap: Length::ZERO,
 
             grid_auto_flow: GridAutoFlow::Row,
             grid_column: GridPlacement::default(),
@@ -478,8 +662,9 @@ impl Default for Constraints {
             flex_shrink: 0.0,
             flex_basis: Size::Fit,
 
-            padding: Edges::default(),
-            border: Edges::default(),
+            padding: LengthEdges::ZERO,
+            border: LengthEdges::ZERO,
+            margin: LengthEdges::ZERO,
 
             overflow: Overflow::Visible,
             unclipped: false,
@@ -492,14 +677,16 @@ impl Default for Constraints {
 
 impl Constraints {
     /// Sets both `row_gap` and `column_gap` to `gap`.
-    pub fn with_gap(mut self, gap: f32) -> Self {
+    pub fn with_gap(mut self, gap: impl Into<Length>) -> Self {
+        let gap = gap.into();
         self.row_gap = gap;
         self.column_gap = gap;
         self
     }
 
     /// Sets both `row_gap` and `column_gap` to `gap` in place.
-    pub fn set_gap(&mut self, gap: f32) {
+    pub fn set_gap(&mut self, gap: impl Into<Length>) {
+        let gap = gap.into();
         self.row_gap = gap;
         self.column_gap = gap;
     }
@@ -537,16 +724,16 @@ impl Constraints {
         if other.height != Size::Fit {
             self.height = other.height;
         }
-        if other.min_width != 0.0 {
+        if other.min_width != Length::ZERO {
             self.min_width = other.min_width;
         }
-        if other.max_width != f32::INFINITY {
+        if other.max_width != Length::Auto {
             self.max_width = other.max_width;
         }
-        if other.min_height != 0.0 {
+        if other.min_height != Length::ZERO {
             self.min_height = other.min_height;
         }
-        if other.max_height != f32::INFINITY {
+        if other.max_height != Length::Auto {
             self.max_height = other.max_height;
         }
         if other.aspect_ratio != 0.0 {
@@ -579,10 +766,10 @@ impl Constraints {
         if other.align_self != AlignSelf::Auto {
             self.align_self = other.align_self;
         }
-        if other.row_gap != 0.0 {
+        if other.row_gap != Length::ZERO {
             self.row_gap = other.row_gap;
         }
-        if other.column_gap != 0.0 {
+        if other.column_gap != Length::ZERO {
             self.column_gap = other.column_gap;
         }
         if other.grid_auto_flow != GridAutoFlow::Row {
@@ -603,11 +790,14 @@ impl Constraints {
         if other.flex_basis != Size::Fit {
             self.flex_basis = other.flex_basis;
         }
-        if other.padding != Edges::default() {
+        if other.padding != LengthEdges::ZERO {
             self.padding = other.padding;
         }
-        if other.border != Edges::default() {
+        if other.border != LengthEdges::ZERO {
             self.border = other.border;
+        }
+        if other.margin != LengthEdges::ZERO {
+            self.margin = other.margin;
         }
         if other.overflow != Overflow::Visible {
             self.overflow = other.overflow;
@@ -632,6 +822,24 @@ pub struct Computed {
     pub h: f32,
     pub content_w: f32,
     pub content_h: f32,
+    /// Resolved padding, in pixels.
+    pub padding: Edges,
+    /// Resolved border widths, in pixels.
+    pub border: Edges,
+    /// Resolved margins, in pixels (`Auto` ones included).
+    pub margin: Edges,
+}
+
+impl Computed {
+    /// Horizontal padding plus border.
+    pub fn inset_w(&self) -> f32 {
+        self.padding.left + self.padding.right + self.border.left + self.border.right
+    }
+
+    /// Vertical padding plus border.
+    pub fn inset_h(&self) -> f32 {
+        self.padding.top + self.padding.bottom + self.border.top + self.border.bottom
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

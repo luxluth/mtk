@@ -105,7 +105,7 @@ impl<State, Child: View<State>> View<State> for SafeArea<Child> {
         };
 
         element.0.update_constraints(ctx, |c| {
-            c.padding = padding;
+            c.padding = padding.into();
         });
 
         if self.background != prev.background

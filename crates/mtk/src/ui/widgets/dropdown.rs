@@ -191,10 +191,10 @@ where
         // Build floating menu items
         Style::new()
             .position(PositionStrategy::Absolute {
-                top: 42.0,
-                left: 0.0,
-                bottom: f32::NAN,
-                right: 0.0,
+                top: crate::style::Length::Px(42.0),
+                left: crate::style::Length::Px(0.0),
+                bottom: crate::style::Length::Auto,
+                right: crate::style::Length::Px(0.0),
             })
             .width(Size::Percent(1.0))
             .padding(Edges::all(4.0))

@@ -3,7 +3,7 @@
 use crate::Vector2;
 use crate::colors::{Background, Color};
 use crate::effects::{BoxShadow, Effects, Radius};
-use crate::style::{Edges, ScrollbarStyle, Size, Style};
+use crate::style::{Edges, Length, LengthEdges, ScrollbarStyle, Size, Style};
 
 pub mod keyframes;
 pub mod math;
@@ -294,6 +294,45 @@ impl Animatable for Edges {
     }
 }
 
+/// Two lengths of the same kind blend; pixels and percentages (or `Auto`)
+/// can't, so they switch halfway through.
+impl Animatable for Length {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        let t_f = t as f32;
+        match (*start, *end) {
+            (Length::Px(a), Length::Px(b)) => Length::Px(a + (b - a) * t_f),
+            (Length::Percent(a), Length::Percent(b)) => Length::Percent(a + (b - a) * t_f),
+            _ if t >= 0.5 => *end,
+            _ => *start,
+        }
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        match (*self, *target) {
+            (Length::Px(a), Length::Px(b)) | (Length::Percent(a), Length::Percent(b)) => {
+                (a - b).abs() < 1e-4
+            }
+            (a, b) => a == b,
+        }
+    }
+}
+
+impl Animatable for LengthEdges {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        LengthEdges {
+            top: Length::interpolate(&start.top, &end.top, t),
+            right: Length::interpolate(&start.right, &end.right, t),
+            bottom: Length::interpolate(&start.bottom, &end.bottom, t),
+            left: Length::interpolate(&start.left, &end.left, t),
+        }
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        self.top.is_finished(&target.top)
+            && self.right.is_finished(&target.right)
+            && self.bottom.is_finished(&target.bottom)
+            && self.left.is_finished(&target.left)
+    }
+}
+
 impl Animatable for Radius {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
         let t_f = t as f32;
@@ -439,14 +478,19 @@ impl Animatable for Style {
         let t_f = t as f32;
         let mut interpolated = end.clone();
         interpolated.base_effects = Effects::interpolate(&start.base_effects, &end.base_effects, t);
-        interpolated.base_constraints.padding = Edges::interpolate(
+        interpolated.base_constraints.padding = LengthEdges::interpolate(
             &start.base_constraints.padding,
             &end.base_constraints.padding,
             t,
         );
-        interpolated.base_constraints.border = Edges::interpolate(
+        interpolated.base_constraints.border = LengthEdges::interpolate(
             &start.base_constraints.border,
             &end.base_constraints.border,
+            t,
+        );
+        interpolated.base_constraints.margin = LengthEdges::interpolate(
+            &start.base_constraints.margin,
+            &end.base_constraints.margin,
             t,
         );
         interpolated.base_constraints.width = Size::interpolate(
@@ -459,10 +503,16 @@ impl Animatable for Style {
             &end.base_constraints.height,
             t,
         );
-        interpolated.base_constraints.row_gap = start.base_constraints.row_gap
-            + (end.base_constraints.row_gap - start.base_constraints.row_gap) * t_f;
-        interpolated.base_constraints.column_gap = start.base_constraints.column_gap
-            + (end.base_constraints.column_gap - start.base_constraints.column_gap) * t_f;
+        interpolated.base_constraints.row_gap = Length::interpolate(
+            &start.base_constraints.row_gap,
+            &end.base_constraints.row_gap,
+            t,
+        );
+        interpolated.base_constraints.column_gap = Length::interpolate(
+            &start.base_constraints.column_gap,
+            &end.base_constraints.column_gap,
+            t,
+        );
         interpolated.base_text_style.font_size = start.base_text_style.font_size
             + (end.base_text_style.font_size - start.base_text_style.font_size) * t_f;
         interpolated.base_text_style.color =
@@ -487,14 +537,24 @@ impl Animatable for Style {
                 .is_finished(&target.base_constraints.border)
             && self
                 .base_constraints
+                .margin
+                .is_finished(&target.base_constraints.margin)
+            && self
+                .base_constraints
                 .width
                 .is_finished(&target.base_constraints.width)
             && self
                 .base_constraints
                 .height
                 .is_finished(&target.base_constraints.height)
-            && (self.base_constraints.row_gap - target.base_constraints.row_gap).abs() < 1e-4
-            && (self.base_constraints.column_gap - target.base_constraints.column_gap).abs() < 1e-4
+            && self
+                .base_constraints
+                .row_gap
+                .is_finished(&target.base_constraints.row_gap)
+            && self
+                .base_constraints
+                .column_gap
+                .is_finished(&target.base_constraints.column_gap)
             && (self.base_text_style.font_size - target.base_text_style.font_size).abs() < 1e-4
             && self
                 .base_text_style
@@ -653,7 +713,7 @@ mod tests {
             .opacity(0.0);
 
         let mid = Style::interpolate(&start, &end, 0.5);
-        assert!((mid.base_constraints.padding.top - 15.0).abs() < 1e-3);
+        assert!((mid.base_constraints.padding.top.px() - 15.0).abs() < 1e-3);
         assert!((mid.base_effects.scale - 1.5).abs() < 1e-3);
         assert!((mid.base_effects.opacity - 0.5).abs() < 1e-3);
     }

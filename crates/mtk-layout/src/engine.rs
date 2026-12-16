@@ -1,10 +1,8 @@
-use super::flex;
-use super::grid;
 use super::quadtree::Quadtree;
 use super::sparse_set::{NodeId, SparseSet};
 use super::types::{
     CachedTextMeasurement, Computed, Constraints, GridTemplate, Hierarchy, LayoutMode, Overflow,
-    PositionStrategy, Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode,
+    Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode,
 };
 
 pub struct LayoutEngine {
@@ -28,9 +26,8 @@ pub struct LayoutEngine {
 
     pub pick_list: Vec<NodeId>,
     pub scratch_children: Vec<NodeId>,
-    pub(crate) scratch_flex_items: Vec<flex::FlexItemScratch>,
-    pub(crate) scratch_grid: grid::GridScratch,
     pub quadtree: Quadtree,
+    pub(crate) taffy: super::layout::TaffyState,
 }
 
 impl Default for LayoutEngine {
@@ -62,9 +59,8 @@ impl LayoutEngine {
 
             pick_list: Vec::new(),
             scratch_children: Vec::new(),
-            scratch_flex_items: Vec::new(),
-            scratch_grid: grid::GridScratch::default(),
             quadtree: Quadtree::new(),
+            taffy: Default::default(),
         }
     }
 
@@ -216,9 +212,12 @@ impl LayoutEngine {
         F: FnMut(NodeId, &str, Option<&dyn std::any::Any>, f32, f32) -> TextMetrics,
     {
         let text_node = texts.get_mut(node).unwrap();
+        // Text measured at width A came out W wide: any width in [W, A] breaks
+        // its lines the same way, so it measures the same.
         if let Some(ref cache) = text_node.cache
-            && ((cache.avail_w == avail_w && cache.avail_h == avail_h)
-                || (cache.avail_w.is_infinite() && avail_w >= cache.metrics.width)
+            && cache.avail_h == avail_h
+            && (cache.avail_w == avail_w
+                || (avail_w >= cache.metrics.width && avail_w <= cache.avail_w)
                 || (avail_w.is_infinite() && cache.avail_w >= cache.metrics.width))
         {
             return cache.metrics;
@@ -535,55 +534,6 @@ impl LayoutEngine {
         self.layout_order_dirty = false;
     }
 
-    pub(crate) fn clamp_min_max(comp: &mut Computed, cons: &Constraints) {
-        if cons.min_width > 0.0 && comp.w < cons.min_width {
-            comp.w = cons.min_width;
-        }
-        if cons.max_width.is_finite() && comp.w > cons.max_width {
-            comp.w = cons.max_width;
-        }
-        if cons.min_height > 0.0 && comp.h < cons.min_height {
-            comp.h = cons.min_height;
-        }
-        if cons.max_height.is_finite() && comp.h > cons.max_height {
-            comp.h = cons.max_height;
-        }
-    }
-
-    pub(crate) fn apply_aspect_ratio(comp: &mut Computed, cons: &Constraints) {
-        if cons.aspect_ratio <= 0.0 {
-            return;
-        }
-
-        let ar = cons.aspect_ratio;
-        let is_w_fixed = matches!(cons.width, Size::Fixed(_) | Size::Percent(_));
-        let is_h_fixed = matches!(cons.height, Size::Fixed(_) | Size::Percent(_));
-
-        if is_w_fixed && is_h_fixed {
-            return;
-        }
-
-        if is_w_fixed && comp.w > 0.0 {
-            comp.h = comp.w / ar;
-            Self::clamp_min_max(comp, cons);
-            return;
-        }
-
-        if is_h_fixed && comp.h > 0.0 {
-            comp.w = comp.h * ar;
-            Self::clamp_min_max(comp, cons);
-            return;
-        }
-
-        if comp.w > 0.0 && (comp.h == 0.0 || cons.height == Size::Fit) {
-            comp.h = comp.w / ar;
-            Self::clamp_min_max(comp, cons);
-        } else if comp.h > 0.0 && (comp.w == 0.0 || cons.width == Size::Fit) {
-            comp.w = comp.h * ar;
-            Self::clamp_min_max(comp, cons);
-        }
-    }
-
     fn shift_subtree(&mut self, node: NodeId, dx: f32, dy: f32) {
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
@@ -596,74 +546,6 @@ impl LayoutEngine {
         }
     }
 
-    pub(crate) fn bubble_up_fit_size(&mut self, node: NodeId) {
-        let mut curr = self.parent(node);
-        while let Some(parent) = curr {
-            let Some(p_cons) = self.constraints.get(parent).cloned() else {
-                break;
-            };
-            if p_cons.width != Size::Fit && p_cons.height != Size::Fit {
-                break;
-            }
-
-            let p_off_w = p_cons.padding.left
-                + p_cons.border.left
-                + p_cons.padding.right
-                + p_cons.border.right;
-            let p_off_h = p_cons.padding.top
-                + p_cons.border.top
-                + p_cons.padding.bottom
-                + p_cons.border.bottom;
-
-            let p_comp_copy = self.computed.get(parent).copied().unwrap_or_default();
-            let (intrinsic_w, intrinsic_h) = match p_cons.layout_mode {
-                LayoutMode::Flex => {
-                    flex::compute_fit_size(self, parent, &p_cons, p_comp_copy.w, p_comp_copy.h)
-                }
-                LayoutMode::Grid => {
-                    grid::compute_fit_size(self, parent, &p_cons, p_comp_copy.w, p_comp_copy.h)
-                }
-                LayoutMode::None => break,
-            };
-
-            let is_p_wrap = matches!(
-                p_cons.flex_wrap,
-                super::types::FlexWrap::Wrap | super::types::FlexWrap::WrapReverse
-            );
-            let is_p_row = flex::is_row(p_cons.flex_direction);
-            let mut changed = false;
-
-            if let Some(p_comp) = self.computed.get_mut(parent) {
-                if !is_p_wrap {
-                    let needed_w = intrinsic_w + p_off_w;
-                    let needed_h = intrinsic_h + p_off_h;
-                    if p_cons.width == Size::Fit && (needed_w - p_comp.w).abs() > 1e-3 {
-                        p_comp.w = needed_w;
-                        Self::clamp_min_max(p_comp, &p_cons);
-                        changed = true;
-                    }
-                    if p_cons.height == Size::Fit && (needed_h - p_comp.h).abs() > 1e-3 {
-                        p_comp.h = needed_h;
-                        Self::clamp_min_max(p_comp, &p_cons);
-                        changed = true;
-                    }
-                } else if is_p_row && p_cons.height == Size::Fit && p_comp.w > p_off_w {
-                    let needed_h = intrinsic_h + p_off_h;
-                    if (needed_h - p_comp.h).abs() > 1e-3 {
-                        p_comp.h = needed_h;
-                        Self::clamp_min_max(p_comp, &p_cons);
-                        changed = true;
-                    }
-                }
-            }
-
-            if !changed {
-                break;
-            }
-            curr = self.parent(parent);
-        }
-    }
-
     pub fn compute_layout<F>(
         &mut self,
         viewport_width: f32,
@@ -672,14 +554,18 @@ impl LayoutEngine {
     ) where
         F: FnMut(NodeId, &str, Option<&dyn std::any::Any>, f32, f32) -> TextMetrics,
     {
-        let Some(root) = self.root else {
+        if self.root.is_none() {
             return;
-        };
+        }
 
         if self.dirties.is_empty() {
             return;
         }
 
+        // Nodes marked dirty since the last layout come first in `dirties`: pass 1
+        // appends their descendants and `Fit` ancestors after them.
+        let changed = self.dirties.len();
+        let tree_changed = self.layout_order_dirty || self.layout_order.is_empty();
         self.ensure_layout_order();
         if self.layout_order.is_empty() {
             return;
@@ -730,263 +616,28 @@ impl LayoutEngine {
             }
         }
 
-        let viewport_bounds = Computed {
-            x: 0.0,
-            y: 0.0,
-            w: viewport_width,
-            h: viewport_height,
-            content_w: viewport_width,
-            content_h: viewport_height,
-        };
-
-        // PASS 2: Available Space (Top-Down)
-        let order_len = self.layout_order.len();
-        for i in 0..order_len {
-            let node = self.layout_order[i];
-            if !self.dirties.has(node) {
-                continue;
-            }
-
-            let parent_node = self.parent(node);
-            let mut parent_bounds = viewport_bounds;
-
-            if let Some(parent) = parent_node
-                && let Some(p_comp) = self.computed.get(parent)
-            {
-                let p_cons = self.constraints.get(parent);
-                let off_l = p_cons.map_or(0.0, |c| c.padding.left + c.border.left);
-                let off_t = p_cons.map_or(0.0, |c| c.padding.top + c.border.top);
-                let off_r = p_cons.map_or(0.0, |c| c.padding.right + c.border.right);
-                let off_b = p_cons.map_or(0.0, |c| c.padding.bottom + c.border.bottom);
-
-                parent_bounds.x = p_comp.x + off_l;
-                parent_bounds.y = p_comp.y + off_t;
-                parent_bounds.w = (p_comp.w - (off_l + off_r)).max(0.0);
-                parent_bounds.h = (p_comp.h - (off_t + off_b)).max(0.0);
-            }
-
-            let is_root = node == root;
-            if let Some(cons) = self.constraints.get(node).cloned()
-                && let Some(comp) = self.computed.get_mut(node)
-            {
-                if cons.layout_mode == LayoutMode::None {
-                    comp.w = 0.0;
-                    comp.h = 0.0;
-                    continue;
-                }
-
-                let parent_cons = parent_node.and_then(|p| self.constraints.get(p));
-                let parent_is_column = parent_cons.is_none_or(|c| !flex::is_row(c.flex_direction));
-                let parent_is_row = parent_cons.is_some_and(|c| flex::is_row(c.flex_direction));
-                let is_abs = matches!(cons.positioning, PositionStrategy::Absolute { .. });
-
-                // WIDTH
-                comp.w = match cons.width {
-                    Size::Fixed(px) => px as f32,
-                    Size::Percent(p) => parent_bounds.w * p,
-                    Size::Fill if is_root => parent_bounds.w,
-                    Size::Fill if (parent_is_column || is_abs) && parent_bounds.w > 0.0 => {
-                        parent_bounds.w
-                    }
-                    _ => 0.0,
-                };
-
-                // HEIGHT
-                comp.h = match cons.height {
-                    Size::Fixed(px) => px as f32,
-                    Size::Percent(p) => parent_bounds.h * p,
-                    Size::Fill if is_root => parent_bounds.h,
-                    Size::Fill if (parent_is_row || is_abs) && parent_bounds.h > 0.0 => {
-                        parent_bounds.h
-                    }
-                    _ => 0.0,
-                };
-
-                Self::clamp_min_max(comp, &cons);
-                Self::apply_aspect_ratio(comp, &cons);
-
-                // ABSOLUTE POSITIONING
-                if let PositionStrategy::Absolute {
-                    top,
-                    left,
-                    bottom,
-                    right,
-                } = cons.positioning
-                {
-                    let has_left = left.is_finite();
-                    let has_right = right.is_finite();
-                    let has_top = top.is_finite();
-                    let has_bottom = bottom.is_finite();
-
-                    if has_left && has_right {
-                        if matches!(cons.width, Size::Fit | Size::Fill) {
-                            comp.w = parent_bounds.w - left - right;
-                            comp.x = parent_bounds.x + left;
-                        } else {
-                            comp.x = parent_bounds.x + left;
-                        }
-                    } else if has_left {
-                        comp.x = parent_bounds.x + left;
-                    } else if has_right {
-                        comp.x = parent_bounds.x + parent_bounds.w - right - comp.w;
-                    }
-
-                    if has_top && has_bottom {
-                        if matches!(cons.height, Size::Fit | Size::Fill) {
-                            comp.h = parent_bounds.h - top - bottom;
-                            comp.y = parent_bounds.y + top;
-                        } else {
-                            comp.y = parent_bounds.y + top;
-                        }
-                    } else if has_top {
-                        comp.y = parent_bounds.y + top;
-                    } else if has_bottom {
-                        comp.y = parent_bounds.y + parent_bounds.h - bottom - comp.h;
-                    }
-                }
-            }
-        }
-
-        // PASS 3: Intrinsic Sizing (Bottom-Up)
-        for i in (0..order_len).rev() {
-            let node = self.layout_order[i];
-            if !self.dirties.has(node) {
-                continue;
-            }
-
-            let Some(cons) = self.constraints.get(node).cloned() else {
-                continue;
-            };
-            if cons.layout_mode == LayoutMode::None {
-                continue;
-            }
-
-            let fit_w = cons.width == Size::Fit;
-            let fit_h = cons.height == Size::Fit;
-
-            if fit_w || fit_h {
-                let comp_w = self.computed.get(node).map_or(0.0, |c| c.w);
-                let comp_h = self.computed.get(node).map_or(0.0, |c| c.h);
-
-                let intrinsic_w;
-                let intrinsic_h;
-
-                if self.texts.has(node) {
-                    let off_w = cons.padding.left
-                        + cons.border.left
-                        + cons.padding.right
-                        + cons.border.right;
-                    let off_h = cons.padding.top
-                        + cons.border.top
-                        + cons.padding.bottom
-                        + cons.border.bottom;
-                    let avail_w = if fit_w {
-                        f32::INFINITY
-                    } else if comp_w > off_w {
-                        comp_w - off_w
-                    } else {
-                        comp_w
-                    };
-                    let avail_h = if fit_h {
-                        f32::INFINITY
-                    } else if comp_h > off_h {
-                        comp_h - off_h
-                    } else {
-                        comp_h
-                    };
-
-                    let text_metrics = Self::measure_text_cached(
-                        &mut self.texts,
-                        node,
-                        avail_w,
-                        avail_h,
-                        &mut measure_text,
-                    );
-
-                    intrinsic_w = text_metrics.width;
-                    intrinsic_h = text_metrics.height;
-                } else {
-                    (intrinsic_w, intrinsic_h) = match cons.layout_mode {
-                        LayoutMode::Flex => {
-                            flex::compute_fit_size(self, node, &cons, comp_w, comp_h)
-                        }
-                        LayoutMode::Grid => {
-                            grid::compute_fit_size(self, node, &cons, comp_w, comp_h)
-                        }
-                        LayoutMode::None => (0.0, 0.0),
-                    };
-                }
-
-                let off_w =
-                    cons.padding.left + cons.border.left + cons.padding.right + cons.border.right;
-                let off_h =
-                    cons.padding.top + cons.border.top + cons.padding.bottom + cons.border.bottom;
-
-                if let Some(comp) = self.computed.get_mut(node) {
-                    if fit_w {
-                        comp.w = intrinsic_w + off_w;
-                    }
-                    if fit_h {
-                        comp.h = intrinsic_h + off_h;
-                    }
-                    Self::clamp_min_max(comp, &cons);
-                    Self::apply_aspect_ratio(comp, &cons);
-                }
-            }
-        }
-
-        // PASS 4: Space Distribution (Top-Down)
-        for i in 0..order_len {
-            let node = self.layout_order[i];
-            if !self.dirties.has(node) {
-                continue;
-            }
-
-            let Some(cons) = self.constraints.get(node).cloned() else {
-                continue;
-            };
-            let Some(comp) = self.computed.get(node).copied() else {
-                continue;
-            };
-
-            match cons.layout_mode {
-                LayoutMode::Flex => {
-                    flex::distribute_space(self, node, &cons, comp, &mut measure_text)
-                }
-                LayoutMode::Grid => {
-                    grid::distribute_space(self, node, &cons, comp, &mut measure_text)
-                }
-                LayoutMode::None => {}
-            }
-        }
-
-        // PASS 5: Positional Alignment (Top-Down)
-        if let Some(r_comp) = self.computed.get_mut(root) {
-            r_comp.x = 0.0;
-            r_comp.y = 0.0;
-        }
-
-        for i in 0..order_len {
-            let node = self.layout_order[i];
-            if !self.dirties.has(node) {
-                continue;
-            }
-
-            let Some(cons) = self.constraints.get(node).cloned() else {
-                continue;
-            };
-            let Some(comp) = self.computed.get(node).copied() else {
-                continue;
-            };
-
-            match cons.layout_mode {
-                LayoutMode::Flex => flex::align_and_place(self, node, &cons, comp),
-                LayoutMode::Grid => grid::align_and_place(self, node, &cons, comp),
-                LayoutMode::None => {}
-            }
-        }
+        // PASS 2-5: sizing and positioning, through taffy
+        self.taffy_layout(
+            (viewport_width, viewport_height),
+            changed,
+            tree_changed,
+            &mut measure_text,
+        );
 
         // PASS 5.5: Content Bounds Calculation (Bottom-Up)
+        self.content_bounds(&mut measure_text);
+
+        // PASS 6: Clear dirties
+        self.dirties.clear();
+        self.render_list_dirty = true;
+    }
+
+    /// Pass 5.5: content bounds and percentage scroll offsets (bottom-up).
+    fn content_bounds<F>(&mut self, mut measure_text: &mut F)
+    where
+        F: FnMut(NodeId, &str, Option<&dyn std::any::Any>, f32, f32) -> TextMetrics,
+    {
+        let order_len = self.layout_order.len();
         for i in (0..order_len).rev() {
             let node = self.layout_order[i];
             if !self.dirties.has(node) {
@@ -1009,18 +660,18 @@ impl LayoutEngine {
                 .map_or(0.0, |c| if c.scroll.y < 0.0 { 0.0 } else { c.scroll.y });
 
             if self.texts.has(node) {
-                let off_w = cons_opt.as_ref().map_or(0.0, |c| {
-                    c.padding.left + c.border.left + c.padding.right + c.border.right
-                });
-                let off_h = cons_opt.as_ref().map_or(0.0, |c| {
-                    c.padding.top + c.border.top + c.padding.bottom + c.border.bottom
-                });
+                let off_w = comp.inset_w();
+                let off_h = comp.inset_h();
                 let avail_w = if comp.w > off_w {
                     comp.w - off_w
                 } else {
                     f32::INFINITY
                 };
-                let avail_h = if comp.h > off_h {
+                // Same height as layout measured with, so the text cache hits.
+                let style_sets_height = cons_opt
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.height, Size::Fixed(_) | Size::Percent(_)));
+                let avail_h = if style_sets_height && comp.h > off_h {
                     comp.h - off_h
                 } else {
                     f32::INFINITY
@@ -1052,10 +703,8 @@ impl LayoutEngine {
                 }
             }
 
-            if let Some(ref cons) = cons_opt {
-                max_h += cons.padding.bottom;
-                max_w += cons.padding.right;
-            }
+            max_h += comp.padding.bottom;
+            max_w += comp.padding.right;
 
             let content_w = max_w.max(comp.w);
             let content_h = max_h.max(comp.h);
@@ -1070,8 +719,7 @@ impl LayoutEngine {
 
             if let Some(cons_mut) = self.constraints.get_mut(node) {
                 if cons_mut.scroll.y < 0.0 {
-                    let inner_h =
-                        (comp.h - cons_mut.padding.top - cons_mut.padding.bottom).max(0.0);
+                    let inner_h = (comp.h - comp.padding.top - comp.padding.bottom).max(0.0);
                     let max_y = (content_h - inner_h).max(0.0);
                     let pct = (-cons_mut.scroll.y - 0.0001).clamp(0.0, 1.0);
                     let new_scroll_y = pct * max_y;
@@ -1079,8 +727,7 @@ impl LayoutEngine {
                     dy = -new_scroll_y;
                 }
                 if cons_mut.scroll.x < 0.0 {
-                    let inner_w =
-                        (comp.w - cons_mut.padding.left - cons_mut.padding.right).max(0.0);
+                    let inner_w = (comp.w - comp.padding.left - comp.padding.right).max(0.0);
                     let max_x = (content_w - inner_w).max(0.0);
                     let pct = (-cons_mut.scroll.x - 0.0001).clamp(0.0, 1.0);
                     let new_scroll_x = pct * max_x;
@@ -1093,10 +740,6 @@ impl LayoutEngine {
                 self.shift_subtree(node, dx, dy);
             }
         }
-
-        // PASS 6: Clear dirties
-        self.dirties.clear();
-        self.render_list_dirty = true;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1141,10 +784,10 @@ impl LayoutEngine {
         if let Some(c) = cons
             && matches!(c.overflow, Overflow::Hidden | Overflow::Scroll)
         {
-            let cx = comp.x + c.border.left;
-            let cy = comp.y + c.border.top;
-            let cw = comp.w - c.border.left - c.border.right;
-            let ch = comp.h - c.border.top - c.border.bottom;
+            let cx = comp.x + comp.border.left;
+            let cy = comp.y + comp.border.top;
+            let cw = comp.w - comp.border.left - comp.border.right;
+            let ch = comp.h - comp.border.top - comp.border.bottom;
 
             if has_clip {
                 let x1 = current_clip.x.max(cx);
@@ -1238,8 +881,8 @@ impl LayoutEngine {
             && matches!(c.overflow, Overflow::Scroll | Overflow::Auto)
             && c.scrollbar_visible
         {
-            let inner_h = comp.h - c.padding.top - c.padding.bottom;
-            let inner_w = comp.w - c.padding.left - c.padding.right;
+            let inner_h = comp.h - comp.padding.top - comp.padding.bottom;
+            let inner_w = comp.w - comp.padding.left - comp.padding.right;
 
             if comp.content_h > comp.h + 0.5 && inner_h > 0.0 {
                 let sb_seq = *seq;
@@ -1327,7 +970,7 @@ impl LayoutEngine {
 #[allow(clippy::field_reassign_with_default)] // tests build constraints field by field
 mod tests {
     use super::*;
-    use crate::{AlignItems, FlexDirection};
+    use crate::{AlignItems, FlexDirection, Length, PositionStrategy};
 
     fn dummy_measure(
         _node: NodeId,
@@ -1355,7 +998,7 @@ mod tests {
         cons_a.width = Size::Fixed(100);
         cons_a.height = Size::Fixed(100);
         cons_a.flex_grow = 1.0;
-        cons_a.max_width = 150.0;
+        cons_a.max_width = Length::Px(150.0);
         engine.set_constraints(child_a, cons_a);
 
         let child_b = engine.create_node();
@@ -1398,7 +1041,7 @@ mod tests {
         cons_a.width = Size::Fixed(200);
         cons_a.height = Size::Fixed(100);
         cons_a.flex_shrink = 1.0;
-        cons_a.min_width = 180.0;
+        cons_a.min_width = Length::Px(180.0);
         engine.set_constraints(child_a, cons_a);
 
         let child_b = engine.create_node();
@@ -1441,11 +1084,11 @@ mod tests {
         let mut card_cons = Constraints::default();
         card_cons.width = Size::Fixed(200);
         card_cons.height = Size::Fit;
-        card_cons.padding = crate::Edges {
-            top: 10.0,
-            bottom: 10.0,
-            left: 10.0,
-            right: 10.0,
+        card_cons.padding = crate::LengthEdges {
+            top: Length::Px(10.0),
+            bottom: Length::Px(10.0),
+            left: Length::Px(10.0),
+            right: Length::Px(10.0),
         };
         engine.set_constraints(card, card_cons);
 
@@ -1605,11 +1248,11 @@ mod tests {
         col_cons.width = Size::Fill;
         col_cons.height = Size::Fit;
         col_cons.flex_direction = FlexDirection::Column;
-        col_cons.padding = crate::Edges {
-            top: 10.0,
-            bottom: 10.0,
-            left: 10.0,
-            right: 10.0,
+        col_cons.padding = crate::LengthEdges {
+            top: Length::Px(10.0),
+            bottom: Length::Px(10.0),
+            left: Length::Px(10.0),
+            right: Length::Px(10.0),
         };
         engine.set_constraints(column, col_cons);
 
@@ -1829,10 +1472,10 @@ mod tests {
         cc_cons.width = Size::Fixed(50);
         cc_cons.height = Size::Fixed(50);
         cc_cons.positioning = PositionStrategy::Absolute {
-            top: 10.0,
-            left: 150.0,
-            bottom: f32::NAN,
-            right: f32::NAN,
+            top: Length::Px(10.0),
+            left: Length::Px(150.0),
+            bottom: Length::Auto,
+            right: Length::Auto,
         };
         engine.set_constraints(clipped_child, cc_cons);
 
@@ -1843,10 +1486,10 @@ mod tests {
         uo_cons.unclipped = true;
         uo_cons.z_index = 100;
         uo_cons.positioning = PositionStrategy::Absolute {
-            top: 70.0,
-            left: 150.0,
-            bottom: f32::NAN,
-            right: f32::NAN,
+            top: Length::Px(70.0),
+            left: Length::Px(150.0),
+            bottom: Length::Auto,
+            right: Length::Auto,
         };
         engine.set_constraints(unclipped_overlay, uo_cons);
 
@@ -1880,5 +1523,287 @@ mod tests {
             .find(|c| c.node == unclipped_overlay)
             .expect("unclipped_overlay should be in render_list");
         assert_eq!(uo_cmd.clip, viewport);
+    }
+
+    /// A node with text keeps its text size when it gets children: a tooltip
+    /// attaches its bubble as an absolute child of the hovered button, whose
+    /// label is the button node's own text.
+    #[test]
+    fn test_text_node_with_absolute_child_keeps_text_size() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(400),
+                height: Size::Fixed(200),
+                flex_direction: FlexDirection::Row,
+                ..Default::default()
+            },
+        );
+        let button = engine.create_node();
+        let mut button_cons = Constraints::default();
+        button_cons.padding = crate::LengthEdges::all(5.0);
+        engine.set_constraints(button, button_cons);
+        engine.set_text(button, "Primary".to_string(), None);
+        engine.append(root, button);
+        engine.root_attach(root);
+
+        let measure =
+            |_: NodeId, _: &str, _: Option<&dyn std::any::Any>, _: f32, _: f32| TextMetrics {
+                width: 60.0,
+                height: 20.0,
+                baseline_offset: 0.0,
+            };
+        engine.compute_layout(400.0, 200.0, measure);
+        let before = *engine.get_computed(button).unwrap();
+        assert_eq!((before.w, before.h), (70.0, 30.0));
+
+        let bubble = engine.create_node();
+        engine.set_constraints(
+            bubble,
+            Constraints {
+                width: Size::Fixed(50),
+                height: Size::Fixed(16),
+                positioning: PositionStrategy::Absolute {
+                    top: Length::Px(-20.0),
+                    left: Length::Px(10.0),
+                    bottom: Length::Auto,
+                    right: Length::Auto,
+                },
+                ..Default::default()
+            },
+        );
+        engine.append(button, bubble);
+        engine.compute_layout(400.0, 200.0, measure);
+
+        let after = *engine.get_computed(button).unwrap();
+        assert_eq!((after.w, after.h), (70.0, 30.0));
+        let b = *engine.get_computed(bubble).unwrap();
+        assert_eq!(
+            (b.x, b.y, b.w, b.h),
+            (after.x + 10.0, after.y - 20.0, 50.0, 16.0)
+        );
+    }
+
+    /// Text is measured once per node, and scrolling, which only moves
+    /// things, measures nothing: a long scrolled list stays smooth.
+    #[test]
+    fn test_scrolling_does_not_remeasure_text() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Percent(1.0),
+                height: Size::Percent(1.0),
+                overflow: Overflow::Scroll,
+                ..Default::default()
+            },
+        );
+        let list = engine.create_node();
+        engine.set_constraints(
+            list,
+            Constraints {
+                padding: crate::LengthEdges::all(10.0),
+                row_gap: Length::Px(10.0),
+                ..Default::default()
+            },
+        );
+        engine.append(root, list);
+        for i in 0..1000 {
+            let row = engine.create_node();
+            engine.set_constraints(
+                row,
+                Constraints {
+                    padding: crate::LengthEdges::all(20.0),
+                    ..Default::default()
+                },
+            );
+            engine.set_text(row, format!("row({i})"), None);
+            engine.append(list, row);
+        }
+        engine.root_attach(root);
+
+        let calls = std::cell::Cell::new(0);
+        let measure = |_: NodeId, text: &str, _: Option<&dyn std::any::Any>, w: f32, _: f32| {
+            calls.set(calls.get() + 1);
+            TextMetrics {
+                width: (text.len() as f32 * 8.0).min(w),
+                height: 18.0,
+                baseline_offset: 0.0,
+            }
+        };
+        engine.compute_layout(800.0, 600.0, measure);
+        assert_eq!(calls.get(), 1000);
+
+        let first_row = engine.first_child(list).unwrap();
+        let y_before = engine.get_computed(first_row).unwrap().y;
+        calls.set(0);
+        engine.get_constraints_mut(root).unwrap().scroll.y = 100.0;
+        engine.set_dirty(root);
+        engine.compute_layout(800.0, 600.0, measure);
+        assert_eq!(calls.get(), 0);
+        assert_eq!(engine.get_computed(first_row).unwrap().y, y_before - 100.0);
+    }
+
+    fn fixed_box(engine: &mut LayoutEngine, parent: NodeId, w: u32, h: u32) -> NodeId {
+        let node = engine.create_node();
+        engine.set_constraints(
+            node,
+            Constraints {
+                width: Size::Fixed(w),
+                height: Size::Fixed(h),
+                ..Default::default()
+            },
+        );
+        engine.append(parent, node);
+        node
+    }
+
+    /// Percentage padding resolves against the parent's width (on every side,
+    /// as in CSS) and is reported in pixels on `Computed`.
+    #[test]
+    fn test_percent_padding_resolves_to_pixels() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(400),
+                height: Size::Fixed(300),
+                ..Default::default()
+            },
+        );
+        let card = engine.create_node();
+        engine.set_constraints(
+            card,
+            Constraints {
+                padding: crate::LengthEdges::all(Length::Percent(0.05)),
+                border: crate::LengthEdges::all(2.0),
+                ..Default::default()
+            },
+        );
+        engine.append(root, card);
+        let child = fixed_box(&mut engine, card, 50, 50);
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 300.0, dummy_measure);
+
+        let c = *engine.get_computed(card).unwrap();
+        // 5% of 400 = 20 on all four sides, plus a 2 px border.
+        assert_eq!(c.padding, crate::Edges::all(20.0));
+        assert_eq!(c.border, crate::Edges::all(2.0));
+        assert_eq!((c.w, c.h), (50.0 + 44.0, 50.0 + 44.0));
+        let ch = *engine.get_computed(child).unwrap();
+        assert_eq!((ch.x, ch.y), (22.0, 22.0));
+    }
+
+    /// An `Auto` left margin in a row takes the free space, pushing the item
+    /// to the end; auto margins on both sides center it.
+    #[test]
+    fn test_auto_margins_push_and_center() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(400),
+                height: Size::Fixed(100),
+                flex_direction: FlexDirection::Row,
+                ..Default::default()
+            },
+        );
+        let first = fixed_box(&mut engine, root, 50, 20);
+        let pushed = fixed_box(&mut engine, root, 50, 20);
+        engine.get_constraints_mut(pushed).unwrap().margin.left = Length::Auto;
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 100.0, dummy_measure);
+        assert_eq!(engine.get_computed(first).unwrap().x, 0.0);
+        assert_eq!(engine.get_computed(pushed).unwrap().x, 350.0);
+
+        engine.get_constraints_mut(pushed).unwrap().margin = crate::LengthEdges::lr(Length::Auto);
+        engine.set_dirty(pushed);
+        engine.compute_layout(400.0, 100.0, dummy_measure);
+        // 300 px free after both boxes, split between the two auto margins.
+        assert_eq!(engine.get_computed(pushed).unwrap().x, 50.0 + 150.0);
+    }
+
+    /// Pixel margins space items out and are reported on `Computed`.
+    #[test]
+    fn test_pixel_margins_offset_items() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(400),
+                height: Size::Fixed(100),
+                flex_direction: FlexDirection::Row,
+                ..Default::default()
+            },
+        );
+        let a = fixed_box(&mut engine, root, 50, 20);
+        engine.get_constraints_mut(a).unwrap().margin = crate::LengthEdges::all(10.0);
+        let b = fixed_box(&mut engine, root, 50, 20);
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 100.0, dummy_measure);
+        let ca = *engine.get_computed(a).unwrap();
+        assert_eq!((ca.x, ca.y), (10.0, 10.0));
+        assert_eq!(ca.margin, crate::Edges::all(10.0));
+        assert_eq!(engine.get_computed(b).unwrap().x, 70.0);
+    }
+
+    /// Percentages for gaps, min/max sizes and absolute offsets.
+    #[test]
+    fn test_percent_gap_min_max_and_offsets() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fixed(400),
+                height: Size::Fixed(200),
+                flex_direction: FlexDirection::Row,
+                column_gap: Length::Percent(0.1),
+                ..Default::default()
+            },
+        );
+        let a = fixed_box(&mut engine, root, 50, 20);
+        let b = engine.create_node();
+        engine.set_constraints(
+            b,
+            Constraints {
+                width: Size::Fixed(10),
+                height: Size::Fixed(300),
+                min_width: Length::Percent(0.25),
+                max_height: Length::Percent(0.5),
+                ..Default::default()
+            },
+        );
+        engine.append(root, b);
+        let overlay = engine.create_node();
+        engine.set_constraints(
+            overlay,
+            Constraints {
+                width: Size::Fixed(20),
+                height: Size::Fixed(20),
+                positioning: PositionStrategy::absolute()
+                    .right(Length::Percent(0.05))
+                    .top(Length::Percent(0.1))
+                    .build(),
+                ..Default::default()
+            },
+        );
+        engine.append(root, overlay);
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 200.0, dummy_measure);
+
+        // Gap: 10% of 400. Min width: 25% of 400. Max height: 50% of 200.
+        assert_eq!(engine.get_computed(a).unwrap().x, 0.0);
+        let cb = *engine.get_computed(b).unwrap();
+        assert_eq!((cb.x, cb.w, cb.h), (50.0 + 40.0, 100.0, 100.0));
+        // Right: 5% of 400 from the right edge. Top: 10% of 200.
+        let co = *engine.get_computed(overlay).unwrap();
+        assert_eq!((co.x, co.y), (400.0 - 20.0 - 20.0, 20.0));
     }
 }

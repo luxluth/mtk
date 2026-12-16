@@ -364,10 +364,10 @@ fn apply_overlay_motion_step(
 
     node.update_constraints(ctx, |c| {
         c.positioning = PositionStrategy::Absolute {
-            top: base_top + offset_y,
-            left: base_left + offset_x,
-            bottom: f32::NAN,
-            right: f32::NAN,
+            top: crate::style::Length::Px(base_top + offset_y),
+            left: crate::style::Length::Px(base_left + offset_x),
+            bottom: crate::style::Length::Auto,
+            right: crate::style::Length::Auto,
         };
         c.unclipped = true;
         c.z_index = 9000;

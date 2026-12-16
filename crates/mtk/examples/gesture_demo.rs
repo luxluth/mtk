@@ -473,10 +473,10 @@ fn main() {
                                             .offset(0.0, 2.0)
                                     })
                                     .position(PositionStrategy::Absolute {
-                                        left: state.node_pos.0,
-                                        top: state.node_pos.1,
-                                        right: f32::NAN,
-                                        bottom: f32::NAN,
+                                        left: mtk::style::Length::Px(state.node_pos.0),
+                                        top: mtk::style::Length::Px(state.node_pos.1),
+                                        right: mtk::style::Length::Auto,
+                                        bottom: mtk::style::Length::Auto,
                                     }),
                             )
                             .on_drag(|_, ctx| Some(Message::NodeDrag(ctx))),
@@ -670,10 +670,10 @@ fn main() {
                                     .border(2.0, rgb!(255, 255, 255))
                                     .box_shadow(BoxShadow::new(puck_color).blur(14.0))
                                     .position(PositionStrategy::Absolute {
-                                        left: state.puck_pos.0,
-                                        top: state.puck_pos.1,
-                                        right: f32::NAN,
-                                        bottom: f32::NAN,
+                                        left: mtk::style::Length::Px(state.puck_pos.0),
+                                        top: mtk::style::Length::Px(state.puck_pos.1),
+                                        right: mtk::style::Length::Auto,
+                                        bottom: mtk::style::Length::Auto,
                                     }),
                             )
                             .on_drag(|_, ctx| Some(Message::PuckDrag(ctx))),
@@ -701,10 +701,10 @@ fn main() {
                                     .width(Size::Fill)
                                     .justify_content(JustifyContent::SpaceBetween)
                                     .position(PositionStrategy::Absolute {
-                                        left: 12.0,
-                                        bottom: 8.0,
-                                        right: 12.0,
-                                        top: f32::NAN,
+                                        left: mtk::style::Length::Px(12.0),
+                                        bottom: mtk::style::Length::Px(8.0),
+                                        right: mtk::style::Length::Px(12.0),
+                                        top: mtk::style::Length::Auto,
                                     }),
                             ),
                         ))

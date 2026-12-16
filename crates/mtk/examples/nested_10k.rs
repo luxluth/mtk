@@ -26,7 +26,7 @@ fn app_view(_state: &AppState) -> impl View<AppState, Message = ()> {
                             .update_constraints(|c| {
                                 c.width = Size::Fixed(40);
                                 c.height = Size::Fixed(20);
-                                c.padding = Edges::all(2.0);
+                                c.padding = Edges::all(2.0).into();
                             })
                             // Create a checkerboard pattern just for fun
                             .bg_color(if (i + j) % 2 == 0 {

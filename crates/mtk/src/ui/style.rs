@@ -301,8 +301,8 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
                 || a.base_constraints.height != b.base_constraints.height
         }
         TransitionProperty::Gap => {
-            (a.base_constraints.row_gap - b.base_constraints.row_gap).abs() > 1e-4
-                || (a.base_constraints.column_gap - b.base_constraints.column_gap).abs() > 1e-4
+            a.base_constraints.row_gap != b.base_constraints.row_gap
+                || a.base_constraints.column_gap != b.base_constraints.column_gap
         }
         TransitionProperty::TextColor => a.base_text_style.color != b.base_text_style.color,
         TransitionProperty::FontSize => {
@@ -685,11 +685,20 @@ mod tests {
         let mixin = |s: Style| s.scale(1.2).opacity(0.8);
         let combined = base.apply(mixin).when(true, |s| s.gap(8.0));
 
-        assert_eq!(combined.base_constraints.padding, Edges::all(10.0));
+        assert_eq!(
+            combined.base_constraints.padding,
+            crate::style::LengthEdges::all(10.0)
+        );
         assert_eq!(combined.base_effects.scale, 1.2);
         assert_eq!(combined.base_effects.opacity, 0.8);
-        assert_eq!(combined.base_constraints.row_gap, 8.0);
-        assert_eq!(combined.base_constraints.column_gap, 8.0);
+        assert_eq!(
+            combined.base_constraints.row_gap,
+            crate::style::Length::Px(8.0)
+        );
+        assert_eq!(
+            combined.base_constraints.column_gap,
+            crate::style::Length::Px(8.0)
+        );
     }
 
     #[test]
@@ -809,7 +818,7 @@ mod tests {
 
         // Before focus: border is 1.0
         let cons_unfocused = node.get_constraints(&ctx).unwrap();
-        assert_eq!(cons_unfocused.border.top, 1.0);
+        assert_eq!(cons_unfocused.border.top, crate::style::Length::Px(1.0));
 
         // Request focus
         ctx.request_focus(node);
@@ -817,7 +826,7 @@ mod tests {
 
         // After focus: on_focus applied, border becomes 3.0
         let cons_focused = node.get_constraints(&ctx).unwrap();
-        assert_eq!(cons_focused.border.top, 3.0);
+        assert_eq!(cons_focused.border.top, crate::style::Length::Px(3.0));
     }
 
     #[test]

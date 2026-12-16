@@ -542,16 +542,16 @@ where
                             {
                                 let cur_y = constraints.resolved_scroll_y(max_scroll_y);
                                 self.drag_scroll_node = Some((*node, y, cur_y));
-                                let padding_top = constraints.padding.top + constraints.border.top;
+                                let padding_top = computed.padding.top + computed.border.top;
                                 let padding_bottom =
-                                    constraints.padding.bottom + constraints.border.bottom;
+                                    computed.padding.bottom + computed.border.bottom;
                                 let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
                                 let ratio = (computed.h / content_h).clamp(0.0, 1.0);
                                 let thumb_h = (track_h * ratio)
                                     .clamp(sb_style.min_thumb_len.min(track_h), track_h);
                                 let scroll_pct = (cur_y / max_scroll_y).clamp(0.0, 1.0);
                                 let thumb_x = computed.x + computed.w
-                                    - constraints.border.right
+                                    - computed.border.right
                                     - sb_style.width
                                     - sb_style.margin;
                                 let thumb_y =
@@ -582,10 +582,8 @@ where
                             {
                                 let cur_x = constraints.resolved_scroll_x(max_scroll_x);
                                 self.drag_scroll_x_node = Some((*node, x, cur_x));
-                                let padding_left =
-                                    constraints.padding.left + constraints.border.left;
-                                let padding_right =
-                                    constraints.padding.right + constraints.border.right;
+                                let padding_left = computed.padding.left + computed.border.left;
+                                let padding_right = computed.padding.right + computed.border.right;
                                 let track_w = (computed.w - padding_left - padding_right).max(0.0);
                                 let ratio = (computed.w / content_w).clamp(0.0, 1.0);
                                 let thumb_w = (track_w * ratio)
@@ -594,7 +592,7 @@ where
                                 let thumb_x =
                                     computed.x + padding_left + scroll_pct * (track_w - thumb_w);
                                 let thumb_y = computed.y + computed.h
-                                    - constraints.border.bottom
+                                    - computed.border.bottom
                                     - sb_style.width
                                     - sb_style.margin;
                                 let thumb = Rect {
@@ -669,8 +667,8 @@ where
                         let content_h = node.compute_content_height(&self.context);
                         let max_scroll_y = (content_h - computed.h).max(0.0);
                         let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
-                        let padding_top = constraints.padding.top + constraints.border.top;
-                        let padding_bottom = constraints.padding.bottom + constraints.border.bottom;
+                        let padding_top = computed.padding.top + computed.border.top;
+                        let padding_bottom = computed.padding.bottom + computed.border.bottom;
                         let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
                         let ratio = (computed.h / content_h).clamp(0.0, 1.0);
                         let thumb_h =
@@ -682,7 +680,7 @@ where
                             0.0
                         };
                         let thumb_x = computed.x + computed.w
-                            - constraints.border.right
+                            - computed.border.right
                             - sb_style.width
                             - sb_style.margin;
                         let thumb_y = computed.y + padding_top + scroll_pct * (track_h - thumb_h);
@@ -708,8 +706,8 @@ where
                         let content_w = computed.content_w.max(computed.w);
                         let max_scroll_x = (content_w - computed.w).max(0.0);
                         let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
-                        let padding_left = constraints.padding.left + constraints.border.left;
-                        let padding_right = constraints.padding.right + constraints.border.right;
+                        let padding_left = computed.padding.left + computed.border.left;
+                        let padding_right = computed.padding.right + computed.border.right;
                         let track_w = (computed.w - padding_left - padding_right).max(0.0);
                         let ratio = (computed.w / content_w).clamp(0.0, 1.0);
                         let thumb_w =
@@ -722,7 +720,7 @@ where
                         };
                         let thumb_x = computed.x + padding_left + scroll_pct * (track_w - thumb_w);
                         let thumb_y = computed.y + computed.h
-                            - constraints.border.bottom
+                            - computed.border.bottom
                             - sb_style.width
                             - sb_style.margin;
                         let thumb = Rect {
@@ -753,8 +751,8 @@ where
                     let max_scroll_y = (content_h - computed.h).max(0.0);
                     if max_scroll_y > 0.0 {
                         let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
-                        let padding_top = constraints.padding.top + constraints.border.top;
-                        let padding_bottom = constraints.padding.bottom + constraints.border.bottom;
+                        let padding_top = computed.padding.top + computed.border.top;
+                        let padding_bottom = computed.padding.bottom + computed.border.bottom;
                         let track_h = (computed.h - padding_top - padding_bottom).max(0.0);
                         let ratio = (computed.h / content_h).clamp(0.0, 1.0);
                         let thumb_h =
@@ -778,7 +776,7 @@ where
                         }
                         let scroll_pct = (new_scroll_y / max_scroll_y).clamp(0.0, 1.0);
                         let thumb_x = computed.x + computed.w
-                            - constraints.border.right
+                            - computed.border.right
                             - sb_style.width
                             - sb_style.margin;
                         let thumb_y = computed.y + padding_top + scroll_pct * (track_h - thumb_h);
@@ -817,8 +815,8 @@ where
                     let max_scroll_x = (content_w - computed.w).max(0.0);
                     if max_scroll_x > 0.0 {
                         let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
-                        let padding_left = constraints.padding.left + constraints.border.left;
-                        let padding_right = constraints.padding.right + constraints.border.right;
+                        let padding_left = computed.padding.left + computed.border.left;
+                        let padding_right = computed.padding.right + computed.border.right;
                         let track_w = (computed.w - padding_left - padding_right).max(0.0);
                         let ratio = (computed.w / content_w).clamp(0.0, 1.0);
                         let thumb_w =
@@ -843,7 +841,7 @@ where
                         let scroll_pct = (new_scroll_x / max_scroll_x).clamp(0.0, 1.0);
                         let thumb_x = computed.x + padding_left + scroll_pct * (track_w - thumb_w);
                         let thumb_y = computed.y + computed.h
-                            - constraints.border.bottom
+                            - computed.border.bottom
                             - sb_style.width
                             - sb_style.margin;
                         let thumb = Rect {
