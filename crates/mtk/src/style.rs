@@ -5,8 +5,8 @@ use std::borrow::Cow;
 pub use mtk_layout::{
     AbsoluteBuilder, AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap,
     GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax, IntoPositionStrategy,
-    JustifyContent, LayoutMode, Length, LengthEdges, Overflow, PositionStrategy, Rect, Size,
-    Vector2,
+    JustifyContent, LayoutMode, Length, LengthEdges, Overflow, PointerEvents, PositionStrategy,
+    Rect, Size, Vector2,
 };
 
 use crate::animation::Curve;
@@ -452,6 +452,7 @@ impl StyleFlags {
     /// `no_scrollbar`). Separate from `SCROLLBAR`, which cosmetic setters also record.
     pub const SCROLLBAR_VISIBLE: Self = Self(1 << 55);
     pub const MARGIN: Self = Self(1 << 56);
+    pub const POINTER_EVENTS: Self = Self(1 << 57);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -682,6 +683,9 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::UNCLIPPED) {
                 self.base_constraints.unclipped = other.base_constraints.unclipped;
+            }
+            if other.flags.contains(StyleFlags::POINTER_EVENTS) {
+                self.base_constraints.pointer_events = other.base_constraints.pointer_events;
             }
             if other.flags.contains(StyleFlags::POSITIONING) {
                 self.base_constraints.positioning = other.base_constraints.positioning;
@@ -1256,6 +1260,16 @@ impl Style {
     pub fn unclipped(mut self, unclipped: bool) -> Self {
         self.base_constraints.unclipped = unclipped;
         self.flags.insert(StyleFlags::UNCLIPPED);
+        self
+    }
+
+    /// Sets whether this view can be the target of pointer input, like CSS
+    /// `pointer-events`. With [`PointerEvents::None`] hover and clicks pass through
+    /// it to what lies beneath; its children inherit that unless they set
+    /// [`PointerEvents::Auto`].
+    pub fn pointer_events(mut self, pointer_events: PointerEvents) -> Self {
+        self.base_constraints.pointer_events = pointer_events;
+        self.flags.insert(StyleFlags::POINTER_EVENTS);
         self
     }
 

@@ -4,6 +4,7 @@ use super::types::{
     CachedTextMeasurement, Computed, Constraints, GridTemplate, Hierarchy, LayoutMode, Overflow,
     Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode,
 };
+use crate::PointerEvents;
 
 pub struct LayoutEngine {
     pub hierarchies: SparseSet<Hierarchy>,
@@ -954,6 +955,13 @@ impl LayoutEngine {
         self.quadtree.build(viewport, &self.render_list);
     }
 
+    /// Returns the nodes under `(x, y)`, topmost first: the target and those of its
+    /// ancestors that also contain the point. The target is the topmost node that
+    /// accepts pointer input (see [`PointerEvents`]).
+    ///
+    /// Nodes that are merely underneath, outside that ancestor chain, are left out:
+    /// whatever paints on top occludes them, so a flyout over a list hides the rows
+    /// beneath it from hover and clicks.
     pub fn pick(&mut self, x: f32, y: f32) -> &[NodeId] {
         self.pick_list.clear();
 
@@ -962,7 +970,32 @@ impl LayoutEngine {
         }
 
         self.quadtree.query_point(x, y, &mut self.pick_list);
+
+        let mut list = std::mem::take(&mut self.pick_list);
+        match list.iter().position(|&n| self.accepts_pointer(n)) {
+            Some(i) => {
+                let top = list[i];
+                // Nodes painted above the target ignore the pointer; keep them only
+                // when they are its ancestors, like the rest of the chain.
+                list.retain(|&n| self.is_descendant_of(top, n));
+            }
+            None => list.clear(),
+        }
+        self.pick_list = list;
         &self.pick_list
+    }
+
+    /// Resolves the inherited [`PointerEvents`] value of `node`.
+    fn accepts_pointer(&self, node: NodeId) -> bool {
+        let mut curr = Some(node);
+        while let Some(n) = curr {
+            match self.constraints.get(n).map(|c| c.pointer_events) {
+                Some(PointerEvents::Auto) => return true,
+                Some(PointerEvents::None) => return false,
+                _ => curr = self.parent(n),
+            }
+        }
+        true
     }
 }
 
@@ -1441,6 +1474,116 @@ mod tests {
         );
 
         assert_eq!(engine.pick(50.0, 50.0), &[row, list, page]);
+    }
+
+    #[test]
+    fn test_pick_drops_nodes_occluded_by_an_overlay() {
+        // A menu with two rows, and a flyout opened from the first row that
+        // covers the second: the second row must not count as hit.
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        let menu = engine.create_node();
+        let row_a = engine.create_node();
+        let row_b = engine.create_node();
+        let flyout = engine.create_node();
+
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(400);
+        c.height = Size::Fixed(300);
+        engine.set_constraints(root, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(200);
+        c.height = Size::Fit;
+        c.flex_direction = FlexDirection::Column;
+        engine.set_constraints(menu, c);
+        for row in [row_a, row_b] {
+            let mut c = Constraints::default();
+            c.width = Size::Fixed(200);
+            c.height = Size::Fixed(40);
+            engine.set_constraints(row, c);
+        }
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(150);
+        c.height = Size::Fixed(100);
+        c.unclipped = true;
+        c.z_index = 9000;
+        c.positioning = PositionStrategy::Absolute {
+            top: Length::Px(20.0),
+            left: Length::Px(50.0),
+            bottom: Length::Auto,
+            right: Length::Auto,
+        };
+        engine.set_constraints(flyout, c);
+
+        engine.append(root, menu);
+        engine.append(menu, row_a);
+        engine.append(menu, row_b);
+        engine.append(row_a, flyout);
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 300.0, dummy_measure);
+        engine.build_render_list(Rect::new(0.0, 0.0, 400.0, 300.0));
+
+        // Over row_b, under the flyout: only the flyout and its ancestors under the point.
+        assert_eq!(engine.pick(100.0, 60.0), &[flyout, menu, root]);
+        // Over row_b, clear of the flyout: row_b as usual.
+        assert_eq!(engine.pick(20.0, 60.0), &[row_b, menu, root]);
+    }
+
+    #[test]
+    fn test_pick_skips_pointer_events_none() {
+        // A button under a full-size overlay layer that ignores the pointer, with
+        // one child of the overlay that opts back in.
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        let button = engine.create_node();
+        let layer = engine.create_node();
+        let badge = engine.create_node();
+        let label = engine.create_node();
+
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(400);
+        c.height = Size::Fixed(300);
+        engine.set_constraints(root, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(100);
+        c.height = Size::Fixed(40);
+        engine.set_constraints(button, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(400);
+        c.height = Size::Fixed(300);
+        c.z_index = 10;
+        c.pointer_events = PointerEvents::None;
+        c.positioning = PositionStrategy::Absolute {
+            top: Length::Px(0.0),
+            left: Length::Px(0.0),
+            bottom: Length::Auto,
+            right: Length::Auto,
+        };
+        engine.set_constraints(layer, c);
+        // Inherits `None` from the layer.
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(100);
+        c.height = Size::Fixed(40);
+        engine.set_constraints(label, c);
+        // Opts back in.
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(50);
+        c.height = Size::Fixed(50);
+        c.pointer_events = PointerEvents::Auto;
+        engine.set_constraints(badge, c);
+
+        engine.append(root, button);
+        engine.append(root, layer);
+        engine.append(layer, label);
+        engine.append(layer, badge);
+        engine.root_attach(root);
+        engine.compute_layout(400.0, 300.0, dummy_measure);
+        engine.build_render_list(Rect::new(0.0, 0.0, 400.0, 300.0));
+
+        // Over the button, under the layer and its inheriting label: the button.
+        assert_eq!(engine.pick(20.0, 20.0), &[button, root]);
+        // Over the badge: the badge, then its `None` parent, which still sees it.
+        assert_eq!(engine.pick(20.0, 60.0), &[badge, layer, root]);
     }
 
     #[test]

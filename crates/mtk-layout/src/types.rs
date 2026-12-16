@@ -629,6 +629,26 @@ pub struct Constraints {
     pub scroll: Vector2,
     pub scrollbar_visible: bool,
     pub z_index: i32,
+    /// Whether the node can be the target of pointer input (see [`PointerEvents`]).
+    pub pointer_events: PointerEvents,
+}
+
+/// Whether a node can be the target of pointer input, like CSS `pointer-events`.
+///
+/// A node with `None` is skipped when picking what lies under the pointer, so
+/// input reaches whatever is beneath it. Its ancestors still see the input of a
+/// target inside them, as CSS events bubble and `:hover` matches ancestors.
+/// The value is inherited, as in CSS: a child of a `None` node is not a target
+/// either unless it sets `Auto` itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PointerEvents {
+    /// Takes the parent's value; the root counts as `Auto`.
+    #[default]
+    Inherit,
+    /// The node can be the target of pointer input.
+    Auto,
+    /// The node is never the target of pointer input.
+    None,
 }
 
 impl Default for Constraints {
@@ -671,6 +691,7 @@ impl Default for Constraints {
             scroll: Vector2 { x: 0.0, y: 0.0 },
             scrollbar_visible: true,
             z_index: 0,
+            pointer_events: PointerEvents::Inherit,
         }
     }
 }
@@ -810,6 +831,9 @@ impl Constraints {
         }
         if other.z_index != 0 {
             self.z_index = other.z_index;
+        }
+        if other.pointer_events != PointerEvents::Inherit {
+            self.pointer_events = other.pointer_events;
         }
     }
 }

@@ -14,5 +14,6 @@ pub use types::{
     AbsoluteBuilder, AlignItems, AlignSelf, CachedTextMeasurement, Computed, Constraints, Edges,
     FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax,
     Hierarchy, IntoPositionStrategy, JustifyContent, LayoutMode, Length, LengthEdges, Overflow,
-    PositionStrategy, Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode, Vector2,
+    PointerEvents, PositionStrategy, Rect, RenderCommand, RenderCommandKind, Size, TextMetrics,
+    TextNode, Vector2,
 };
