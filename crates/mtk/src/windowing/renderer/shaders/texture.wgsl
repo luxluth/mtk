@@ -23,6 +23,11 @@ struct ImmediateData {
     transform: vec4<f32>,
     translate: vec2<f32>,
     _pad1: vec2<f32>,
+    // The clip rectangle (physical screen pixels) when it has round corners:
+    // the scissor already clips to its box.
+    clip_rect: vec4<f32>,
+    // Its corner radii (tl, tr, br, bl); all zero for a square clip.
+    clip_radii: vec4<f32>,
 }
 
 fn transform_lin() -> mat2x2<f32> {
@@ -96,11 +101,31 @@ fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
     return out;
 }
 
-fn sdRoundedBox(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
-    let rad = select(vec2<f32>(r.x, r.w), vec2<f32>(r.y, r.z), p.x > 0.0);
-    let radius = min(select(rad.x, rad.y, p.y > 0.0), min(b.x, b.y));
-    let q = abs(p) - b + vec2<f32>(radius, radius);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - radius;
+// Signed distance to a box of half-size `b` with corner radii `r_in` (tl, tr,
+// br, bl). Radii shrink the CSS way: when two adjacent ones add up to more
+// than their side, all four scale by the same factor, so one corner may span
+// the whole side when its neighbour is square.
+fn sdRoundedBox(p: vec2<f32>, b: vec2<f32>, r_in: vec4<f32>) -> f32 {
+    let size = 2.0 * b;
+    // Sums along the top, bottom, left and right sides.
+    let sums = vec4<f32>(r_in.x + r_in.y, r_in.w + r_in.z, r_in.x + r_in.w, r_in.y + r_in.z);
+    let ratios = vec4<f32>(size.x, size.x, size.y, size.y) / max(sums, vec4<f32>(1e-6));
+    let f = clamp(min(min(ratios.x, ratios.y), min(ratios.z, ratios.w)), 0.0, 1.0);
+    let r = max(r_in, vec4<f32>(0.0)) * f;
+
+    let q = abs(p) - b;
+    var d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+    // Past a corner's centre on both axes, the corner's circle is the edge.
+    // The scaled radii keep those four regions apart.
+    let v_tl = vec2<f32>(-b.x + r.x - p.x, -b.y + r.x - p.y);
+    let v_tr = vec2<f32>(p.x - (b.x - r.y), -b.y + r.y - p.y);
+    let v_br = vec2<f32>(p.x - (b.x - r.z), p.y - (b.y - r.z));
+    let v_bl = vec2<f32>(-b.x + r.w - p.x, p.y - (b.y - r.w));
+    d = select(d, length(v_tl) - r.x, all(v_tl > vec2<f32>(0.0)));
+    d = select(d, length(v_tr) - r.y, all(v_tr > vec2<f32>(0.0)));
+    d = select(d, length(v_br) - r.z, all(v_br > vec2<f32>(0.0)));
+    d = select(d, length(v_bl) - r.w, all(v_bl > vec2<f32>(0.0)));
+    return d;
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +188,18 @@ fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32,
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    var clip_alpha = 1.0;
+    if any(imm.clip_radii > vec4<f32>(0.0)) {
+        let half = imm.clip_rect.zw * 0.5;
+        let d = sdRoundedBox(in.clip_position.xy - (imm.clip_rect.xy + half), half, imm.clip_radii);
+        clip_alpha = clamp(0.5 - d, 0.0, 1.0);
+    }
+    var color = shade(in);
+    color.a = color.a * clip_alpha;
+    return color;
+}
+
+fn shade(in: VertexOutput) -> vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
     // Edge softness: 0.75 screen pixels, in the box's own units.

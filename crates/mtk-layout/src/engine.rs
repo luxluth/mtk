@@ -787,6 +787,7 @@ impl LayoutEngine {
         viewport: Rect,
         current_clip: Rect,
         has_clip: bool,
+        clip_node: Option<NodeId>,
         inherited_z: i32,
         parent_world: Affine,
     ) {
@@ -801,6 +802,7 @@ impl LayoutEngine {
         let unclipped = cons.is_some_and(|c| c.unclipped);
         let current_clip = if unclipped { viewport } else { current_clip };
         let has_clip = if unclipped { true } else { has_clip };
+        let clip_node = if unclipped { None } else { clip_node };
 
         let z = cons
             .and_then(|c| {
@@ -837,6 +839,7 @@ impl LayoutEngine {
 
         let mut new_clip = current_clip;
         let mut new_has_clip = has_clip;
+        let mut new_clip_node = clip_node;
 
         if let Some(c) = cons
             && matches!(c.overflow, Overflow::Hidden | Overflow::Scroll)
@@ -868,6 +871,7 @@ impl LayoutEngine {
                 };
                 new_has_clip = true;
             }
+            new_clip_node = Some(node);
         }
 
         let mut visible = true;
@@ -891,6 +895,7 @@ impl LayoutEngine {
                     clip: current_clip,
                     z_index: z,
                     has_clip,
+                    clip_node,
                     transform: world,
                 },
                 item_seq,
@@ -911,6 +916,13 @@ impl LayoutEngine {
                 } else {
                     has_clip
                 };
+                let text_clip_node = if cons
+                    .is_some_and(|c| matches!(c.overflow, Overflow::Hidden | Overflow::Scroll))
+                {
+                    new_clip_node
+                } else {
+                    clip_node
+                };
                 let text_seq = *seq;
                 *seq += 1;
                 list.push((
@@ -921,6 +933,7 @@ impl LayoutEngine {
                         clip: text_clip,
                         z_index: z,
                         has_clip: text_has_clip,
+                        clip_node: text_clip_node,
                         transform: world,
                     },
                     text_seq,
@@ -934,7 +947,17 @@ impl LayoutEngine {
 
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
-            self.flatten_recursive(child, list, seq, viewport, new_clip, new_has_clip, z, world);
+            self.flatten_recursive(
+                child,
+                list,
+                seq,
+                viewport,
+                new_clip,
+                new_has_clip,
+                new_clip_node,
+                z,
+                world,
+            );
             curr = self.next_sibling(child);
         }
 
@@ -957,6 +980,7 @@ impl LayoutEngine {
                         clip: new_clip,
                         z_index: z,
                         has_clip: new_has_clip,
+                        clip_node: new_clip_node,
                         transform: world,
                     },
                     sb_seq,
@@ -974,6 +998,7 @@ impl LayoutEngine {
                         clip: new_clip,
                         z_index: z,
                         has_clip: new_has_clip,
+                        clip_node: new_clip_node,
                         transform: world,
                     },
                     sb_seq,
@@ -1007,6 +1032,7 @@ impl LayoutEngine {
             viewport,
             viewport,
             true,
+            None,
             0,
             Affine::IDENTITY,
         );

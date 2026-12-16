@@ -494,6 +494,8 @@ impl Renderer {
                     transform: [1.0, 0.0, 0.0, 1.0],
                     translate: [0.0; 2],
                     _pad1: [0.0; 2],
+                    clip_rect: [0.0; 4],
+                    clip_radii: [0.0; 4],
                 };
                 surface_pass.set_scissor_rect(
                     0,
@@ -1197,6 +1199,109 @@ fn push_solid_quad(
     }
 }
 
+/// The corner radii (tl, tr, br, bl, logical pixels) of the rounded clip a
+/// command is drawn through: `clip` (logical, screen space) rounded at each
+/// corner it shares with the padding box of a rounded `overflow: hidden`
+/// ancestor, starting from `clip_node`, the innermost one. A corner an outer
+/// clip cuts off stays square, as does one under a rotated or skewed clip.
+fn rounded_clip_radii(
+    context: &crate::Context,
+    clip_node: crate::Node,
+    clip: crate::style::Rect,
+) -> [f32; 4] {
+    const EPS: f32 = 0.01;
+    let corners = [
+        (clip.x, clip.y),
+        (clip.x + clip.w, clip.y),
+        (clip.x + clip.w, clip.y + clip.h),
+        (clip.x, clip.y + clip.h),
+    ];
+    let mut radii = [0.0f32; 4];
+    let mut resolved = [false; 4];
+    let mut current = Some(clip_node);
+    while let Some(node) = current {
+        let cons = node.get_constraints(context);
+        if cons.is_some_and(|c| {
+            matches!(
+                c.overflow,
+                crate::style::Overflow::Hidden | crate::style::Overflow::Scroll
+            )
+        }) && let Some(comp) = node.get_computed(context)
+        {
+            let world = context.layout.world_transform(node.0);
+            // Only axis-aligned clips under a uniform scale keep round corners.
+            let scale = world.a;
+            let uniform = world.b == 0.0 && world.c == 0.0 && (world.a - world.d).abs() < 1e-4;
+            let r = context
+                .effects
+                .get(&node)
+                .map(|e| e.border.radius)
+                .unwrap_or_default();
+            let outer = css_corner_radii([r.tl, r.tr, r.br, r.bl], comp.w, comp.h);
+            let bd = comp.border;
+            let inner_radii = [
+                (outer[0] - bd.top.max(bd.left)).max(0.0),
+                (outer[1] - bd.top.max(bd.right)).max(0.0),
+                (outer[2] - bd.bottom.max(bd.right)).max(0.0),
+                (outer[3] - bd.bottom.max(bd.left)).max(0.0),
+            ];
+            let inner = world.bounds(crate::style::Rect {
+                x: comp.x + bd.left,
+                y: comp.y + bd.top,
+                w: comp.w - bd.left - bd.right,
+                h: comp.h - bd.top - bd.bottom,
+            });
+            let inner_corners = [
+                (inner.x, inner.y),
+                (inner.x + inner.w, inner.y),
+                (inner.x + inner.w, inner.y + inner.h),
+                (inner.x, inner.y + inner.h),
+            ];
+            for k in 0..4 {
+                if resolved[k]
+                    || (inner_corners[k].0 - corners[k].0).abs() > EPS
+                    || (inner_corners[k].1 - corners[k].1).abs() > EPS
+                {
+                    continue;
+                }
+                resolved[k] = true;
+                if uniform && scale > 0.0 {
+                    radii[k] = inner_radii[k] * scale;
+                }
+            }
+        }
+        if resolved.iter().all(|r| *r) || cons.is_some_and(|c| c.unclipped) {
+            break;
+        }
+        current = node.parent(context);
+    }
+    radii
+}
+
+/// Scales corner radii (tl, tr, br, bl) the CSS way: when two adjacent radii
+/// add up to more than their side, all four shrink by the same factor.
+fn css_corner_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
+    let ratio = |side: f32, a: f32, b: f32| if a + b > 0.0 { side / (a + b) } else { 1.0 };
+    let f = 1.0f32
+        .min(ratio(w, r[0], r[1]))
+        .min(ratio(w, r[3], r[2]))
+        .min(ratio(h, r[0], r[3]))
+        .min(ratio(h, r[1], r[2]))
+        .max(0.0);
+    r.map(|v| v.max(0.0) * f)
+}
+
+/// Packs clip radii (tl, tr, br, bl, physical pixels) two per float, in
+/// quarter pixels up to 1023.75: integers below 2^24, so floats carry them
+/// exactly. The solid shader unpacks them from `effects.yz`.
+fn pack_clip_radii(r: [f32; 4]) -> [f32; 2] {
+    let q = |v: f32| (v * 4.0).round().clamp(0.0, 4095.0) as u32;
+    [
+        (q(r[0]) + q(r[1]) * 4096) as f32,
+        (q(r[2]) + q(r[3]) * 4096) as f32,
+    ]
+}
+
 fn prepare_command_slice<'a, I>(
     commands: I,
     screen_width: u32,
@@ -1215,7 +1320,22 @@ fn prepare_command_slice<'a, I>(
     let screen_h_f32 = screen_height as f32;
     let scale_factor = context.scale_factor.max(0.1);
 
+    // Rounded clips, by clipping node: one walk up the tree per node.
+    let mut rounded_clips: HashMap<crate::Node, [f32; 4]> = HashMap::new();
+    // The quads the previous command pushed, from this index on, are drawn
+    // through these packed clip radii.
+    let mut pending_clip_radii: Option<(usize, [f32; 2])> = None;
+    let apply_clip_radii = |quads: &mut Vec<QuadInstance>, pending: Option<(usize, [f32; 2])>| {
+        if let Some((from, packed)) = pending {
+            for q in &mut quads[from..] {
+                q.effects[1] = packed[0];
+                q.effects[2] = packed[1];
+            }
+        }
+    };
+
     for (cmd_index, cmd) in commands {
+        apply_clip_radii(quad_instances, pending_clip_radii.take());
         let clip_rect = if cmd.has_clip() {
             let c = cmd.clip();
             let cx = c.x * scale_factor;
@@ -1235,6 +1355,17 @@ fn prepare_command_slice<'a, I>(
         } else {
             [-1.0, -1.0, -1.0, -1.0]
         };
+        // Physical clip radii (tl, tr, br, bl); zero when the clip is square.
+        let clip_radii = match cmd.clip_node() {
+            Some(clip_node) if cmd.has_clip() => rounded_clips
+                .entry(clip_node)
+                .or_insert_with(|| rounded_clip_radii(context, clip_node, cmd.clip()))
+                .map(|r| r * scale_factor),
+            _ => [0.0; 4],
+        };
+        if clip_radii.iter().any(|r| *r > 0.0) {
+            pending_clip_radii = Some((quad_instances.len(), pack_clip_radii(clip_radii)));
+        }
 
         if cmd.kind() == RenderCommandKind::DrawQuad {
             let node = cmd.node();
@@ -1368,6 +1499,8 @@ fn prepare_command_slice<'a, I>(
                     transform: [1.0, 0.0, 0.0, 1.0],
                     translate: [0.0; 2],
                     _pad1: [0.0; 2],
+                    clip_rect,
+                    clip_radii,
                 };
                 let immediate = immediate.with_transform(&world);
                 draw_batches.push(DrawBatch::CanvasTexture {
@@ -1422,6 +1555,8 @@ fn prepare_command_slice<'a, I>(
                     transform: [1.0, 0.0, 0.0, 1.0],
                     translate: [0.0; 2],
                     _pad1: [0.0; 2],
+                    clip_rect,
+                    clip_radii,
                 };
                 let immediate = immediate.with_transform(&world);
                 draw_batches.push(DrawBatch::ImageTexture {
@@ -1462,6 +1597,8 @@ fn prepare_command_slice<'a, I>(
                     transform: [1.0, 0.0, 0.0, 1.0],
                     translate: [0.0; 2],
                     _pad1: [0.0; 2],
+                    clip_rect,
+                    clip_radii,
                 };
                 let immediate = immediate.with_transform(&world);
                 draw_batches.push(DrawBatch::SvgTexture {
@@ -1583,7 +1720,7 @@ fn prepare_command_slice<'a, I>(
                         shadow_color: prim_color,
                         shadow_offset: prim_offset,
                         shadow_params: prim_params,
-                        effects: [vibrancy, 0.0, passes, bg_clip_val],
+                        effects: [vibrancy, 0.0, 0.0, bg_clip_val],
                         clip_rect,
                         gradient_color: grad_color,
                         gradient_color2: grad_color2,
@@ -1781,7 +1918,7 @@ fn prepare_command_slice<'a, I>(
             let node = cmd.node();
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
             if scrollbar_style.visibility == ScrollbarVisibility::Never {
-                return;
+                continue;
             }
 
             let computed = cmd.computed();
@@ -1905,7 +2042,7 @@ fn prepare_command_slice<'a, I>(
             let node = cmd.node();
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
             if scrollbar_style.visibility == ScrollbarVisibility::Never {
-                return;
+                continue;
             }
 
             let computed = cmd.computed();
@@ -2025,6 +2162,7 @@ fn prepare_command_slice<'a, I>(
             }
         }
     }
+    apply_clip_radii(quad_instances, pending_clip_radii.take());
 }
 
 fn prepare_debug_highlight(
@@ -2292,6 +2430,114 @@ mod tests {
             &mut batches,
         );
         quads
+    }
+
+    /// Unpacks `effects.yz` the way solid.wgsl's `clipRadii` does.
+    fn unpack_clip_radii(q: &QuadInstance) -> [f32; 4] {
+        let (a, b) = (q.effects[1] as u32, q.effects[2] as u32);
+        [a & 4095, a >> 12, b & 4095, b >> 12].map(|v| v as f32 / 4.0)
+    }
+
+    /// A capsule track (`overflow: hidden`, 7 px radius) holding a square
+    /// fill: the fill is drawn through the track's rounded shape.
+    fn progress_track(ctx: &mut Context, track_style: crate::Style) -> crate::Node {
+        use crate::style::{Overflow, PositionStrategy};
+        let track = ctx.create_node();
+        track_style
+            .width(Size::Fixed(300))
+            .height(Size::Fixed(14))
+            .corner_radius(7.)
+            .overflow(Overflow::Hidden)
+            .bg_color(crate::Color::new(128, 128, 128, 255))
+            .apply_to_node(ctx, track);
+        let fill = ctx.create_node();
+        crate::Style::new()
+            .position(PositionStrategy::absolute().top(0.).left(0.))
+            .width(Size::Fixed(296))
+            .height(Size::Fixed(14))
+            .bg_color(crate::Color::new(255, 255, 255, 255))
+            .apply_to_node(ctx, fill);
+        track.append(ctx, fill);
+        track
+    }
+
+    fn fill_quad(quads: &[QuadInstance]) -> QuadInstance {
+        *quads
+            .iter()
+            .find(|q| q.color == [1.0, 1.0, 1.0, 1.0])
+            .expect("fill quad")
+    }
+
+    #[test]
+    fn test_overflow_hidden_clips_to_rounded_corners() {
+        let mut ctx = Context::new();
+        let track = progress_track(&mut ctx, crate::Style::new());
+        ctx.root_attach(track);
+        let quads = collect_quads(&mut ctx, 400, 100);
+
+        let fill = fill_quad(&quads);
+        assert_eq!(fill.clip_rect, [0.0, 0.0, 300.0, 14.0]);
+        assert_eq!(unpack_clip_radii(&fill), [7.0; 4]);
+        // The track itself is not clipped by its own corners.
+        let track_quad = quads
+            .iter()
+            .find(|q| q.color != [1.0, 1.0, 1.0, 1.0])
+            .expect("track quad");
+        assert_eq!(unpack_clip_radii(track_quad), [0.0; 4]);
+    }
+
+    /// The clip follows the padding box: radii shrink by the border width.
+    #[test]
+    fn test_rounded_clip_insets_radii_by_border() {
+        let mut ctx = Context::new();
+        let track = progress_track(
+            &mut ctx,
+            crate::Style::new().border(2.0, crate::Color::new(0, 0, 0, 255)),
+        );
+        ctx.root_attach(track);
+        let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
+        assert_eq!(fill.clip_rect, [2.0, 2.0, 296.0, 10.0]);
+        assert_eq!(unpack_clip_radii(&fill), [5.0; 4]);
+    }
+
+    /// Corners an outer square clip cuts off stay square; the others keep
+    /// the rounded clip's radii. Scale factor 2: radii are physical.
+    #[test]
+    fn test_rounded_clip_cut_by_outer_clip() {
+        use crate::style::Overflow;
+        let mut ctx = Context::new();
+        ctx.scale_factor = 2.0;
+        let outer = ctx.create_node();
+        crate::Style::new()
+            .width(Size::Fixed(400))
+            .height(Size::Fixed(10))
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, outer);
+        let track = progress_track(&mut ctx, crate::Style::new());
+        outer.append(&mut ctx, track);
+        ctx.root_attach(outer);
+        let fill = fill_quad(&collect_quads(&mut ctx, 800, 200));
+        assert_eq!(fill.clip_rect, [0.0, 0.0, 600.0, 20.0]);
+        assert_eq!(unpack_clip_radii(&fill), [14.0, 14.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_css_corner_radii() {
+        // A round start on a 4 px wide box spans its whole width.
+        assert_eq!(
+            css_corner_radii([7.0, 0.0, 0.0, 7.0], 4.0, 14.0),
+            [4.0, 0.0, 0.0, 4.0]
+        );
+        // A huge radius makes a capsule.
+        assert_eq!(
+            css_corner_radii([9999.0; 4], 300.0, 14.0).map(|r| (r * 1e3).round()),
+            [7000.0; 4]
+        );
+        // Radii that fit are left alone.
+        assert_eq!(
+            css_corner_radii([3.0, 0.0, 5.0, 1.0], 20.0, 20.0),
+            [3.0, 0.0, 5.0, 1.0]
+        );
     }
 
     #[test]

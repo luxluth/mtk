@@ -31,6 +31,12 @@ pub struct ImmediateData {
     pub transform: [f32; 4],
     pub translate: [f32; 2],
     pub _pad1: [f32; 2],
+    /// The clip rectangle (x, y, w, h, physical screen pixels) when it has
+    /// round corners; the scissor already clips to its box.
+    pub clip_rect: [f32; 4],
+    /// The clip's corner radii (tl, tr, br, bl, physical pixels); all zero
+    /// for a square clip.
+    pub clip_radii: [f32; 4],
 }
 
 impl ImmediateData {
@@ -43,7 +49,7 @@ impl ImmediateData {
 }
 
 // The WGSL struct rounds up to a multiple of 16 bytes: keep the layouts equal.
-const _: () = assert!(std::mem::size_of::<ImmediateData>() == 192);
+const _: () = assert!(std::mem::size_of::<ImmediateData>() == 224);
 
 /// GPU Render Pipelines and associated Bind Group Layouts.
 pub struct Pipelines {
@@ -371,5 +377,164 @@ mod tests {
         let _pipelines = Pipelines::new(&device, &config);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
+    }
+
+    /// Draws `quads` with the solid pipeline into a transparent `w`×`h`
+    /// target and reads back each pixel's alpha (0..=255), row by row.
+    /// `None` without a GPU.
+    fn render_solid_alpha(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<u8>> {
+        use wgpu::util::DeviceExt;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::IMMEDIATES,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: w,
+            height: h,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let pipelines = Pipelines::new(&device, &config);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(quads),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&pipelines.solid);
+            pass.set_bind_group(0, &pipelines.dummy_solid_bind_group, &[]);
+            pass.set_immediates(
+                0,
+                bytemuck::bytes_of(&SolidPushConstants {
+                    screen_size: [w as f32, h as f32],
+                }),
+            );
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..6, 0..quads.len() as u32);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = readback.slice(..).get_mapped_range().ok()?;
+        let mut alpha = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row = &data[(y * bytes_per_row) as usize..];
+            alpha.extend((0..w).map(|x| row[(x * 4 + 3) as usize]));
+        }
+        Some(alpha)
+    }
+
+    fn white_box(pos: [f32; 2], size: [f32; 2], radii: [f32; 4], clip: [f32; 4]) -> QuadInstance {
+        QuadInstance::solid(
+            pos,
+            size,
+            [1.0; 4],
+            radii,
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            clip,
+        )
+    }
+
+    /// A rounded `overflow: hidden` clip cuts a square fill to its shape, and
+    /// a single rounded corner may span the whole side (CSS radius scaling).
+    #[test]
+    fn test_solid_shader_rounded_clip_and_css_radii() {
+        const W: u32 = 320;
+        const H: u32 = 20;
+        let unclipped = [-1.0; 4];
+        // Fill near the end of a 300×14 capsule track: square ends.
+        let mut fill = white_box([0.0, 0.0], [299.0, 14.0], [0.0; 4], [0.0, 0.0, 300.0, 14.0]);
+        let packed = super::super::pack_clip_radii([7.0; 4]);
+        fill.effects[1] = packed[0];
+        fill.effects[2] = packed[1];
+        // A 4×14 box rounded on its left only, at x = 310. (Interior samples
+        // stay a pixel in from the boxes' own anti-aliased edges.)
+        let half_pill = white_box([310.0, 0.0], [4.0, 14.0], [7.0, 0.0, 0.0, 7.0], unclipped);
+        let Some(alpha) = render_solid_alpha(&[fill, half_pill], W, H) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let at = |x: u32, y: u32| alpha[(y * W + x) as usize];
+
+        // The fill follows the track's round start...
+        assert_eq!(at(0, 0), 0, "fill pokes out of the round start");
+        assert_eq!(at(1, 7), 255);
+        assert_eq!(at(150, 1), 255);
+        // ...and its square end stays inside the round end.
+        assert_eq!(at(298, 1), 0, "fill pokes out of the round end");
+        assert_eq!(at(297, 7), 255);
+
+        // Left radius 7 on a 4 px wide box scales to 4: the curve spans the
+        // whole width (clamping to half the width would leave a 2 px corner).
+        assert!(at(310, 1) < 100, "corner too small: {}", at(310, 1));
+        assert_eq!(at(311, 7), 255);
+        assert_eq!(at(312, 1), 255, "square right corner");
     }
 }

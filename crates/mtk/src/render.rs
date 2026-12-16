@@ -45,6 +45,12 @@ impl<'a> RenderCommand<'a> {
         self.cmd.has_clip
     }
 
+    /// The innermost `overflow: hidden`/`scroll` ancestor `clip` comes from,
+    /// if any: its rounded corners round the clip too.
+    pub fn clip_node(&self) -> Option<Node> {
+        self.cmd.clip_node.map(Node)
+    }
+
     /// Maps the node's layout-space box (`computed`) to where it is drawn, in
     /// logical pixels: its own and its ancestors' transforms.
     pub fn transform(&self) -> crate::layout::Affine {

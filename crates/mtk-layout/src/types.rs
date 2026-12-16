@@ -995,6 +995,10 @@ pub struct RenderCommand {
     pub clip: Rect,
     pub z_index: i32,
     pub has_clip: bool,
+    /// The innermost `overflow: hidden`/`scroll` ancestor that `clip` comes
+    /// from (`None` when it is the viewport): its rounded corners, if any,
+    /// round the clip too.
+    pub clip_node: Option<NodeId>,
     /// Layout space to screen space for this node (its own and its ancestors'
     /// transforms); `computed` stays in layout space.
     pub transform: crate::Affine,

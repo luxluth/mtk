@@ -43,6 +43,8 @@ struct VertexOutput {
     @location(7) @interpolate(flat) fragShadowOffset: vec4<f32>,
     // x: inset, y: one screen pixel in local units (anti-aliasing width), w: alpha.
     @location(8) @interpolate(flat) fragShadowParams: vec4<f32>,
+    // x: vibrancy; y, z: the clip's corner radii, packed (see clipRadii);
+    // w: background clip.
     @location(9) @interpolate(flat) fragEffects: vec4<f32>,
     @location(10) @interpolate(flat) fragClipRect: vec4<f32>,
     @location(11) @interpolate(flat) fragGradientColor: vec4<f32>,
@@ -122,11 +124,31 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
-fn sdRoundedBox(p: vec2<f32>, b: vec2<f32>, r: vec4<f32>) -> f32 {
-    let rad = select(vec2<f32>(r.x, r.w), vec2<f32>(r.y, r.z), p.x > 0.0);
-    let radius = min(select(rad.x, rad.y, p.y > 0.0), min(b.x, b.y));
-    let q = abs(p) - b + vec2<f32>(radius, radius);
-    return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0, 0.0))) - radius;
+// Signed distance to a box of half-size `b` with corner radii `r_in` (tl, tr,
+// br, bl). Radii shrink the CSS way: when two adjacent ones add up to more
+// than their side, all four scale by the same factor, so one corner may span
+// the whole side when its neighbour is square.
+fn sdRoundedBox(p: vec2<f32>, b: vec2<f32>, r_in: vec4<f32>) -> f32 {
+    let size = 2.0 * b;
+    // Sums along the top, bottom, left and right sides.
+    let sums = vec4<f32>(r_in.x + r_in.y, r_in.w + r_in.z, r_in.x + r_in.w, r_in.y + r_in.z);
+    let ratios = vec4<f32>(size.x, size.x, size.y, size.y) / max(sums, vec4<f32>(1e-6));
+    let f = clamp(min(min(ratios.x, ratios.y), min(ratios.z, ratios.w)), 0.0, 1.0);
+    let r = max(r_in, vec4<f32>(0.0)) * f;
+
+    let q = abs(p) - b;
+    var d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
+    // Past a corner's centre on both axes, the corner's circle is the edge.
+    // The scaled radii keep those four regions apart.
+    let v_tl = vec2<f32>(-b.x + r.x - p.x, -b.y + r.x - p.y);
+    let v_tr = vec2<f32>(p.x - (b.x - r.y), -b.y + r.y - p.y);
+    let v_br = vec2<f32>(p.x - (b.x - r.z), p.y - (b.y - r.z));
+    let v_bl = vec2<f32>(-b.x + r.w - p.x, p.y - (b.y - r.w));
+    d = select(d, length(v_tl) - r.x, all(v_tl > vec2<f32>(0.0)));
+    d = select(d, length(v_tr) - r.y, all(v_tr > vec2<f32>(0.0)));
+    d = select(d, length(v_br) - r.z, all(v_br > vec2<f32>(0.0)));
+    d = select(d, length(v_bl) - r.w, all(v_bl > vec2<f32>(0.0)));
+    return d;
 }
 
 // ---------------------------------------------------------------------------
@@ -187,8 +209,19 @@ fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32,
     return clamp(1.0 - smoothstep(-aa, aa, sdRoundedBox(p, half, r)), 0.0, 1.0);
 }
 
+// Clip radii (tl, tr, br, bl, physical pixels), two per float in quarter
+// pixels: see `pack_clip_radii`.
+fn clipRadii(packed: vec2<f32>) -> vec4<f32> {
+    let a = u32(packed.x);
+    let b = u32(packed.y);
+    return vec4<f32>(
+        f32(a & 4095u), f32(a >> 12u), f32(b & 4095u), f32(b >> 12u)
+    ) * 0.25;
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    var clip_alpha = 1.0;
     if in.fragClipRect.z > 0.0 && in.fragClipRect.w > 0.0 {
         if in.clip_position.x < in.fragClipRect.x ||
             in.clip_position.x > in.fragClipRect.x + in.fragClipRect.z ||
@@ -196,8 +229,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             in.clip_position.y > in.fragClipRect.y + in.fragClipRect.w {
             discard;
         }
+        // A rounded clip (overflow: hidden on a rounded box), in screen
+        // pixels, anti-aliased like the box's own edge.
+        if in.fragEffects.y > 0.0 || in.fragEffects.z > 0.0 {
+            let half = in.fragClipRect.zw * 0.5;
+            let d = sdRoundedBox(
+                in.clip_position.xy - (in.fragClipRect.xy + half),
+                half,
+                clipRadii(in.fragEffects.yz)
+            );
+            clip_alpha = clamp(0.5 - d, 0.0, 1.0);
+            if clip_alpha <= 0.0 {
+                discard;
+            }
+        }
     }
+    var color = shade(in);
+    color.a = color.a * clip_alpha;
+    return color;
+}
 
+fn shade(in: VertexOutput) -> vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
     // Edge softness: 0.75 screen pixels, in the box's own units.
@@ -265,7 +317,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let outer_alpha = clamp(1.0 - smoothstep(-aa, aa, dist), 0.0, 1.0);
 
     let vibrancy = in.fragEffects.x;
-    let vibrancy_darkness = in.fragEffects.y;
 
     // Frosted Glass Vibrancy sampling
     if vibrancy > 0.0 {
@@ -274,8 +325,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
         let luma = dot(bg_sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         let vibrant_rgb = mix(vec3<f32>(luma), bg_sample.rgb, 1.0 + vibrancy * 0.75);
-        let dark_rgb = mix(vibrant_rgb, vibrant_rgb * (1.0 - vibrancy_darkness), vibrancy);
-        let tinted_rgb = mix(dark_rgb, base_color.rgb, base_color.a);
+        let tinted_rgb = mix(vibrant_rgb, base_color.rgb, base_color.a);
 
         base_color = vec4<f32>(tinted_rgb, 1.0);
     }

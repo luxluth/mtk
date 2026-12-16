@@ -403,6 +403,7 @@ mod tests {
             clip: clip_rect,
             z_index,
             has_clip,
+            clip_node: None,
             transform: crate::Affine::IDENTITY,
         }
     }

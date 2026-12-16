@@ -13,8 +13,8 @@ pub struct QuadInstance {
     pub shadow_color: [f32; 4],
     pub shadow_offset: [f32; 4], // offset_x, offset_y, blur_radius, spread_radius
     pub shadow_params: [f32; 4], // inset (1.0 or 0.0), translate_x, translate_y, alpha
-    pub effects: [f32; 4],       // vibrancy, vibrancy_darkness, passes, _pad
-    pub clip_rect: [f32; 4],     // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
+    pub effects: [f32; 4], // vibrancy, clip radii tl/tr and br/bl (packed, see pack_clip_radii), background clip
+    pub clip_rect: [f32; 4], // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
     pub gradient_color: [f32; 4], // stop 1 color
     pub gradient_color2: [f32; 4], // stop 2 color
     pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial), angle/center_x, center_y, radius
