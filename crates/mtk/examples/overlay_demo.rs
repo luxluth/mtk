@@ -1,3 +1,6 @@
+//! Floating overlays: an anchored flyout that escapes a clipping container, and a
+//! right-click context menu with nested sub-menus.
+
 use mtk::BoxShadow;
 use mtk::clr;
 use mtk::colors::Color;
@@ -5,9 +8,26 @@ use mtk::rgb;
 use mtk::rgba;
 use mtk::style::{AlignItems, Edges, JustifyContent, Overflow, Size, Style, TextStyle};
 use mtk::text_property::FontWeight;
-use mtk::ui::widgets::{button, column, row, text};
-use mtk::ui::{MouseEventContext, OverlayPlacement, ViewEventExt, ViewOverlayExt, ViewStyleExt};
+use mtk::ui::widgets::{button, column, divider, row, spacer, text};
+use mtk::ui::{
+    MouseEventContext, OverlayPlacement, View, ViewEventExt, ViewOverlayExt, ViewStyleExt,
+};
 use mtk::windowing::{Window, WindowAttributes};
+
+// Palette: warm neutrals with a single indigo accent.
+const PAGE: Color = rgb!(245, 244, 241);
+const SURFACE: Color = clr!(white);
+const STAGE: Color = rgb!(250, 250, 249);
+const LINE: Color = rgb!(231, 229, 228);
+const INK: Color = rgb!(28, 25, 23);
+const MUTED: Color = rgb!(120, 113, 108);
+const FAINT: Color = rgb!(168, 162, 158);
+const HOVER: Color = rgb!(245, 245, 244);
+const ACCENT: Color = rgb!(79, 70, 229);
+const ACCENT_TINT: Color = rgb!(238, 242, 255);
+const DANGER: Color = rgb!(220, 38, 38);
+const DANGER_TINT: Color = rgb!(254, 242, 242);
+const MONO: &str = "JetBrains Mono, Maple Mono NF, monospace";
 
 #[derive(Clone, Debug)]
 struct AppState {
@@ -26,48 +46,231 @@ enum AppMsg {
     SelectOption(String),
 }
 
-fn heading(label: &'static str, size: f32) -> impl mtk::ui::View<AppState, Message = AppMsg> {
-    text::<_, AppMsg>(label).style(
+fn label(
+    content: impl ToString,
+    size: f32,
+    weight: FontWeight,
+    color: Color,
+) -> impl View<AppState, Message = AppMsg> {
+    text::<_, AppMsg>(content).style(
         Style::new().set_text_style(
             TextStyle::new()
                 .font_size(size)
-                .font_weight(FontWeight::BOLD)
-                .color(rgb!(15, 23, 42)),
+                .font_weight(weight)
+                .color(color),
         ),
     )
 }
 
-fn sub_heading(label: &'static str) -> impl mtk::ui::View<AppState, Message = AppMsg> {
-    text::<_, AppMsg>(label).style(
-        Style::new().set_text_style(
-            TextStyle::new()
-                .font_size(15.0)
-                .font_weight(FontWeight::BOLD)
-                .color(rgb!(30, 41, 59)),
-        ),
+fn mono_tag(content: &'static str) -> impl View<AppState, Message = AppMsg> {
+    text::<_, AppMsg>(content).style(
+        Style::new()
+            .font_family(MONO)
+            .font_size(11.0)
+            .text_color(ACCENT)
+            .bg_color(ACCENT_TINT)
+            .corner_radius(5.0)
+            .padding(Edges::symmetric(7.0, 3.0)),
     )
 }
 
-fn menu_item(
-    label: &'static str,
-    action_name: &'static str,
-) -> impl mtk::ui::View<AppState, Message = AppMsg> {
-    text::<_, AppMsg>(label)
-        .style(
-            Style::new()
-                .padding(Edges::symmetric(12.0, 8.0))
-                .width(Size::Fill)
-                .corner_radius(6.0)
-                .bg_color(Color::transparent)
-                .text_color(rgb!(51, 65, 85))
-                .font_size(13.0)
-                .on_hover(|s| {
-                    s.bg_color(rgb!(239, 246, 255))
-                        .text_color(rgb!(37, 99, 235))
-                })
-                .transition_all(100.0, mtk::animation::Curve::ease_in()),
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+/// Panel shared by every menu level.
+fn menu_panel(width: u32) -> Style {
+    Style::new()
+        .width(Size::Fixed(width))
+        .padding(Edges::all(5.0))
+        .corner_radius(10.0)
+        .bg_color(SURFACE)
+        .border(1.0, LINE)
+        .unclipped(true)
+        .box_shadow(
+            BoxShadow::new(rgba!(28, 25, 23, 30))
+                .blur(24.0)
+                .offset(0.0, 10.0),
         )
-        .on_click(move |_, _| Some(AppMsg::SelectOption(action_name.to_string())))
+}
+
+fn menu_row(hover: Color) -> Style {
+    Style::new()
+        .width(Size::Fill)
+        .padding(Edges::symmetric(10.0, 7.0))
+        .corner_radius(6.0)
+        .align_items(AlignItems::Center)
+        .justify_content(JustifyContent::SpaceBetween)
+        .on_hover(move |s| s.bg_color(hover))
+}
+
+fn menu_label(content: &'static str) -> impl View<AppState, Message = AppMsg> {
+    label(content, 11.0, FontWeight::SEMI_BOLD, FAINT).style(Style::new().padding(Edges {
+        top: 6.0,
+        right: 10.0,
+        bottom: 4.0,
+        left: 10.0,
+    }))
+}
+
+fn menu_separator() -> impl View<AppState, Message = AppMsg> {
+    column((divider::<AppMsg>().background(LINE),)).style(
+        Style::new()
+            .width(Size::Fill)
+            .padding(Edges::symmetric(4.0, 4.0)),
+    )
+}
+
+/// An item that reports `action` when clicked, with an optional shortcut hint.
+fn menu_item(
+    name: &'static str,
+    shortcut: &'static str,
+    action: &'static str,
+) -> impl View<AppState, Message = AppMsg> {
+    row((
+        label(name, 13.0, FontWeight::NORMAL, INK),
+        label(shortcut, 12.0, FontWeight::NORMAL, FAINT),
+    ))
+    .style(menu_row(HOVER))
+    .on_click(move |_, _| Some(AppMsg::SelectOption(action.to_string())))
+}
+
+fn danger_item(name: &'static str, action: &'static str) -> impl View<AppState, Message = AppMsg> {
+    row((label(name, 13.0, FontWeight::NORMAL, DANGER),))
+        .style(menu_row(DANGER_TINT))
+        .on_click(move |_, _| Some(AppMsg::SelectOption(action.to_string())))
+}
+
+/// A row that opens `menu` beside it on hover.
+fn submenu_item<MenuV>(name: &'static str, menu: MenuV) -> impl View<AppState, Message = AppMsg>
+where
+    MenuV: View<AppState, Message = AppMsg>,
+{
+    row((
+        label(name, 13.0, FontWeight::NORMAL, INK),
+        label("›", 14.0, FontWeight::NORMAL, FAINT),
+    ))
+    .style(menu_row(HOVER))
+    .submenu(menu)
+    .offset(6.0)
+}
+
+fn workspace_menu() -> impl View<AppState, Message = AppMsg> {
+    column((
+        menu_label("WORKSPACE"),
+        menu_item("Profile", "Ctrl+P", "Profile"),
+        menu_item("Preferences", "Ctrl+,", "Preferences"),
+        menu_item("Keyboard Shortcuts", "Ctrl+/", "Keyboard Shortcuts"),
+        menu_separator(),
+        menu_item("Export Project…", "", "Export Project"),
+        menu_separator(),
+        danger_item("Sign Out", "Sign Out"),
+    ))
+    .style(menu_panel(232))
+}
+
+fn file_menu() -> impl View<AppState, Message = AppMsg> {
+    let export_as = column((
+        menu_item("PNG", "", "Share › Export As › PNG"),
+        menu_item("SVG", "", "Share › Export As › SVG"),
+        menu_item("PDF", "", "Share › Export As › PDF"),
+    ))
+    .style(menu_panel(150));
+
+    let share = column((
+        menu_item("Copy Link", "Ctrl+L", "Share › Copy Link"),
+        menu_item("Email…", "", "Share › Email"),
+        menu_separator(),
+        submenu_item("Export As", export_as),
+    ))
+    .style(menu_panel(190));
+
+    column((
+        menu_item("New File", "Ctrl+N", "New File"),
+        menu_item("Duplicate", "Ctrl+D", "Duplicate"),
+        menu_separator(),
+        submenu_item("Share", share),
+        menu_item("Inspect", "Ctrl+I", "Inspect"),
+        menu_separator(),
+        danger_item("Delete", "Delete"),
+    ))
+    .style(menu_panel(210))
+}
+
+// ---------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------
+
+/// A demo card: what it shows on the left, a stage to try it on the right.
+fn card<StageV>(
+    tag: &'static str,
+    title: &'static str,
+    body: &'static str,
+    stage: StageV,
+) -> impl View<AppState, Message = AppMsg>
+where
+    StageV: View<AppState, Message = AppMsg>,
+{
+    row((
+        column((
+            mono_tag(tag),
+            label(title, 16.0, FontWeight::SEMI_BOLD, INK),
+            text::<_, AppMsg>(body).style(
+                Style::new()
+                    .width(Size::Fill)
+                    .font_size(13.0)
+                    .text_color(MUTED)
+                    .text_wrap(true),
+            ),
+        ))
+        .style(Style::new().width(Size::Fixed(260)).gap(10.0)),
+        stage,
+    ))
+    .style(
+        Style::new()
+            .width(Size::Fill)
+            .padding(Edges::all(24.0))
+            .gap(28.0)
+            .corner_radius(14.0)
+            .bg_color(SURFACE)
+            .border(1.0, LINE)
+            .box_shadow(
+                BoxShadow::new(rgba!(28, 25, 23, 8))
+                    .blur(6.0)
+                    .offset(0.0, 2.0),
+            ),
+    )
+}
+
+fn stage_style() -> Style {
+    Style::new()
+        .width(Size::Fill)
+        .height(Size::Fixed(168))
+        .corner_radius(10.0)
+        .bg_color(STAGE)
+        .border(1.0, LINE)
+}
+
+fn status_chip(action: String) -> impl View<AppState, Message = AppMsg> {
+    row((
+        column((spacer::<AppMsg>(),)).style(
+            Style::new()
+                .width(Size::Fixed(7))
+                .height(Size::Fixed(7))
+                .corner_radius(4.0)
+                .bg_color(ACCENT),
+        ),
+        label(action, 12.0, FontWeight::MEDIUM, INK),
+    ))
+    .style(
+        Style::new()
+            .padding(Edges::symmetric(12.0, 7.0))
+            .gap(8.0)
+            .align_items(AlignItems::Center)
+            .corner_radius(999.0)
+            .bg_color(SURFACE)
+            .border(1.0, LINE),
+    )
 }
 
 fn main() {
@@ -75,7 +278,7 @@ fn main() {
         popover_open: false,
         context_menu_open: false,
         context_menu_pos: None,
-        last_action: "Ready. Click buttons or right-click to test overlays.".to_string(),
+        last_action: "Ready".to_string(),
     };
 
     let window = Window::with(
@@ -84,21 +287,21 @@ fn main() {
             AppMsg::TogglePopover => {
                 state.popover_open = !state.popover_open;
                 state.last_action = if state.popover_open {
-                    "Opened anchored flyout".to_string()
+                    "Opened flyout".to_string()
                 } else {
-                    "Closed anchored flyout".to_string()
+                    "Closed flyout".to_string()
                 };
             }
             AppMsg::ClosePopover => {
                 if state.popover_open {
                     state.popover_open = false;
-                    state.last_action = "Dismissed flyout via outside-click or Escape".to_string();
+                    state.last_action = "Dismissed flyout".to_string();
                 }
             }
             AppMsg::OpenContextMenu(pos) => {
                 state.context_menu_open = true;
                 state.context_menu_pos = Some(pos);
-                state.last_action = format!("Opened context menu at ({:.1}, {:.1})", pos.0, pos.1);
+                state.last_action = format!("Context menu at {:.0}, {:.0}", pos.0, pos.1);
             }
             AppMsg::CloseContextMenu => {
                 if state.context_menu_open {
@@ -107,207 +310,125 @@ fn main() {
                 }
             }
             AppMsg::SelectOption(opt) => {
-                state.last_action = format!("Selected action: {}", opt);
+                state.last_action = opt;
                 state.popover_open = false;
                 state.context_menu_open = false;
             }
         },
         |state: &AppState| {
-            // Floating flyout menu (rendered unclipped over ancestor Overflow::Hidden container)
-            let flyout_menu = column((
-                text("Floating Options Menu").style(
-                    Style::new()
-                        .padding(Edges::symmetric(12.0, 4.0))
-                        .set_text_style(
-                            TextStyle::new()
-                                .font_size(11.0)
-                                .font_weight(FontWeight::BOLD)
-                                .color(rgb!(148, 163, 184)),
-                        ),
-                ),
-                menu_item("Profile Settings", "Profile Settings"),
-                menu_item("Preferences", "Preferences"),
-                menu_item("Keyboard Shortcuts", "Keyboard Shortcuts"),
-                menu_item("Export Project", "Export Project"),
-                menu_item("Sign Out", "Sign Out"),
+            let header = row((
+                column((
+                    label("Overlays", 22.0, FontWeight::BOLD, INK),
+                    label(
+                        "Anchored flyouts, context menus and nested sub-menus",
+                        13.0,
+                        FontWeight::NORMAL,
+                        MUTED,
+                    ),
+                ))
+                .style(Style::new().gap(4.0)),
+                spacer(),
+                status_chip(state.last_action.clone()),
             ))
             .style(
                 Style::new()
-                    .width(Size::Fixed(200))
-                    .padding(Edges::all(6.0))
-                    .gap(2.0)
-                    .corner_radius(10.0)
-                    .bg_color(clr!(white))
-                    .border(1.0, rgb!(226, 232, 240))
-                    .unclipped(true)
-                    .box_shadow(
-                        BoxShadow::new(rgba!(15, 23, 42, 35))
-                            .blur(16.0)
-                            .offset(0.0, 8.0),
-                    ),
+                    .width(Size::Fill)
+                    .align_items(AlignItems::Center),
             );
 
-            // Context menu anchored to right-click cursor point
-            let context_menu = column((
-                text("Context Actions").style(
+            // The stage clips its content; the flyout still renders whole.
+            let flyout_stage = column((
+                text::<_, AppMsg>("overflow: hidden").style(
                     Style::new()
-                        .padding(Edges::symmetric(12.0, 4.0))
-                        .set_text_style(
-                            TextStyle::new()
-                                .font_size(11.0)
-                                .font_weight(FontWeight::BOLD)
-                                .color(rgb!(148, 163, 184)),
-                        ),
+                        .font_family(MONO)
+                        .font_size(11.0)
+                        .text_color(FAINT),
                 ),
-                menu_item("New File", "New File"),
-                menu_item("Duplicate Item", "Duplicate Item"),
-                menu_item("Copy Reference", "Copy Reference"),
-                menu_item("Inspect Node", "Inspect Node"),
-                menu_item("Delete", "Delete"),
-            ))
-            .style(
-                Style::new()
-                    .width(Size::Fixed(180))
-                    .padding(Edges::all(6.0))
-                    .gap(2.0)
-                    .corner_radius(10.0)
-                    .bg_color(clr!(white))
-                    .border(1.0, rgb!(226, 232, 240))
-                    .unclipped(true)
-                    .box_shadow(
-                        BoxShadow::new(rgba!(15, 23, 42, 40))
-                            .blur(18.0)
-                            .offset(0.0, 8.0),
-                    ),
-            );
-
-            // 1. Anchored flyout nested inside an Overflow::Hidden container
-            let anchored_section = column((
-                sub_heading("1. Ancestor Scissor Bypass (Overflow::Hidden)"),
-                text("The red-bordered box has Overflow::Hidden and height=140px. The 210px flyout renders unclipped beyond the container boundaries:")
-                    .style(Style::new().width(Size::Fill).font_size(12.0).text_wrap(true).text_color(rgb!(100, 116, 139))),
-                // Constrained box with Overflow::Hidden
-                column((
-                    text("Container (height: 140px, Overflow::Hidden)").style(
-                        Style::new()
-                            .font_size(11.0)
-                            .text_color(rgb!(220, 38, 38)),
-                    ),
-                    button(if state.popover_open { "Close Flyout" } else { "Open Flyout (.overlay)" })
-                        .on_click(AppMsg::TogglePopover)
-                        .overlay(flyout_menu)
-                        .is_open(state.popover_open)
-                        .placement(OverlayPlacement::BottomStart)
-                        .offset(6.0)
-                        .on_dismiss(|| AppMsg::ClosePopover),
-                ))
-                .style(
-                    Style::new()
-                        .width(Size::Fixed(400))
-                        .height(Size::Fixed(140))
-                        .overflow(Overflow::Hidden)
-                        .padding(Edges::all(16.0))
-                        .gap(12.0)
-                        .corner_radius(8.0)
-                        .border(1.5, rgb!(239, 68, 68))
-                        .bg_color(clr!(white))
-                        .box_shadow(
-                            BoxShadow::new(rgba!(0, 0, 0, 15))
-                                .blur(8.0)
-                                .offset(0.0, 2.0),
-                        ),
-                ),
-            ))
-            .style(Style::new().gap(8.0));
-
-            // 2. Interactive canvas for right-click context menu
-            let context_section = column((
-                sub_heading("2. Cursor-Anchored Context Menu (.context_menu)"),
-                text("Right-click anywhere inside the card below. The menu opens at cursor coordinates and auto-flips near window boundaries:")
-                    .style(Style::new().width(Size::Fill).font_size(12.0).text_wrap(true).text_color(rgb!(100, 116, 139))),
-                column((
-                    text("Right-click anywhere in this card").style(
-                        Style::new()
-                            .font_size(13.0)
-                            .text_color(rgb!(71, 85, 105)),
-                    ),
-                ))
-                .style(
-                    Style::new()
-                        .width(Size::Fixed(400))
-                        .height(Size::Fixed(140))
-                        .corner_radius(8.0)
-                        .border(1.5, rgb!(59, 130, 246))
-                        .bg_color(clr!(white))
-                        .padding(Edges::all(16.0))
-                        .align_items(AlignItems::Center)
-                        .justify_content(JustifyContent::Center)
-                        .box_shadow(
-                            BoxShadow::new(rgba!(0, 0, 0, 15))
-                                .blur(8.0)
-                                .offset(0.0, 2.0),
-                        ),
-                )
-                .on_right_click(|_state, mouse: MouseEventContext| {
-                    Some(AppMsg::OpenContextMenu(mouse.pos()))
+                button(if state.popover_open {
+                    "Options  ▴"
+                } else {
+                    "Options  ▾"
                 })
-                .context_menu(
-                    state.context_menu_open,
-                    state.context_menu_pos,
-                    context_menu,
+                .style(
+                    Style::new()
+                        .padding(Edges::symmetric(14.0, 8.0))
+                        .corner_radius(8.0)
+                        .bg_color(SURFACE)
+                        .border(1.0, LINE)
+                        .on_hover(|s| s.bg_color(HOVER))
+                        .set_text_style(
+                            TextStyle::new()
+                                .font_size(13.0)
+                                .font_weight(FontWeight::MEDIUM)
+                                .color(INK),
+                        ),
                 )
-                .on_dismiss(|| AppMsg::CloseContextMenu),
-            ))
-            .style(Style::new().gap(8.0));
-
-            // Status pill
-            let status_bar = row((
-                text("Status:").style(
-                    Style::new().set_text_style(
-                        TextStyle::new()
-                            .font_size(12.0)
-                            .font_weight(FontWeight::BOLD)
-                            .color(rgb!(37, 99, 235)),
-                    ),
-                ),
-                text(&state.last_action)
-                    .style(Style::new().font_size(12.0).text_color(rgb!(30, 41, 59))),
+                .on_click(AppMsg::TogglePopover)
+                .overlay(workspace_menu())
+                .is_open(state.popover_open)
+                .placement(OverlayPlacement::BottomStart)
+                .offset(6.0)
+                .on_dismiss(|| AppMsg::ClosePopover),
             ))
             .style(
-                Style::new()
-                    .padding(Edges::symmetric(16.0, 10.0))
-                    .corner_radius(8.0)
-                    .bg_color(clr!(white))
-                    .border(1.0, rgb!(226, 232, 240))
-                    .gap(8.0)
-                    .align_items(AlignItems::Center)
-                    .box_shadow(
-                        BoxShadow::new(rgba!(0, 0, 0, 10))
-                            .blur(4.0)
-                            .offset(0.0, 1.0),
-                    ),
+                stage_style()
+                    .overflow(Overflow::Hidden)
+                    .padding(Edges::all(16.0))
+                    .gap(14.0),
             );
 
-            // Root layout container
+            let context_stage = column((
+                label("Right-click anywhere here", 13.0, FontWeight::MEDIUM, MUTED),
+                label(
+                    "Hover Share to open its sub-menu",
+                    12.0,
+                    FontWeight::NORMAL,
+                    FAINT,
+                ),
+            ))
+            .style(
+                stage_style()
+                    .gap(4.0)
+                    .align_items(AlignItems::Center)
+                    .justify_content(JustifyContent::Center),
+            )
+            .on_right_click(|_state, mouse: MouseEventContext| {
+                Some(AppMsg::OpenContextMenu(mouse.pos()))
+            })
+            .context_menu(state.context_menu_open, state.context_menu_pos, file_menu())
+            .on_dismiss(|| AppMsg::CloseContextMenu);
+
             column((
-                heading("MTK Floating Overlays & Anchored Flyouts Demo", 20.0),
-                row((anchored_section, context_section)).style(Style::new().gap(24.0)),
-                status_bar,
+                header,
+                card(
+                    ".overlay()",
+                    "Anchored flyout",
+                    "The stage clips its children, yet the menu opens in full: \
+                     flyouts escape ancestor clipping and flip near window edges.",
+                    flyout_stage,
+                ),
+                card(
+                    ".context_menu()  .submenu()",
+                    "Context menu",
+                    "Opens at the cursor. Rows with a chevron open a nested menu \
+                     on hover, and the whole tree closes together.",
+                    context_stage,
+                ),
             ))
             .style(
                 Style::new()
                     .width(Size::Percent(1.0))
                     .height(Size::Percent(1.0))
-                    .bg_color(rgb!(248, 250, 252))
+                    .bg_color(PAGE)
                     .padding(Edges::all(32.0))
-                    .gap(24.0),
+                    .gap(20.0),
             )
         },
     );
 
     let attrs = WindowAttributes::new()
-        .with_title("MTK Floating Overlays & Context Menu Demo")
-        .with_size((900, 520).into());
+        .with_title("Overlays")
+        .with_size((960, 640).into());
 
     window.present_with(attrs);
 }
