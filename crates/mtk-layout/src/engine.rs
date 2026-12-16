@@ -1400,6 +1400,50 @@ mod tests {
     }
 
     #[test]
+    fn test_pick_puts_scroll_content_above_its_container() {
+        // A scroll container draws its scrollbar after its children; that
+        // must not make the whole container the topmost hit.
+        let mut engine = LayoutEngine::new();
+        let page = engine.create_node();
+        let list = engine.create_node();
+        let filler = engine.create_node();
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(400);
+        c.height = Size::Fixed(300);
+        c.overflow = Overflow::Scroll;
+        c.flex_direction = FlexDirection::Column;
+        engine.set_constraints(page, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(200);
+        c.height = Size::Fixed(100);
+        c.overflow = Overflow::Scroll;
+        engine.set_constraints(list, c);
+        let row = engine.create_node();
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(200);
+        c.height = Size::Fixed(500);
+        engine.set_constraints(row, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(200);
+        c.height = Size::Fixed(900);
+        engine.set_constraints(filler, c);
+        engine.append(list, row);
+        engine.append(page, list);
+        engine.append(page, filler);
+        engine.root_attach(page);
+        engine.compute_layout(400.0, 300.0, dummy_measure);
+        engine.build_render_list(Rect::new(0.0, 0.0, 400.0, 300.0));
+        assert!(
+            engine
+                .render_list
+                .iter()
+                .any(|c| c.kind == RenderCommandKind::ScrollbarV)
+        );
+
+        assert_eq!(engine.pick(50.0, 50.0), &[row, list, page]);
+    }
+
+    #[test]
     fn test_engine_pick_quadtree() {
         let mut engine = LayoutEngine::new();
         let root = engine.create_node();

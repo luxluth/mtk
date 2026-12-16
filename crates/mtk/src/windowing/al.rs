@@ -97,6 +97,10 @@ where
     scroll_tracker_sources: HashMap<Node, ScrollSource>,
     touch_scroll_states: HashMap<Node, TouchScrollState>,
     drag_scroll_node: Option<(Node, f32, f32)>,
+    /// The container the current touchpad gesture scrolls: the first one it
+    /// moved. The gesture keeps to it until it ends, so running a list into
+    /// its end does not start scrolling the page around it.
+    touch_scroll_latch: Option<(Node, Instant)>,
     drag_scroll_x_node: Option<(Node, f32, f32)>,
     touch_content_drag: Option<TouchContentDrag>,
 
@@ -309,6 +313,7 @@ where
             scroll_tracker_sources: HashMap::new(),
             touch_scroll_states: HashMap::new(),
             drag_scroll_node: None,
+            touch_scroll_latch: None,
             drag_scroll_x_node: None,
             touch_content_drag: None,
             debug_tx: None,
@@ -1032,7 +1037,26 @@ where
                     self.touch_scroll_states
                         .retain(|_, s| s.last_move_time.elapsed().as_millis() < 600);
 
-                    for node in hit_nodes.iter() {
+                    use winit::event::TouchPhase;
+                    if !is_touchpad
+                        || phase == TouchPhase::Started
+                        || self
+                            .touch_scroll_latch
+                            .is_some_and(|(_, at)| at.elapsed().as_millis() >= 600)
+                    {
+                        self.touch_scroll_latch = None;
+                    }
+                    let latched = self.touch_scroll_latch.map(|(n, _)| n);
+                    let latched_only;
+                    let targets: &[Node] = match latched {
+                        Some(n) => {
+                            latched_only = [n];
+                            &latched_only
+                        }
+                        None => hit_nodes,
+                    };
+
+                    for node in targets.iter() {
                         let constraints = node.get_constraints(&self.context).unwrap_or_default();
                         let is_scrollable_y = constraints.overflow == crate::Overflow::Scroll
                             || constraints.overflow == crate::Overflow::Auto;
@@ -1334,11 +1358,24 @@ where
                             }
 
                             if scrolled {
+                                if is_touchpad
+                                    && matches!(phase, TouchPhase::Started | TouchPhase::Moved)
+                                {
+                                    self.touch_scroll_latch = Some((*node, Instant::now()));
+                                }
                                 if let Some(window) = &self.window {
                                     window.request_redraw();
                                 }
                                 break;
                             }
+                        }
+                    }
+
+                    if is_touchpad {
+                        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                            self.touch_scroll_latch = None;
+                        } else if let Some((_, at)) = &mut self.touch_scroll_latch {
+                            *at = Instant::now();
                         }
                     }
 
@@ -2339,6 +2376,93 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         window.process_pending_messages();
         assert_eq!(window.state, 777);
+    }
+
+    #[test]
+    fn test_trackpad_gesture_stays_on_inner_scroller() {
+        use crate::style::{Overflow, Size, Style};
+        use crate::ui::ViewStyleExt;
+        use crate::ui::widgets::{column, text};
+        use winit::event::TouchPhase;
+
+        // A scrolling page holding a scrolling list, like the gallery's
+        // virtual list page.
+        let mut window = Window::with(
+            0,
+            |state: &mut i32, msg: i32| *state += msg,
+            |_state: &i32| {
+                column((
+                    column((
+                        text("Item 1").style(Style::new().height(Size::Fixed(200))),
+                        text("Item 2").style(Style::new().height(Size::Fixed(200))),
+                    ))
+                    .style(
+                        Style::new()
+                            .width(Size::Fixed(300))
+                            .height(Size::Fixed(100))
+                            .overflow(Overflow::Scroll),
+                    ),
+                    text("Below").style(Style::new().height(Size::Fixed(900))),
+                ))
+                .style(
+                    Style::new()
+                        .width(Size::Fixed(400))
+                        .height(Size::Fixed(400))
+                        .overflow(Overflow::Scroll),
+                )
+            },
+        );
+        window.context.compute_layout(800.0, 600.0);
+        window.context.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        });
+        let hit_nodes = window.context.pick(50.0, 50.0).to_vec();
+        let scrollers: Vec<Node> = hit_nodes
+            .iter()
+            .copied()
+            .filter(|n| {
+                n.get_constraints(&window.context).map(|c| c.overflow) == Some(Overflow::Scroll)
+            })
+            .collect();
+        let (list, page) = (scrollers[0], scrollers[1]);
+        macro_rules! scroll_y {
+            ($n:expr) => {
+                $n.get_constraints(&window.context).unwrap().scroll.y
+            };
+        }
+        macro_rules! swipe {
+            ($phase:expr, $delta_y:expr) => {
+                window.dispatch_and_rebuild(Event::MouseWheel {
+                    delta_x: 0.0,
+                    delta_y: $delta_y,
+                    is_touchpad: true,
+                    phase: $phase,
+                    hit_nodes: hit_nodes.clone(),
+                })
+            };
+        }
+
+        // One gesture that runs the list into its end (300 px of travel)
+        // and keeps going: the page must not move.
+        swipe!(TouchPhase::Started, 0.0);
+        for _ in 0..12 {
+            swipe!(TouchPhase::Moved, -40.0);
+        }
+        assert_eq!(scroll_y!(list), 300.0, "the list reached its end");
+        assert_eq!(scroll_y!(page), 0.0, "the page moved mid-gesture");
+        swipe!(TouchPhase::Ended, 0.0);
+        for _ in 0..60 {
+            window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+        }
+        assert_eq!(scroll_y!(page), 0.0, "the page moved after the gesture");
+
+        // A new gesture starting with the list at its end scrolls the page.
+        swipe!(TouchPhase::Started, 0.0);
+        swipe!(TouchPhase::Moved, -40.0);
+        assert!(scroll_y!(page) > 0.0, "a new gesture should reach the page");
     }
 
     #[test]

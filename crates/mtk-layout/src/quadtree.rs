@@ -1,5 +1,5 @@
 use crate::sparse_set::NodeId;
-use crate::types::{Rect, RenderCommand};
+use crate::types::{Rect, RenderCommand, RenderCommandKind};
 
 const MAX_DEPTH: usize = 6;
 const MAX_ITEMS_PER_NODE: usize = 16;
@@ -79,6 +79,16 @@ impl Quadtree {
         let mut max_y = viewport.y + viewport.h;
 
         for (order, cmd) in render_list.iter().enumerate() {
+            // A scrollbar is drawn after its container's children with the
+            // container's bounds: picking it would put the container above
+            // everything inside it. The container is picked through its own
+            // box; scrollbar hits are worked out from its geometry.
+            if matches!(
+                cmd.kind,
+                RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH
+            ) {
+                continue;
+            }
             let (bx, by, bw, bh) = if cmd.has_clip {
                 let x1 = cmd.computed.x.max(cmd.clip.x);
                 let y1 = cmd.computed.y.max(cmd.clip.y);
@@ -362,7 +372,7 @@ impl Quadtree {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Computed, RenderCommandKind};
+    use crate::types::Computed;
 
     fn make_cmd(
         node: u32,
