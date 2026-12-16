@@ -29,7 +29,9 @@ pub use crate::colors::{
 };
 pub use crate::command::{Command, IntoCommand};
 pub use crate::debugger::{LayoutSnapshot, NodeDebugInfo, SourceLocation};
-pub use crate::effects::{BackgroundClip, Border, BoxShadow, Effects, Radius};
+pub use crate::effects::{
+    BackgroundClip, Border, BoxShadow, Effects, Radius, Transform, TransformParts,
+};
 pub use crate::image::{ImageCache, ImageData, ObjectFit, SvgData, SvgStyle};
 pub use crate::layer::*;
 pub use crate::layout::{LayoutEngine, NodeId};

@@ -409,7 +409,7 @@ fn apply_overlay_motion_step(
 
     node.update_effects(ctx, |eff| {
         eff.opacity = opacity.clamp(0.0, 1.0);
-        eff.scale = scale;
+        eff.transform.scale = [scale; 2];
     });
 }
 

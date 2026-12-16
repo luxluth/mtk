@@ -18,6 +18,12 @@ pub struct TextInstance {
     pub uv_pos: [f32; 2],
     pub uv_size: [f32; 2],
     pub color: [f32; 4],
+    /// Glyph space to screen: linear part (a, b, c, d) and translation.
+    /// Identity for text drawn untransformed (or only moved), whose glyphs
+    /// are placed on whole screen pixels directly.
+    pub transform: [f32; 4],
+    pub translate: [f32; 2],
+    pub _pad: [f32; 2],
 }
 
 /// Position and color of a text decoration line (underline or strikethrough).
@@ -36,6 +42,9 @@ pub struct RenderTextData {
     pub caret: Option<[f32; 4]>,
     pub style: TextStyle,
     pub alpha: f32,
+    /// Layout space to screen (logical pixels) for the rectangles above,
+    /// which are in layout space.
+    pub transform: crate::layout::Affine,
 }
 
 /// Manages glyph instance generation, text decorations (carets, selections, underlines),
@@ -189,11 +198,25 @@ impl TextBatch {
                     computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
 
                 let NodeRenderState {
-                    origin,
-                    scale: total_scale,
                     alpha,
                     clip_text: text_effects,
                 } = node_render_state(context, node);
+
+                // Text that is only moved stays on the pixel grid: the move is
+                // folded into its origin before snapping. Any other transform
+                // is applied on the GPU to glyphs placed in layout space.
+                let world = cmd.transform().scaled_space(scale_factor);
+                let moved_only = world.is_translation();
+                let (shift_x, shift_y, instance_transform, instance_translate) = if moved_only {
+                    (world.e, world.f, [1.0, 0.0, 0.0, 1.0], [0.0, 0.0])
+                } else {
+                    (
+                        0.0,
+                        0.0,
+                        [world.a, world.b, world.c, world.d],
+                        [world.e, world.f],
+                    )
+                };
 
                 // Glyph bitmaps are sampled with linear filtering, so they are
                 // only sharp when their quads sit on whole pixels. The origin is
@@ -201,8 +224,8 @@ impl TextBatch {
                 // are rasterised for their phase and placed on whole pixels
                 // from that column (at most a quarter pixel off their exact
                 // position). Baselines are rounded at placement below.
-                let base_x = text_x * scale_factor;
-                let base_y = text_y * scale_factor;
+                let base_x = text_x * scale_factor + shift_x;
+                let base_y = text_y * scale_factor + shift_y;
                 let base_quarters = (base_x * 4.0).round();
                 let phase = (base_quarters as i64).rem_euclid(4) as u8;
                 let pixel_x = (base_quarters - phase as f32) * 0.25;
@@ -257,27 +280,26 @@ impl TextBatch {
                     &entry.glyphs
                 };
 
-                // Scaled text (an animation in flight) moves smoothly instead:
-                // its glyphs are resampled anyway.
-                let on_pixel_grid = (total_scale - 1.0).abs() < 1e-4;
+                // Transformed text (scaled, turned) is resampled anyway: it
+                // keeps its exact baseline so it moves smoothly.
                 for g in glyphs {
                     let mut color = g.color;
                     color[3] *= alpha;
                     let baseline = base_y + g.baseline;
-                    let baseline = if on_pixel_grid {
+                    let baseline = if moved_only {
                         baseline.round()
                     } else {
                         baseline
                     };
                     text_instances.push(TextInstance {
-                        pos: [
-                            origin.0 + (pixel_x + g.x) * total_scale,
-                            origin.1 + (baseline + g.y) * total_scale,
-                        ],
-                        size: [g.w * total_scale, g.h * total_scale],
+                        pos: [pixel_x + g.x, baseline + g.y],
+                        size: [g.w, g.h],
                         uv_pos: g.uv_pos,
                         uv_size: g.uv_size,
                         color,
+                        transform: instance_transform,
+                        translate: instance_translate,
+                        _pad: [0.0; 2],
                     });
                 }
 
@@ -419,7 +441,11 @@ impl TextBatch {
                 let end = text_instances.len() as u32;
 
                 if Some(cmd.node()) == context.focused_node() {
-                    focused_caret = caret_rect;
+                    // Where the caret is drawn, for the input method's popup.
+                    focused_caret = caret_rect.map(|[x, y, w, h]| {
+                        let b = cmd.transform().bounds(crate::style::Rect { x, y, w, h });
+                        [b.x, b.y, b.w, b.h]
+                    });
                 }
 
                 text_ranges.insert(
@@ -432,6 +458,7 @@ impl TextBatch {
                         caret: caret_rect,
                         style: text_style.clone(),
                         alpha,
+                        transform: cmd.transform(),
                     },
                 );
             }
@@ -481,11 +508,6 @@ impl TextBatch {
 /// What a text node inherits from its ancestors, gathered in one walk up
 /// the tree.
 pub(crate) struct NodeRenderState<'a> {
-    /// Where the node's local origin lands on screen. Its transform is a
-    /// chain of uniform scales about points, so a local point `p` lands at
-    /// `origin + scale * p`.
-    pub origin: (f32, f32),
-    pub scale: f32,
     pub alpha: f32,
     /// The nearest `background-clip: text` box, the node included.
     pub clip_text: Option<&'a crate::effects::Effects>,
@@ -495,10 +517,7 @@ pub(crate) fn node_render_state(
     context: &crate::Context,
     node: crate::Node,
 ) -> NodeRenderState<'_> {
-    let scale_factor = context.scale_factor.max(0.1);
     let mut state = NodeRenderState {
-        origin: (0.0, 0.0),
-        scale: 1.0,
         alpha: 1.0,
         clip_text: None,
     };
@@ -506,22 +525,10 @@ pub(crate) fn node_render_state(
     while let Some(n) = curr {
         if let Some(eff) = context.effects.get(&n) {
             state.alpha *= eff.opacity;
-            state.scale *= eff.scale;
             if state.clip_text.is_none()
                 && eff.background_clip == crate::effects::BackgroundClip::Text
             {
                 state.clip_text = Some(eff);
-            }
-            let s = eff.scale;
-            if (s - 1.0).abs() > 1e-4
-                && let Some(c) = n.get_computed(context)
-            {
-                let cx = (c.x + c.w / 2.0) * scale_factor;
-                let cy = (c.y + c.h / 2.0) * scale_factor;
-                state.origin = (
-                    cx + (state.origin.0 - cx) * s,
-                    cy + (state.origin.1 - cy) * s,
-                );
             }
         }
         curr = n.parent(context);
@@ -787,7 +794,7 @@ mod tests {
         }
 
         // Scaled text keeps its exact, fractional placement.
-        card.update_effects(&mut ctx, |e| e.scale = 0.9);
+        card.update_effects(&mut ctx, |e| e.transform.scale = [0.9, 0.9]);
         let scaled = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
         assert!(scaled.iter().any(|g| g[1] != g[1].round()));
     }
@@ -828,7 +835,7 @@ mod tests {
                 card.update_constraints(c, |k| k.padding = crate::style::Edges::all(8.55).into())
             }),
             Box::new(move |c| label.set_text(c, "Different text now")),
-            Box::new(move |c| card.update_effects(c, |e| e.scale = 0.9)),
+            Box::new(move |c| card.update_effects(c, |e| e.transform.scale = [0.9, 0.9])),
             Box::new(move |c| card.update_effects(c, |e| e.opacity = 0.5)),
             Box::new(move |c| c.scale_factor = 2.0),
         ];

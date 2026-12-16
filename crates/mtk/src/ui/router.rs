@@ -142,12 +142,12 @@ fn apply_transition_step(
 
     out_node.update_effects(ctx, |eff| {
         eff.opacity = out_opacity.clamp(0.0, 1.0);
-        eff.scale = out_scale;
+        eff.transform.scale = [out_scale; 2];
     });
 
     current_node.update_effects(ctx, |eff| {
         eff.opacity = cur_opacity.clamp(0.0, 1.0);
-        eff.scale = cur_scale;
+        eff.transform.scale = [cur_scale; 2];
     });
 }
 
@@ -305,7 +305,7 @@ where
                 }
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
-                    eff.scale = 1.0;
+                    eff.transform.scale = [1.0; 2];
                 });
             }
         }
@@ -382,7 +382,7 @@ where
                 });
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
-                    eff.scale = 1.0;
+                    eff.transform.scale = [1.0; 2];
                 });
             } else {
                 ctx.request_frame();

@@ -287,7 +287,7 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
         TransitionProperty::Opacity => {
             (a.base_effects.opacity - b.base_effects.opacity).abs() > 1e-4
         }
-        TransitionProperty::Scale => (a.base_effects.scale - b.base_effects.scale).abs() > 1e-4,
+        TransitionProperty::Transform => a.base_effects.transform != b.base_effects.transform,
         TransitionProperty::Background => a.base_effects.background != b.base_effects.background,
         TransitionProperty::BorderColor => {
             a.base_effects.border.color != b.base_effects.border.color
@@ -699,7 +699,7 @@ mod tests {
             combined.base_constraints.padding,
             crate::style::LengthEdges::all(10.0)
         );
-        assert_eq!(combined.base_effects.scale, 1.2);
+        assert_eq!(combined.base_effects.transform.scale[0], 1.2);
         assert_eq!(combined.base_effects.opacity, 0.8);
         assert_eq!(
             combined.base_constraints.row_gap,
@@ -872,7 +872,7 @@ mod tests {
         // Parent active state must be suppressed (scale remains 1.0)
         assert!(!el.1.is_active);
         let parent_eff = ctx.effects.get(&parent_node).cloned().unwrap_or_default();
-        assert_eq!(parent_eff.scale, 1.0);
+        assert_eq!(parent_eff.transform.scale[0], 1.0);
 
         // Release on child button
         let _ = View::<()>::handle_event(
@@ -907,7 +907,7 @@ mod tests {
         // Parent active state MUST trigger (scale becomes 0.8)
         assert!(el.1.is_active);
         let parent_eff = ctx.effects.get(&parent_node).cloned().unwrap_or_default();
-        assert_eq!(parent_eff.scale, 0.8);
+        assert_eq!(parent_eff.transform.scale[0], 0.8);
     }
 
     #[test]
@@ -1060,7 +1060,7 @@ mod tests {
         let active = Style::new().scale(0.95);
         let merged2 = base2.merge(active);
         assert_eq!(merged2.base_effects.opacity, 0.7);
-        assert_eq!(merged2.base_effects.scale, 0.95);
+        assert_eq!(merged2.base_effects.transform.scale[0], 0.95);
     }
 
     #[test]
@@ -1081,7 +1081,7 @@ mod tests {
         // Initial state: opacity is 0.7
         let initial_effects = node.get_effects(&ctx).unwrap();
         assert_eq!(initial_effects.opacity, 0.7);
-        assert_eq!(initial_effects.scale, 1.0);
+        assert_eq!(initial_effects.transform.scale[0], 1.0);
 
         // Hover event
         let _ = View::<()>::handle_event(
@@ -1101,7 +1101,7 @@ mod tests {
         assert!(el.1.is_hovered);
         let target = styled.compute_target_style(&el.1);
         assert_eq!(target.base_effects.opacity, 1.0);
-        assert_eq!(target.base_effects.scale, 1.0);
+        assert_eq!(target.base_effects.transform.scale[0], 1.0);
 
         // Press down (Active + Hovered)
         let _ = View::<()>::handle_event(
@@ -1122,7 +1122,7 @@ mod tests {
         assert!(el.1.is_active);
         let target_active = styled.compute_target_style(&el.1);
         assert_eq!(target_active.base_effects.opacity, 1.0);
-        assert_eq!(target_active.base_effects.scale, 0.98);
+        assert_eq!(target_active.base_effects.transform.scale[0], 0.98);
 
         // Release mouse (Hovered, no longer Active)
         let _ = View::<()>::handle_event(
@@ -1143,7 +1143,7 @@ mod tests {
         assert!(!el.1.is_active);
         let target_hover_only = styled.compute_target_style(&el.1);
         assert_eq!(target_hover_only.base_effects.opacity, 1.0);
-        assert_eq!(target_hover_only.base_effects.scale, 1.0);
+        assert_eq!(target_hover_only.base_effects.transform.scale[0], 1.0);
 
         // Move cursor away (neither Hovered nor Active)
         let _ = View::<()>::handle_event(
@@ -1164,7 +1164,7 @@ mod tests {
         assert!(!el.1.is_active);
         let target_reset = styled.compute_target_style(&el.1);
         assert_eq!(target_reset.base_effects.opacity, 0.7);
-        assert_eq!(target_reset.base_effects.scale, 1.0);
+        assert_eq!(target_reset.base_effects.transform.scale[0], 1.0);
     }
 
     #[test]

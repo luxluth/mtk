@@ -89,25 +89,28 @@ impl Quadtree {
             ) {
                 continue;
             }
+            // Screen-space box: a transformed node is indexed by the box
+            // around it; `LayoutEngine::pick` tests its exact shape.
+            let shown = cmd.transform.bounds(Rect {
+                x: cmd.computed.x,
+                y: cmd.computed.y,
+                w: cmd.computed.w,
+                h: cmd.computed.h,
+            });
             let (bx, by, bw, bh) = if cmd.has_clip {
-                let x1 = cmd.computed.x.max(cmd.clip.x);
-                let y1 = cmd.computed.y.max(cmd.clip.y);
-                let x2 = (cmd.computed.x + cmd.computed.w).min(cmd.clip.x + cmd.clip.w);
-                let y2 = (cmd.computed.y + cmd.computed.h).min(cmd.clip.y + cmd.clip.h);
+                let x1 = shown.x.max(cmd.clip.x);
+                let y1 = shown.y.max(cmd.clip.y);
+                let x2 = (shown.x + shown.w).min(cmd.clip.x + cmd.clip.w);
+                let y2 = (shown.y + shown.h).min(cmd.clip.y + cmd.clip.h);
                 if x2 < x1 || y2 < y1 {
                     continue;
                 }
                 (x1, y1, x2 - x1, y2 - y1)
             } else {
-                if cmd.computed.w < 0.0 || cmd.computed.h < 0.0 {
+                if shown.w < 0.0 || shown.h < 0.0 {
                     continue;
                 }
-                (
-                    cmd.computed.x,
-                    cmd.computed.y,
-                    cmd.computed.w,
-                    cmd.computed.h,
-                )
+                (shown.x, shown.y, shown.w, shown.h)
             };
 
             min_x = min_x.min(bx);
@@ -400,6 +403,7 @@ mod tests {
             clip: clip_rect,
             z_index,
             has_clip,
+            transform: crate::Affine::IDENTITY,
         }
     }
 

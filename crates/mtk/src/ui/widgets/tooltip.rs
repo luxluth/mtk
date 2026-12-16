@@ -301,7 +301,8 @@ impl<E> TooltipElement<E> {
             TooltipAnimation::FadeAndScale => {
                 effects.opacity = self.base_effects.opacity * t_clamped;
                 let scale_factor = 0.92 + 0.08 * t_clamped;
-                effects.scale = self.base_effects.scale * scale_factor;
+                let base = self.base_effects.transform.scale;
+                effects.transform.scale = [base[0] * scale_factor, base[1] * scale_factor];
             }
         }
         self.tooltip_node.set_effects(ctx, effects);

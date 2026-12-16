@@ -79,7 +79,7 @@ fn calc_btn(
                 })
                 .bg_color(bg)
                 .scale(if is_pressed { 0.95 } else { 1.0 })
-                .animate(AnimationTarget::Scale, 100.0, Curve::ease_out())
+                .animate(AnimationTarget::Transform, 100.0, Curve::ease_out())
                 .corner_radius(12.0)
                 .on_hover(move |s| {
                     s.bg_color(rgb!(

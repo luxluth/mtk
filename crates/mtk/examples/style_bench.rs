@@ -136,7 +136,7 @@ fn main() {
             .map(|h| h.base_effects.background.clone());
         let active_scale = black_box(&interactive_style)
             .active()
-            .map(|a| a.base_effects.scale);
+            .map(|a| a.base_effects.transform.scale);
         black_box((hover_bg, active_scale));
     }
     let elapsed = start.elapsed();

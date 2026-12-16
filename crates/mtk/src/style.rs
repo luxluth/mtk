@@ -12,7 +12,9 @@ pub use mtk_layout::{
 use crate::animation::Curve;
 use crate::clr;
 use crate::colors::{Background, Color};
-pub use crate::effects::{BackgroundClip, BoxShadow, Effects, Filter, Radius};
+pub use crate::effects::{
+    BackgroundClip, BoxShadow, Effects, Filter, Radius, Transform, TransformParts,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub enum LineHeight {
@@ -92,7 +94,8 @@ pub enum TransitionProperty {
     Background,
     BorderColor,
     CornerRadius,
-    Scale,
+    /// Every part of the transform (translate, rotate, scale, skew, origin).
+    Transform,
     Opacity,
     BoxShadow,
     TextColor,
@@ -150,9 +153,10 @@ impl Effects {
             self.opacity = other.opacity;
             self.explicit_opacity = true;
         }
-        if other.explicit_scale || (other.scale - 1.0).abs() > 1e-4 {
-            self.scale = other.scale;
-            self.explicit_scale = true;
+        if !other.transform_parts.is_empty() {
+            self.transform
+                .merge_parts(&other.transform, other.transform_parts);
+            self.transform_parts = self.transform_parts.union(other.transform_parts);
         }
     }
 }
@@ -416,7 +420,8 @@ impl StyleFlags {
     pub const BORDER_RADIUS: Self = Self(1 << 23);
     pub const BOX_SHADOW: Self = Self(1 << 24);
     pub const OPACITY: Self = Self(1 << 25);
-    pub const SCALE: Self = Self(1 << 26);
+    /// Any part of the transform (see [`TransformParts`] for which).
+    pub const TRANSFORM: Self = Self(1 << 26);
     pub const FILTERS: Self = Self(1 << 27);
 
     pub const FONT_SIZE: Self = Self(1 << 28);
@@ -714,9 +719,15 @@ impl Style {
                 self.base_effects.opacity = other.base_effects.opacity;
                 self.base_effects.explicit_opacity = true;
             }
-            if other.flags.contains(StyleFlags::SCALE) {
-                self.base_effects.scale = other.base_effects.scale;
-                self.base_effects.explicit_scale = true;
+            if other.flags.contains(StyleFlags::TRANSFORM) {
+                self.base_effects.transform.merge_parts(
+                    &other.base_effects.transform,
+                    other.base_effects.transform_parts,
+                );
+                self.base_effects.transform_parts = self
+                    .base_effects
+                    .transform_parts
+                    .union(other.base_effects.transform_parts);
             }
             if other.flags.contains(StyleFlags::FILTERS) {
                 self.base_effects.filters = other.base_effects.filters;
@@ -1305,11 +1316,48 @@ impl Style {
         self.bg_clip(clip)
     }
 
-    pub fn scale(mut self, s: f32) -> Self {
-        self.base_effects.scale = s;
-        self.base_effects.explicit_scale = true;
-        self.flags.insert(StyleFlags::SCALE);
+    fn transform_part(mut self, part: TransformParts, set: impl FnOnce(&mut Transform)) -> Self {
+        set(&mut self.base_effects.transform);
+        self.base_effects.transform_parts.insert(part);
+        self.flags.insert(StyleFlags::TRANSFORM);
         self
+    }
+
+    /// Scales the view by `s` about its transform origin (the centre by
+    /// default). Like every transform, it leaves layout alone.
+    pub fn scale(self, s: f32) -> Self {
+        self.scale_xy(s, s)
+    }
+
+    /// Scales the view along x and y separately; a negative value mirrors it.
+    pub fn scale_xy(self, x: f32, y: f32) -> Self {
+        self.transform_part(TransformParts::SCALE, |t| t.scale = [x, y])
+    }
+
+    /// Rotates the view clockwise by `degrees` about its transform origin.
+    pub fn rotate_deg(self, degrees: f32) -> Self {
+        self.transform_part(TransformParts::ROTATE, |t| t.rotate = degrees)
+    }
+
+    /// Moves the view by `(x, y)` logical pixels without changing layout.
+    pub fn translate(self, x: f32, y: f32) -> Self {
+        self.transform_part(TransformParts::TRANSLATE, |t| t.translate = [x, y])
+    }
+
+    /// Skews the view by angles in degrees along x and y.
+    pub fn skew_deg(self, x: f32, y: f32) -> Self {
+        self.transform_part(TransformParts::SKEW, |t| t.skew = [x, y])
+    }
+
+    /// Sets the point transforms pivot around, as fractions of the box:
+    /// `(0.5, 0.5)` (the default) is the centre, `(0.0, 0.0)` the top-left.
+    pub fn transform_origin(self, x: f32, y: f32) -> Self {
+        self.transform_part(TransformParts::ORIGIN, |t| t.origin = [x, y])
+    }
+
+    /// Sets every part of the transform at once.
+    pub fn transform(self, transform: Transform) -> Self {
+        self.transform_part(TransformParts::ALL, |t| *t = transform)
     }
 
     pub fn flex_direction(mut self, dir: FlexDirection) -> Self {
@@ -2167,7 +2215,10 @@ pub(crate) mod tests {
             style.hover().unwrap().base_effects.background,
             Background::Color(Color::new(40, 50, 60, 255))
         );
-        assert_eq!(style.active().unwrap().base_effects.scale, 0.95);
+        assert_eq!(
+            style.active().unwrap().base_effects.transform.scale[0],
+            0.95
+        );
         assert_eq!(
             style.focus().unwrap().base_constraints.border,
             crate::style::LengthEdges::all(2.0)
@@ -2303,5 +2354,56 @@ pub(crate) mod tests {
         let kept = base.clone().merge(Style::new().gap(2.0));
         assert_eq!(kept.base_constraints.margin, LengthEdges::all(4.0));
         assert_eq!(kept.base_constraints.row_gap, Length::Px(2.0));
+    }
+
+    #[test]
+    fn test_transform_parts_layer_like_css_properties() {
+        // A hover scale on top of a base rotation keeps the rotation.
+        let style = Style::new()
+            .rotate_deg(15.0)
+            .translate(4.0, 0.0)
+            .on_hover(|s| s.scale(1.1));
+        // The hover style holds only its own parts; it is merged onto the
+        // base when the pointer is over the element.
+        let hovered = style.clone().merge(style.hover().unwrap().clone());
+        let t = hovered.base_effects.transform;
+        assert_eq!(t.rotate, 15.0);
+        assert_eq!(t.translate, [4.0, 0.0]);
+        assert_eq!(t.scale, [1.1, 1.1]);
+
+        // Style mixins merge the same way.
+        let merged = Style::new()
+            .rotate_deg(30.0)
+            .merge(Style::new().scale_xy(-1.0, 1.0));
+        assert_eq!(merged.base_effects.transform.rotate, 30.0);
+        assert_eq!(merged.base_effects.transform.scale, [-1.0, 1.0]);
+    }
+
+    #[test]
+    fn test_styled_transform_reaches_the_layout_engine() {
+        let mut ctx = crate::Context::new();
+        let node = ctx.create_node();
+        Style::new()
+            .width(Size::Fixed(100))
+            .height(Size::Fixed(40))
+            .rotate_deg(90.0)
+            .transform_origin(0.0, 0.0)
+            .apply_to_node(&mut ctx, node);
+        ctx.root_attach(node);
+        ctx.compute_layout(400.0, 400.0);
+        ctx.build_render_list(Rect::new(0.0, 0.0, 400.0, 400.0));
+
+        // A quarter turn about the top-left corner maps (1, 0) to (0, 1).
+        let world = ctx.layout.world_transform(node.0);
+        let (x, y) = world.apply(1.0, 0.0);
+        assert!(x.abs() < 1e-5 && (y - 1.0).abs() < 1e-5, "{world:?}");
+
+        // Back to no transform: the engine forgets it.
+        Style::new()
+            .width(Size::Fixed(100))
+            .height(Size::Fixed(40))
+            .apply_to_node(&mut ctx, node);
+        ctx.build_render_list(Rect::new(0.0, 0.0, 400.0, 400.0));
+        assert!(ctx.layout.world_transform(node.0).is_identity());
     }
 }

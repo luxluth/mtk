@@ -241,6 +241,136 @@ pub enum BackgroundClip {
     Text,
 }
 
+/// How a node is drawn moved, turned, scaled and skewed, without changing its
+/// layout (as CSS transforms).
+///
+/// The parts apply in a fixed order, like CSS's separate `translate`, `rotate`
+/// and `scale` properties: the box is scaled, then skewed, then rotated, then
+/// translated, all about `origin`. Children inherit the result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transform {
+    /// Offset in logical pixels.
+    pub translate: [f32; 2],
+    /// Clockwise rotation in degrees.
+    pub rotate: f32,
+    /// Scale along x and y; a negative value mirrors.
+    pub scale: [f32; 2],
+    /// Skew angles along x and y, in degrees.
+    pub skew: [f32; 2],
+    /// The point the transform pivots around, as fractions of the box
+    /// (`[0.5, 0.5]` is the centre, `[0.0, 0.0]` the top-left corner).
+    pub origin: [f32; 2],
+}
+
+impl Default for Transform {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl Transform {
+    pub const IDENTITY: Self = Self {
+        translate: [0.0, 0.0],
+        rotate: 0.0,
+        scale: [1.0, 1.0],
+        skew: [0.0, 0.0],
+        origin: [0.5, 0.5],
+    };
+
+    /// Whether the transform leaves the box where it is (the origin aside).
+    pub fn is_identity(&self) -> bool {
+        self.translate == [0.0, 0.0]
+            && self.rotate == 0.0
+            && self.scale == [1.0, 1.0]
+            && self.skew == [0.0, 0.0]
+    }
+
+    /// The transform as a matrix about the layout origin; the engine moves it
+    /// to `origin`.
+    pub fn matrix(&self) -> mtk_layout::Affine {
+        use mtk_layout::Affine;
+        Affine::translate(self.translate[0], self.translate[1])
+            .mul(&Affine::rotate(self.rotate.to_radians()))
+            .mul(&Affine::skew(
+                self.skew[0].to_radians(),
+                self.skew[1].to_radians(),
+            ))
+            .mul(&Affine::scale(self.scale[0], self.scale[1]))
+    }
+
+    /// What the layout engine draws and picks the node with.
+    pub fn node_transform(&self) -> Option<mtk_layout::NodeTransform> {
+        (!self.is_identity()).then(|| mtk_layout::NodeTransform {
+            matrix: self.matrix(),
+            origin: self.origin,
+        })
+    }
+
+    /// Takes the parts of `other` named in `parts`.
+    pub fn merge_parts(&mut self, other: &Transform, parts: TransformParts) {
+        if parts.contains(TransformParts::TRANSLATE) {
+            self.translate = other.translate;
+        }
+        if parts.contains(TransformParts::ROTATE) {
+            self.rotate = other.rotate;
+        }
+        if parts.contains(TransformParts::SCALE) {
+            self.scale = other.scale;
+        }
+        if parts.contains(TransformParts::SKEW) {
+            self.skew = other.skew;
+        }
+        if parts.contains(TransformParts::ORIGIN) {
+            self.origin = other.origin;
+        }
+    }
+
+    /// Blends part by part, so an angle animates through every degree in
+    /// between (0 to 720 spins twice) rather than between matrices.
+    pub fn interpolate(start: &Self, end: &Self, t: f32) -> Self {
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let lerp2 = |a: [f32; 2], b: [f32; 2]| [lerp(a[0], b[0]), lerp(a[1], b[1])];
+        Self {
+            translate: lerp2(start.translate, end.translate),
+            rotate: lerp(start.rotate, end.rotate),
+            scale: lerp2(start.scale, end.scale),
+            skew: lerp2(start.skew, end.skew),
+            origin: lerp2(start.origin, end.origin),
+        }
+    }
+}
+
+/// The parts of a [`Transform`] a style sets: a style layered over another
+/// (hover over base) overrides only those, so a hover scale keeps a base rotation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TransformParts(u8);
+
+impl TransformParts {
+    pub const NONE: Self = Self(0);
+    pub const TRANSLATE: Self = Self(1);
+    pub const ROTATE: Self = Self(1 << 1);
+    pub const SCALE: Self = Self(1 << 2);
+    pub const SKEW: Self = Self(1 << 3);
+    pub const ORIGIN: Self = Self(1 << 4);
+    pub const ALL: Self = Self(0b1_1111);
+
+    pub fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Effects {
     pub background: Background,
@@ -250,9 +380,10 @@ pub struct Effects {
     pub additional_shadows: Vec<BoxShadow>,
     pub filters: Vec<Filter>,
     pub opacity: f32,
-    pub scale: f32,
+    pub transform: Transform,
     pub explicit_opacity: bool,
-    pub explicit_scale: bool,
+    /// The parts of `transform` set explicitly (see [`TransformParts`]).
+    pub transform_parts: TransformParts,
 }
 
 impl Default for Effects {
@@ -261,13 +392,13 @@ impl Default for Effects {
             background: Background::Color(Color::transparent),
             background_clip: BackgroundClip::BorderBox,
             opacity: 1.,
-            scale: 1.,
+            transform: Transform::IDENTITY,
             border: Border::default(),
             box_shadow: BoxShadow::default(),
             additional_shadows: Vec::new(),
             filters: Vec::new(),
             explicit_opacity: false,
-            explicit_scale: false,
+            transform_parts: TransformParts::NONE,
         }
     }
 }
@@ -291,8 +422,20 @@ impl Effects {
     }
 
     pub fn scale(mut self, scale: f32) -> Self {
-        self.scale = scale;
-        self.explicit_scale = true;
+        self.transform.scale = [scale, scale];
+        self.transform_parts.insert(TransformParts::SCALE);
+        self
+    }
+
+    pub fn rotate_deg(mut self, degrees: f32) -> Self {
+        self.transform.rotate = degrees;
+        self.transform_parts.insert(TransformParts::ROTATE);
+        self
+    }
+
+    pub fn translate(mut self, x: f32, y: f32) -> Self {
+        self.transform.translate = [x, y];
+        self.transform_parts.insert(TransformParts::TRANSLATE);
         self
     }
 

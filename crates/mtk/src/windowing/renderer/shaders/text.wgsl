@@ -4,6 +4,10 @@ struct TextInstance {
     uv_pos: vec2<f32>,
     uv_size: vec2<f32>,
     color: vec4<f32>,
+    // Glyph space to screen: linear part (a, b, c, d) and translation.
+    transform: vec4<f32>,
+    translate: vec2<f32>,
+    _pad: vec2<f32>,
 }
 
 struct TextInstances {
@@ -39,7 +43,8 @@ fn vs_main(
     );
     let pos = positions[in_vertex_index];
 
-    let screen_pos = instance.pos + pos * instance.size;
+    let lin = mat2x2<f32>(instance.transform.xy, instance.transform.zw);
+    let screen_pos = lin * (instance.pos + pos * instance.size) + instance.translate;
     let clip_pos = vec2<f32>(screen_pos.x / pc.screen_size.x * 2.0 - 1.0, 1.0 - screen_pos.y / pc.screen_size.y * 2.0);
 
     var out: VertexOutput;

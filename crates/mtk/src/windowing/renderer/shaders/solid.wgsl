@@ -8,8 +8,11 @@ var<immediate> pc: PushConstants;
 
 struct VertexInput {
     @builtin(vertex_index) in_vertex_index: u32,
-    @location(0) pos: vec2<f32>,
-    @location(1) quad_size: vec2<f32>,
+    // x, y, w, h of the box in physical layout coordinates.
+    @location(0) rect: vec4<f32>,
+    // Linear part (a, b, c, d) of the layout-to-screen transform; its
+    // translation is in shadow_params.yz.
+    @location(1) transform: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) border_radii: vec4<f32>,
     @location(4) border_color: vec4<f32>,
@@ -38,6 +41,7 @@ struct VertexOutput {
     @location(5) @interpolate(flat) fragBorderWidths: vec4<f32>,
     @location(6) @interpolate(flat) fragShadowColor: vec4<f32>,
     @location(7) @interpolate(flat) fragShadowOffset: vec4<f32>,
+    // x: inset, y: one screen pixel in local units (anti-aliasing width), w: alpha.
     @location(8) @interpolate(flat) fragShadowParams: vec4<f32>,
     @location(9) @interpolate(flat) fragEffects: vec4<f32>,
     @location(10) @interpolate(flat) fragClipRect: vec4<f32>,
@@ -61,42 +65,53 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     let is_inset = in.shadow_params.x > 0.5;
     let has_shadow = in.shadow_color.a > 0.0 && (blur_radius > 0.0 || spread_radius != 0.0 || length(offset) > 0.0);
 
-    var expand_left = 2.0;
-    var expand_right = 2.0;
-    var expand_top = 2.0;
-    var expand_bottom = 2.0;
+    let pos = in.rect.xy;
+    let quad_size = in.rect.zw;
+    // Columns (a, b) and (c, d): lin * v = (a·x + c·y, b·x + d·y).
+    let lin = mat2x2<f32>(in.transform.xy, in.transform.zw);
+    let translation = in.shadow_params.yz;
+    // One screen pixel in the box's own units, for edges that stay one pixel
+    // soft however the box is scaled.
+    let aa = 1.0 / sqrt(max(abs(determinant(lin)), 1e-6));
+    let pad = 2.0 * max(aa, 1.0);
+
+    var expand_left = pad;
+    var expand_right = pad;
+    var expand_top = pad;
+    var expand_bottom = pad;
 
     if has_shadow && !is_inset {
         // 3 sigma (sigma = blur / 2): the Gaussian is invisible past it.
         let blur_ext = blur_radius * 1.5 + 1.0;
         let spread_ext = max(0.0, spread_radius);
-        expand_left = max(2.0, max(0.0, -offset.x) + spread_ext + blur_ext);
-        expand_right = max(2.0, max(0.0, offset.x) + spread_ext + blur_ext);
-        expand_top = max(2.0, max(0.0, -offset.y) + spread_ext + blur_ext);
-        expand_bottom = max(2.0, max(0.0, offset.y) + spread_ext + blur_ext);
+        expand_left = max(pad, max(0.0, -offset.x) + spread_ext + blur_ext);
+        expand_right = max(pad, max(0.0, offset.x) + spread_ext + blur_ext);
+        expand_top = max(pad, max(0.0, -offset.y) + spread_ext + blur_ext);
+        expand_bottom = max(pad, max(0.0, offset.y) + spread_ext + blur_ext);
     }
 
     let unit_pos = positions[in.in_vertex_index];
-    let physical_p = vec2<f32>(
-        mix(in.pos.x - expand_left, in.pos.x + in.quad_size.x + expand_right, unit_pos.x),
-        mix(in.pos.y - expand_top, in.pos.y + in.quad_size.y + expand_bottom, unit_pos.y)
+    let local_p = vec2<f32>(
+        mix(pos.x - expand_left, pos.x + quad_size.x + expand_right, unit_pos.x),
+        mix(pos.y - expand_top, pos.y + quad_size.y + expand_bottom, unit_pos.y)
     );
+    let screen_p = lin * local_p + translation;
 
-    let logical_center = in.pos + in.quad_size * 0.5;
-    let ndc_x = (physical_p.x / pc.screen_size.x) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (physical_p.y / pc.screen_size.y) * 2.0;
+    let logical_center = pos + quad_size * 0.5;
+    let ndc_x = (screen_p.x / pc.screen_size.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (screen_p.y / pc.screen_size.y) * 2.0;
 
     var out: VertexOutput;
     out.clip_position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.fragP = physical_p - logical_center;
-    out.fragQuadSize = in.quad_size;
+    out.fragP = local_p - logical_center;
+    out.fragQuadSize = quad_size;
     out.fragBorderRadii = in.border_radii;
     out.fragColor = in.color;
     out.fragBorderColor = in.border_color;
     out.fragBorderWidths = in.border_widths;
     out.fragShadowColor = in.shadow_color;
     out.fragShadowOffset = in.shadow_offset;
-    out.fragShadowParams = in.shadow_params;
+    out.fragShadowParams = vec4<f32>(in.shadow_params.x, aa, 0.0, in.shadow_params.w);
     out.fragEffects = in.effects;
     out.fragClipRect = in.clip_rect;
     out.fragGradientColor = in.gradient_color;
@@ -162,14 +177,14 @@ fn blurredBox(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, sigma: f32) -> f32 {
 
 // Coverage of the (possibly spread) shadow shape: blurred when sigma is
 // meaningful, a sharp anti-aliased edge otherwise.
-fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32) -> f32 {
+fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32, aa: f32) -> f32 {
     if half.x <= 0.0 || half.y <= 0.0 {
         return 0.0;
     }
     if blur_radius > 0.5 {
         return clamp(blurredBox(p, half, r, blur_radius * 0.5), 0.0, 1.0);
     }
-    return clamp(1.0 - smoothstep(-0.75, 0.75, sdRoundedBox(p, half, r)), 0.0, 1.0);
+    return clamp(1.0 - smoothstep(-aa, aa, sdRoundedBox(p, half, r)), 0.0, 1.0);
 }
 
 @fragment
@@ -185,6 +200,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
+    // Edge softness: 0.75 screen pixels, in the box's own units.
+    let aa = 0.75 * in.fragShadowParams.y;
 
     var base_color = in.fragColor;
     let grad_type = in.fragGradientParams.x;
@@ -232,7 +249,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // background colour: skip the rest.
     let r = in.fragBorderRadii;
     let bw = in.fragBorderWidths;
-    let edge = max(max(max(r.x, r.y), max(r.z, r.w)), max(max(bw.x, bw.y), max(bw.z, bw.w))) + 1.0;
+    let edge = max(max(max(r.x, r.y), max(r.z, r.w)), max(max(bw.x, bw.y), max(bw.z, bw.w))) + 2.0 * aa;
     if in.fragEffects.x <= 0.0 && in.fragShadowParams.x < 0.5 && in.fragEffects.w < 1.5
         && all(abs(p) < b - vec2<f32>(edge)) {
         let a = base_color.a * in.fragShadowParams.w;
@@ -245,7 +262,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let dist = sdRoundedBox(p, b, in.fragBorderRadii);
 
     // Outer edge alpha (smooth anti-aliasing)
-    let outer_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, dist), 0.0, 1.0);
+    let outer_alpha = clamp(1.0 - smoothstep(-aa, aa, dist), 0.0, 1.0);
 
     let vibrancy = in.fragEffects.x;
     let vibrancy_darkness = in.fragEffects.y;
@@ -280,7 +297,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             max(border_widths.z, border_widths.w)
         ));
         let inner_dist = sdRoundedBox(p_inner, max(vec2<f32>(0.0), inner_b), inner_radii);
-        inner_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, inner_dist), 0.0, 1.0);
+        inner_alpha = clamp(1.0 - smoothstep(-aa, aa, inner_dist), 0.0, 1.0);
     }
 
     var bg_coverage = outer_alpha;
@@ -301,7 +318,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             max(insets.z, insets.w)
         ));
         let content_dist = sdRoundedBox(p_content, max(vec2<f32>(0.0), content_b), content_radii);
-        let content_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, content_dist), 0.0, 1.0);
+        let content_alpha = clamp(1.0 - smoothstep(-aa, aa, content_dist), 0.0, 1.0);
         bg_coverage = min(content_alpha, outer_alpha);
     } else if bg_clip >= 2.5 {
         // Text (clip == 3.0): background is clipped to text glyphs, suppress container quad fill
@@ -346,10 +363,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             // padding box.
             let hole_half = max(vec2<f32>(0.0), inner_b - vec2<f32>(spread_radius));
             let hole_radii = max(vec4<f32>(0.0), inner_radii - vec4<f32>(spread_radius));
-            var s_alpha = 1.0 - shadowCoverage(p_inner - offset, hole_half, hole_radii, blur_radius);
+            var s_alpha = 1.0 - shadowCoverage(p_inner - offset, hole_half, hole_radii, blur_radius, aa);
 
             let dist_inner = sdRoundedBox(p_inner, inner_b, inner_radii);
-            let mask = clamp(1.0 - smoothstep(-0.75, 0.75, dist_inner), 0.0, 1.0);
+            let mask = clamp(1.0 - smoothstep(-aa, aa, dist_inner), 0.0, 1.0);
             s_alpha = s_alpha * in.fragShadowColor.a * mask;
             shadowColor = vec4<f32>(in.fragShadowColor.rgb, s_alpha);
 
@@ -366,7 +383,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if outer_alpha < 1.0 {
                 let shadow_half = max(vec2<f32>(0.0), b + vec2<f32>(spread_radius));
                 let shadow_radii = max(vec4<f32>(0.0), in.fragBorderRadii + vec4<f32>(spread_radius));
-                s_alpha = shadowCoverage(p - offset, shadow_half, shadow_radii, blur_radius);
+                s_alpha = shadowCoverage(p - offset, shadow_half, shadow_radii, blur_radius, aa);
             }
 
             s_alpha = s_alpha * in.fragShadowColor.a * (1.0 - outer_alpha);

@@ -44,4 +44,10 @@ impl<'a> RenderCommand<'a> {
     pub fn has_clip(&self) -> bool {
         self.cmd.has_clip
     }
+
+    /// Maps the node's layout-space box (`computed`) to where it is drawn, in
+    /// logical pixels: its own and its ancestors' transforms.
+    pub fn transform(&self) -> crate::layout::Affine {
+        self.cmd.transform
+    }
 }

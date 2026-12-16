@@ -1,5 +1,6 @@
 use super::quadtree::Quadtree;
 use super::sparse_set::{NodeId, SparseSet};
+use super::transform::{Affine, NodeTransform};
 use super::types::{
     CachedTextMeasurement, Computed, Constraints, GridTemplate, Hierarchy, LayoutMode, Overflow,
     Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode,
@@ -13,6 +14,11 @@ pub struct LayoutEngine {
     pub dirties: SparseSet<()>,
     pub texts: SparseSet<TextNode>,
     pub grids: SparseSet<GridTemplate>,
+    /// Each transformed node's own transform (see [`LayoutEngine::set_transform`]).
+    pub transforms: SparseSet<NodeTransform>,
+    /// World transforms of the nodes the last render list drew transformed:
+    /// layout space to screen space, ancestors' transforms included.
+    pub world_transforms: SparseSet<Affine>,
 
     pub available_ids: Vec<NodeId>,
     pub next_numeral: u32,
@@ -46,6 +52,8 @@ impl LayoutEngine {
             dirties: SparseSet::new(),
             texts: SparseSet::new(),
             grids: SparseSet::new(),
+            transforms: SparseSet::new(),
+            world_transforms: SparseSet::new(),
 
             available_ids: Vec::new(),
             next_numeral: 0,
@@ -122,6 +130,8 @@ impl LayoutEngine {
         self.dirties.remove(node);
         self.texts.remove(node);
         self.grids.remove(node);
+        self.transforms.remove(node);
+        self.world_transforms.remove(node);
 
         self.available_ids.push(node);
         self.layout_order_dirty = true;
@@ -140,6 +150,31 @@ impl LayoutEngine {
         self.root = None;
         self.layout_order_dirty = true;
         self.render_list_dirty = true;
+    }
+
+    /// Sets the transform `node` is drawn and picked with (`None` for none).
+    /// Transforms never change layout; they apply to the node and everything
+    /// inside it.
+    pub fn set_transform(&mut self, node: NodeId, transform: Option<NodeTransform>) {
+        if !node.is_valid() || self.transforms.get(node).copied() == transform {
+            return;
+        }
+        match transform {
+            Some(t) => self.transforms.insert(node, t),
+            None => {
+                self.transforms.remove(node);
+            }
+        }
+        self.render_list_dirty = true;
+    }
+
+    /// The world transform `node` was last drawn with: identity when neither it
+    /// nor an ancestor is transformed.
+    pub fn world_transform(&self, node: NodeId) -> Affine {
+        self.world_transforms
+            .get(node)
+            .copied()
+            .unwrap_or(Affine::IDENTITY)
     }
 
     #[inline(always)]
@@ -745,7 +780,7 @@ impl LayoutEngine {
 
     #[allow(clippy::too_many_arguments)]
     fn flatten_recursive(
-        &self,
+        &mut self,
         node: NodeId,
         list: &mut Vec<(RenderCommand, usize)>,
         seq: &mut usize,
@@ -753,12 +788,13 @@ impl LayoutEngine {
         current_clip: Rect,
         has_clip: bool,
         inherited_z: i32,
+        parent_world: Affine,
     ) {
         if !self.is_valid(node) {
             return;
         }
 
-        let cons = self.constraints.get(node);
+        let cons = self.constraints.get(node).copied();
         if cons.is_some_and(|c| c.layout_mode == LayoutMode::None) {
             return;
         }
@@ -779,16 +815,39 @@ impl LayoutEngine {
             return;
         };
 
+        // Clips and visibility are worked out in screen space, on the
+        // axis-aligned boxes around transformed rectangles.
+        let world = match self.transforms.get(node) {
+            Some(t) => {
+                let ox = comp.x + comp.w * t.origin[0];
+                let oy = comp.y + comp.h * t.origin[1];
+                parent_world.mul(&t.matrix.about(ox, oy))
+            }
+            None => parent_world,
+        };
+        if !world.is_identity() {
+            self.world_transforms.insert(node, world);
+        }
+        let box_bounds = world.bounds(Rect {
+            x: comp.x,
+            y: comp.y,
+            w: comp.w,
+            h: comp.h,
+        });
+
         let mut new_clip = current_clip;
         let mut new_has_clip = has_clip;
 
         if let Some(c) = cons
             && matches!(c.overflow, Overflow::Hidden | Overflow::Scroll)
         {
-            let cx = comp.x + comp.border.left;
-            let cy = comp.y + comp.border.top;
-            let cw = comp.w - comp.border.left - comp.border.right;
-            let ch = comp.h - comp.border.top - comp.border.bottom;
+            let inner = world.bounds(Rect {
+                x: comp.x + comp.border.left,
+                y: comp.y + comp.border.top,
+                w: comp.w - comp.border.left - comp.border.right,
+                h: comp.h - comp.border.top - comp.border.bottom,
+            });
+            let (cx, cy, cw, ch) = (inner.x, inner.y, inner.w, inner.h);
 
             if has_clip {
                 let x1 = current_clip.x.max(cx);
@@ -813,10 +872,10 @@ impl LayoutEngine {
 
         let mut visible = true;
         if has_clip
-            && (comp.x >= current_clip.x + current_clip.w
-                || comp.x + comp.w <= current_clip.x
-                || comp.y >= current_clip.y + current_clip.h
-                || comp.y + comp.h <= current_clip.y)
+            && (box_bounds.x >= current_clip.x + current_clip.w
+                || box_bounds.x + box_bounds.w <= current_clip.x
+                || box_bounds.y >= current_clip.y + current_clip.h
+                || box_bounds.y + box_bounds.h <= current_clip.y)
         {
             visible = false;
         }
@@ -832,6 +891,7 @@ impl LayoutEngine {
                     clip: current_clip,
                     z_index: z,
                     has_clip,
+                    transform: world,
                 },
                 item_seq,
             ));
@@ -861,6 +921,7 @@ impl LayoutEngine {
                         clip: text_clip,
                         z_index: z,
                         has_clip: text_has_clip,
+                        transform: world,
                     },
                     text_seq,
                 ));
@@ -873,7 +934,7 @@ impl LayoutEngine {
 
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
-            self.flatten_recursive(child, list, seq, viewport, new_clip, new_has_clip, z);
+            self.flatten_recursive(child, list, seq, viewport, new_clip, new_has_clip, z, world);
             curr = self.next_sibling(child);
         }
 
@@ -896,6 +957,7 @@ impl LayoutEngine {
                         clip: new_clip,
                         z_index: z,
                         has_clip: new_has_clip,
+                        transform: world,
                     },
                     sb_seq,
                 ));
@@ -912,6 +974,7 @@ impl LayoutEngine {
                         clip: new_clip,
                         z_index: z,
                         has_clip: new_has_clip,
+                        transform: world,
                     },
                     sb_seq,
                 ));
@@ -936,7 +999,17 @@ impl LayoutEngine {
         temp_list.clear();
         let mut seq = 0;
 
-        self.flatten_recursive(root, &mut temp_list, &mut seq, viewport, viewport, true, 0);
+        self.world_transforms.clear();
+        self.flatten_recursive(
+            root,
+            &mut temp_list,
+            &mut seq,
+            viewport,
+            viewport,
+            true,
+            0,
+            Affine::IDENTITY,
+        );
 
         // Stable sort: primary z_index, secondary sequence
         temp_list.sort_by(|a, b| {
@@ -972,6 +1045,11 @@ impl LayoutEngine {
         self.quadtree.query_point(x, y, &mut self.pick_list);
 
         let mut list = std::mem::take(&mut self.pick_list);
+        // The quadtree holds boxes around transformed nodes: keep those whose
+        // own box, mapped back into layout space, holds the point.
+        if !self.world_transforms.is_empty() {
+            list.retain(|&n| self.contains_point(n, x, y));
+        }
         match list.iter().position(|&n| self.accepts_pointer(n)) {
             Some(i) => {
                 let top = list[i];
@@ -983,6 +1061,18 @@ impl LayoutEngine {
         }
         self.pick_list = list;
         &self.pick_list
+    }
+
+    /// Whether the screen point `(x, y)` falls inside `node`'s box as drawn.
+    fn contains_point(&self, node: NodeId, x: f32, y: f32) -> bool {
+        let Some(world) = self.world_transforms.get(node) else {
+            return true;
+        };
+        let (Some(inv), Some(c)) = (world.inverse(), self.computed.get(node)) else {
+            return false;
+        };
+        let (lx, ly) = inv.apply(x, y);
+        lx >= c.x && lx <= c.x + c.w && ly >= c.y && ly <= c.y + c.h
     }
 
     /// Resolves the inherited [`PointerEvents`] value of `node`.
@@ -1003,6 +1093,7 @@ impl LayoutEngine {
 #[allow(clippy::field_reassign_with_default)] // tests build constraints field by field
 mod tests {
     use super::*;
+    use crate::{Affine, NodeTransform};
     use crate::{AlignItems, FlexDirection, Length, PositionStrategy};
 
     fn dummy_measure(
@@ -1584,6 +1675,92 @@ mod tests {
         assert_eq!(engine.pick(20.0, 20.0), &[button, root]);
         // Over the badge: the badge, then its `None` parent, which still sees it.
         assert_eq!(engine.pick(20.0, 60.0), &[badge, layer, root]);
+    }
+
+    /// A 100x100 root with one 100x40 child at its top-left and a 20x20
+    /// grandchild at the child's top-left.
+    fn transform_fixture() -> (LayoutEngine, NodeId, NodeId, NodeId) {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        let child = engine.create_node();
+        let grandchild = engine.create_node();
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(100);
+        c.height = Size::Fixed(100);
+        engine.set_constraints(root, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(100);
+        c.height = Size::Fixed(40);
+        engine.set_constraints(child, c);
+        let mut c = Constraints::default();
+        c.width = Size::Fixed(20);
+        c.height = Size::Fixed(20);
+        engine.set_constraints(grandchild, c);
+        engine.append(root, child);
+        engine.append(child, grandchild);
+        engine.root_attach(root);
+        engine.compute_layout(100.0, 100.0, dummy_measure);
+        (engine, root, child, grandchild)
+    }
+
+    fn viewport() -> Rect {
+        Rect::new(0.0, 0.0, 100.0, 100.0)
+    }
+
+    #[test]
+    fn test_pick_follows_a_rotated_node() {
+        let (mut engine, root, child, _) = transform_fixture();
+        // A quarter turn about the child's centre (50, 20): it now spans
+        // x 30..70, y -30..70.
+        engine.set_transform(
+            child,
+            Some(NodeTransform {
+                matrix: Affine::rotate(std::f32::consts::FRAC_PI_2),
+                origin: [0.5, 0.5],
+            }),
+        );
+        engine.build_render_list(viewport());
+
+        // Inside the layout box, outside the rotated one.
+        assert_eq!(engine.pick(10.0, 20.0), &[root]);
+        // Outside the layout box, inside the rotated one.
+        assert!(engine.pick(50.0, 60.0).contains(&child));
+    }
+
+    #[test]
+    fn test_scaled_node_is_picked_where_it_is_drawn() {
+        let (mut engine, root, child, grandchild) = transform_fixture();
+        engine.set_transform(
+            child,
+            Some(NodeTransform {
+                matrix: Affine::scale(2.0, 2.0),
+                origin: [0.0, 0.0],
+            }),
+        );
+        engine.build_render_list(viewport());
+
+        // The grandchild (0..20) is drawn at 0..40, inheriting the scale.
+        assert_eq!(engine.pick(30.0, 30.0), &[grandchild, child, root]);
+        assert_eq!(engine.world_transform(grandchild), Affine::scale(2.0, 2.0));
+        // The child's own box now reaches y = 80.
+        assert_eq!(engine.pick(60.0, 70.0), &[child, root]);
+    }
+
+    #[test]
+    fn test_clearing_a_transform_restores_layout_placement() {
+        let (mut engine, root, child, _) = transform_fixture();
+        let t = NodeTransform {
+            matrix: Affine::translate(0.0, 50.0),
+            origin: [0.5, 0.5],
+        };
+        engine.set_transform(child, Some(t));
+        engine.build_render_list(viewport());
+        assert_eq!(engine.pick(50.0, 10.0), &[root]);
+
+        engine.set_transform(child, None);
+        engine.build_render_list(viewport());
+        assert_eq!(engine.pick(50.0, 10.0), &[child, root]);
+        assert!(engine.world_transforms.is_empty());
     }
 
     #[test]

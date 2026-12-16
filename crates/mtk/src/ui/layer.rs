@@ -500,7 +500,7 @@ where
                         let current_scale = from_scale + (1.0 - from_scale) * progress;
                         element.content_wrapper_node.update_effects(ctx, |eff| {
                             eff.opacity = progress.clamp(0.0, 1.0);
-                            eff.scale = current_scale;
+                            eff.transform.scale = [current_scale; 2];
                         });
                     }
                     Transition::None => {}

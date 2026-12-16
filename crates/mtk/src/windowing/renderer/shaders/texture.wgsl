@@ -19,6 +19,19 @@ struct ImmediateData {
     // Where the image lands inside the box (x, y, w, h from the box's
     // top-left, in physical pixels), from its ObjectFit. w <= 0: the whole box.
     image_rect: vec4<f32>,
+    // Layout-to-screen transform: linear part (a, b, c, d) and translation.
+    transform: vec4<f32>,
+    translate: vec2<f32>,
+    _pad1: vec2<f32>,
+}
+
+fn transform_lin() -> mat2x2<f32> {
+    return mat2x2<f32>(imm.transform.xy, imm.transform.zw);
+}
+
+// One screen pixel in the box's own units.
+fn pixel_in_local() -> f32 {
+    return 1.0 / sqrt(max(abs(determinant(transform_lin())), 1e-6));
 }
 var<immediate> imm: ImmediateData;
 
@@ -47,19 +60,20 @@ fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
     let is_inset = imm.shadow_inset > 0.5;
     let has_shadow = imm.shadow_color.a > 0.0 && (blur_radius > 0.0 || spread_radius != 0.0 || length(offset) > 0.0);
 
-    var expand_left = 2.0;
-    var expand_right = 2.0;
-    var expand_top = 2.0;
-    var expand_bottom = 2.0;
+    let pad = 2.0 * max(pixel_in_local(), 1.0);
+    var expand_left = pad;
+    var expand_right = pad;
+    var expand_top = pad;
+    var expand_bottom = pad;
 
     if has_shadow && !is_inset {
         // 3 sigma (sigma = blur / 2): the Gaussian is invisible past it.
         let blur_ext = blur_radius * 1.5 + 1.0;
         let spread_ext = max(0.0, spread_radius);
-        expand_left = max(2.0, max(0.0, -offset.x) + spread_ext + blur_ext);
-        expand_right = max(2.0, max(0.0, offset.x) + spread_ext + blur_ext);
-        expand_top = max(2.0, max(0.0, -offset.y) + spread_ext + blur_ext);
-        expand_bottom = max(2.0, max(0.0, offset.y) + spread_ext + blur_ext);
+        expand_left = max(pad, max(0.0, -offset.x) + spread_ext + blur_ext);
+        expand_right = max(pad, max(0.0, offset.x) + spread_ext + blur_ext);
+        expand_top = max(pad, max(0.0, -offset.y) + spread_ext + blur_ext);
+        expand_bottom = max(pad, max(0.0, offset.y) + spread_ext + blur_ext);
     }
 
     let unit_pos = positions[in_vertex_index];
@@ -67,10 +81,11 @@ fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
         mix(imm.pos.x - expand_left, imm.pos.x + imm.quad_size.x + expand_right, unit_pos.x),
         mix(imm.pos.y - expand_top, imm.pos.y + imm.quad_size.y + expand_bottom, unit_pos.y)
     );
+    let screen_p = transform_lin() * physical_p + imm.translate;
 
     let logical_center = imm.pos + imm.quad_size * 0.5;
-    let ndc_x = (physical_p.x / imm.screen_size.x) * 2.0 - 1.0;
-    let ndc_y = 1.0 - (physical_p.y / imm.screen_size.y) * 2.0;
+    let ndc_x = (screen_p.x / imm.screen_size.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (screen_p.y / imm.screen_size.y) * 2.0;
 
     var out: VertexOutput;
     out.clip_position = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
@@ -136,22 +151,24 @@ fn blurredBox(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, sigma: f32) -> f32 {
 
 // Coverage of the (possibly spread) shadow shape: blurred when sigma is
 // meaningful, a sharp anti-aliased edge otherwise.
-fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32) -> f32 {
+fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32, aa: f32) -> f32 {
     if half.x <= 0.0 || half.y <= 0.0 {
         return 0.0;
     }
     if blur_radius > 0.5 {
         return clamp(blurredBox(p, half, r, blur_radius * 0.5), 0.0, 1.0);
     }
-    return clamp(1.0 - smoothstep(-0.75, 0.75, sdRoundedBox(p, half, r)), 0.0, 1.0);
+    return clamp(1.0 - smoothstep(-aa, aa, sdRoundedBox(p, half, r)), 0.0, 1.0);
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
+    // Edge softness: 0.75 screen pixels, in the box's own units.
+    let aa = 0.75 * pixel_in_local();
     let dist = sdRoundedBox(p, b, in.fragBorderRadii);
-    let outer_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, dist), 0.0, 1.0);
+    let outer_alpha = clamp(1.0 - smoothstep(-aa, aa, dist), 0.0, 1.0);
 
     var rect = vec4<f32>(0.0, 0.0, in.fragQuadSize);
     if imm.image_rect.z > 0.0 && imm.image_rect.w > 0.0 {
@@ -174,7 +191,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let min_border = min(min(imm.border_widths.x, imm.border_widths.y), min(imm.border_widths.z, imm.border_widths.w));
         let inner_radii = max(vec4<f32>(0.0), in.fragBorderRadii - vec4<f32>(min_border));
         let inner_dist = sdRoundedBox(p_inner, inner_b, inner_radii);
-        let inner_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, inner_dist), 0.0, 1.0);
+        let inner_alpha = clamp(1.0 - smoothstep(-aa, aa, inner_dist), 0.0, 1.0);
 
         let c1 = min(inner_alpha, outer_alpha);
         let c2 = max(0.0, outer_alpha - inner_alpha);
@@ -211,10 +228,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
             let hole_half = max(vec2<f32>(0.0), inner_b - vec2<f32>(spread_radius));
             let hole_radii = max(vec4<f32>(0.0), inner_radii - vec4<f32>(spread_radius));
-            var s_alpha = 1.0 - shadowCoverage(p_inner - offset, hole_half, hole_radii, blur_radius);
+            var s_alpha = 1.0 - shadowCoverage(p_inner - offset, hole_half, hole_radii, blur_radius, aa);
 
             let dist_inner = sdRoundedBox(p_inner, inner_b, inner_radii);
-            let mask = clamp(1.0 - smoothstep(-0.75, 0.75, dist_inner), 0.0, 1.0);
+            let mask = clamp(1.0 - smoothstep(-aa, aa, dist_inner), 0.0, 1.0);
             s_alpha = s_alpha * imm.shadow_color.a * mask;
             shadowColor = vec4<f32>(imm.shadow_color.rgb, s_alpha);
 
@@ -227,7 +244,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             if outer_alpha < 1.0 {
                 let shadow_half = max(vec2<f32>(0.0), b + vec2<f32>(spread_radius));
                 let shadow_radii = max(vec4<f32>(0.0), in.fragBorderRadii + vec4<f32>(spread_radius));
-                s_alpha = shadowCoverage(p - offset, shadow_half, shadow_radii, blur_radius);
+                s_alpha = shadowCoverage(p - offset, shadow_half, shadow_radii, blur_radius, aa);
             }
             s_alpha = s_alpha * imm.shadow_color.a * (1.0 - outer_alpha);
             shadowColor = vec4<f32>(imm.shadow_color.rgb, s_alpha);

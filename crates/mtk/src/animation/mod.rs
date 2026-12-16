@@ -417,9 +417,13 @@ impl Animatable for Effects {
                 start.filters.clone()
             },
             opacity: start.opacity + (end.opacity - start.opacity) * t_f,
-            scale: start.scale + (end.scale - start.scale) * t_f,
+            transform: crate::effects::Transform::interpolate(
+                &start.transform,
+                &end.transform,
+                t_f,
+            ),
             explicit_opacity: start.explicit_opacity || end.explicit_opacity,
-            explicit_scale: start.explicit_scale || end.explicit_scale,
+            transform_parts: start.transform_parts.union(end.transform_parts),
         }
     }
     fn is_finished(&self, target: &Self) -> bool {
@@ -429,8 +433,18 @@ impl Animatable for Effects {
             && self.box_shadow.is_finished(&target.box_shadow)
             && self.additional_shadows == target.additional_shadows
             && (self.opacity - target.opacity).abs() < 1e-4
-            && (self.scale - target.scale).abs() < 1e-4
+            && transform_close(&self.transform, &target.transform)
     }
+}
+
+fn transform_close(a: &crate::effects::Transform, b: &crate::effects::Transform) -> bool {
+    let close = |x: f32, y: f32| (x - y).abs() < 1e-4;
+    let close2 = |x: [f32; 2], y: [f32; 2]| close(x[0], y[0]) && close(x[1], y[1]);
+    close2(a.translate, b.translate)
+        && close(a.rotate, b.rotate)
+        && close2(a.scale, b.scale)
+        && close2(a.skew, b.skew)
+        && close2(a.origin, b.origin)
 }
 
 impl Animatable for ScrollbarStyle {
@@ -714,7 +728,7 @@ mod tests {
 
         let mid = Style::interpolate(&start, &end, 0.5);
         assert!((mid.base_constraints.padding.top.px() - 15.0).abs() < 1e-3);
-        assert!((mid.base_effects.scale - 1.5).abs() < 1e-3);
+        assert!((mid.base_effects.transform.scale[0] - 1.5).abs() < 1e-3);
         assert!((mid.base_effects.opacity - 0.5).abs() < 1e-3);
     }
 

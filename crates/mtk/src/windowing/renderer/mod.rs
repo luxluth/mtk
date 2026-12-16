@@ -491,6 +491,9 @@ impl Renderer {
                     vibrancy_darkness: 0.0,
                     passes: 0.0,
                     image_rect: [0.0; 4],
+                    transform: [1.0, 0.0, 0.0, 1.0],
+                    translate: [0.0; 2],
+                    _pad1: [0.0; 2],
                 };
                 surface_pass.set_scissor_rect(
                     0,
@@ -1132,64 +1135,21 @@ pub(crate) fn compute_effective_opacity(context: &crate::Context, mut node: crat
 }
 
 #[inline]
-pub(crate) fn compute_effective_scale(context: &crate::Context, mut node: crate::Node) -> f32 {
-    let mut scale = 1.0;
-    loop {
-        if let Some(eff) = context.effects.get(&node) {
-            scale *= eff.scale;
-        }
-        if let Some(parent) = node.parent(context) {
-            node = parent;
-        } else {
-            break;
-        }
-    }
-    scale
-}
-
-#[inline]
-pub(crate) fn transform_point_ancestors(
-    context: &crate::Context,
-    mut node: crate::Node,
-    mut pt: (f32, f32),
-) -> (f32, f32) {
-    let scale_factor = context.scale_factor.max(0.1);
-    while let Some(parent) = node.parent(context) {
-        if let Some(computed) = parent.get_computed(context) {
-            let s = context.effects.get(&parent).map_or(1.0, |e| e.scale);
-            if (s - 1.0).abs() > 1e-4 {
-                let cx = (computed.x + computed.w / 2.0) * scale_factor;
-                let cy = (computed.y + computed.h / 2.0) * scale_factor;
-                pt.0 = cx + (pt.0 - cx) * s;
-                pt.1 = cy + (pt.1 - cy) * s;
-            }
-        }
-        node = parent;
-    }
-    pt
-}
-
-#[inline]
-/// The per-point reference for what text computes once per node (see
-/// `text_batch::node_render_state`).
+/// Where `node` draws the layout-space point `pt` (logical pixels), from the
+/// render list's world transform.
 #[cfg(test)]
 pub(crate) fn transform_node_point(
-    context: &crate::Context,
+    context: &mut crate::Context,
     node: crate::Node,
     pt: (f32, f32),
 ) -> (f32, f32) {
-    let scale_factor = context.scale_factor.max(0.1);
-    let mut curr_pt = pt;
-    if let Some(computed) = node.get_computed(context) {
-        let s = context.effects.get(&node).map_or(1.0, |e| e.scale);
-        if (s - 1.0).abs() > 1e-4 {
-            let cx = (computed.x + computed.w / 2.0) * scale_factor;
-            let cy = (computed.y + computed.h / 2.0) * scale_factor;
-            curr_pt.0 = cx + (curr_pt.0 - cx) * s;
-            curr_pt.1 = cy + (curr_pt.1 - cy) * s;
-        }
-    }
-    transform_point_ancestors(context, node, curr_pt)
+    context.build_render_list(crate::style::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 10_000.0,
+        h: 10_000.0,
+    });
+    context.layout.world_transform(node.0).apply(pt.0, pt.1)
 }
 
 enum DrawBatch {
@@ -1295,30 +1255,26 @@ fn prepare_command_slice<'a, I>(
                         None => std::borrow::Cow::Owned(Default::default()),
                     }
                 };
-            let total_scale = compute_effective_scale(context, node);
-
-            let cx = (computed.x + computed.w / 2.0) * scale_factor;
-            let cy = (computed.y + computed.h / 2.0) * scale_factor;
-            let (transformed_cx, transformed_cy) =
-                transform_point_ancestors(context, node, (cx, cy));
-
-            let scaled_w = computed.w * total_scale * scale_factor;
-            let scaled_h = computed.h * total_scale * scale_factor;
-            let scaled_x = transformed_cx - scaled_w / 2.0;
-            let scaled_y = transformed_cy - scaled_h / 2.0;
+            // Geometry stays in (physical) layout space; the node's world
+            // transform maps it to the screen on the GPU.
+            let world = cmd.transform().scaled_space(scale_factor);
+            let scaled_w = computed.w * scale_factor;
+            let scaled_h = computed.h * scale_factor;
+            let scaled_x = computed.x * scale_factor;
+            let scaled_y = computed.y * scale_factor;
 
             let border_widths = [
-                computed.border.top * total_scale * scale_factor,
-                computed.border.right * total_scale * scale_factor,
-                computed.border.bottom * total_scale * scale_factor,
-                computed.border.left * total_scale * scale_factor,
+                computed.border.top * scale_factor,
+                computed.border.right * scale_factor,
+                computed.border.bottom * scale_factor,
+                computed.border.left * scale_factor,
             ];
 
             let padding_widths = [
-                computed.padding.top * total_scale * scale_factor,
-                computed.padding.right * total_scale * scale_factor,
-                computed.padding.bottom * total_scale * scale_factor,
-                computed.padding.left * total_scale * scale_factor,
+                computed.padding.top * scale_factor,
+                computed.padding.right * scale_factor,
+                computed.padding.bottom * scale_factor,
+                computed.padding.left * scale_factor,
             ];
 
             let bg_clip_val = match effects.background_clip {
@@ -1346,13 +1302,13 @@ fn prepare_command_slice<'a, I>(
             let effective_alpha = compute_effective_opacity(context, node);
 
             let border_radii = [
-                effects.border.radius.tl * total_scale * scale_factor,
-                effects.border.radius.tr * total_scale * scale_factor,
-                effects.border.radius.br * total_scale * scale_factor,
-                effects.border.radius.bl * total_scale * scale_factor,
+                effects.border.radius.tl * scale_factor,
+                effects.border.radius.tr * scale_factor,
+                effects.border.radius.br * scale_factor,
+                effects.border.radius.bl * scale_factor,
             ];
 
-            let shadow_scale = total_scale * scale_factor;
+            let shadow_scale = scale_factor;
             let make_shadow_data = |s: &crate::effects::BoxShadow| {
                 let offset = [
                     s.offset[0] * shadow_scale,
@@ -1380,7 +1336,11 @@ fn prepare_command_slice<'a, I>(
                     [0.0; 4],
                     clip_rect,
                 );
-                push_solid_quad(quad_instances, draw_batches, shadow_quad);
+                push_solid_quad(
+                    quad_instances,
+                    draw_batches,
+                    shadow_quad.with_transform(&world),
+                );
             }
 
             let (prim_offset, prim_params, prim_color) = make_shadow_data(&effects.box_shadow);
@@ -1405,7 +1365,11 @@ fn prepare_command_slice<'a, I>(
                     vibrancy_darkness: 0.0,
                     passes,
                     image_rect: [0.0; 4],
+                    transform: [1.0, 0.0, 0.0, 1.0],
+                    translate: [0.0; 2],
+                    _pad1: [0.0; 2],
                 };
+                let immediate = immediate.with_transform(&world);
                 draw_batches.push(DrawBatch::CanvasTexture {
                     node,
                     immediate,
@@ -1455,7 +1419,11 @@ fn prepare_command_slice<'a, I>(
                     vibrancy_darkness: 0.0,
                     passes,
                     image_rect,
+                    transform: [1.0, 0.0, 0.0, 1.0],
+                    translate: [0.0; 2],
+                    _pad1: [0.0; 2],
                 };
+                let immediate = immediate.with_transform(&world);
                 draw_batches.push(DrawBatch::ImageTexture {
                     node,
                     immediate,
@@ -1491,7 +1459,11 @@ fn prepare_command_slice<'a, I>(
                     vibrancy_darkness: 0.0,
                     passes,
                     image_rect: [0.0; 4],
+                    transform: [1.0, 0.0, 0.0, 1.0],
+                    translate: [0.0; 2],
+                    _pad1: [0.0; 2],
                 };
+                let immediate = immediate.with_transform(&world);
                 draw_batches.push(DrawBatch::SvgTexture {
                     node,
                     immediate,
@@ -1618,7 +1590,9 @@ fn prepare_command_slice<'a, I>(
                         gradient_params: grad_params,
                         gradient_stops: grad_stops,
                         padding_widths,
-                    };
+                        transform: [1.0, 0.0, 0.0, 1.0],
+                    }
+                    .with_transform(&world);
                     push_solid_quad(quad_instances, draw_batches, quad);
                 }
             }
@@ -1668,7 +1642,11 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, ring_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        ring_quad.with_transform(&world),
+                    );
                 }
             }
         } else if cmd.kind() == RenderCommandKind::Text {
@@ -1685,6 +1663,7 @@ fn prepare_command_slice<'a, I>(
             };
 
             if let Some(range) = text_ranges.get(&cmd_index) {
+                let text_world = range.transform.scaled_space(scale_factor);
                 for s_rect in &range.selections {
                     let s_quad = QuadInstance::solid(
                         [s_rect[0] * scale_factor, s_rect[1] * scale_factor],
@@ -1699,7 +1678,11 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, s_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        s_quad.with_transform(&text_world),
+                    );
                 }
 
                 let glyph_start = range.glyphs.start as u32;
@@ -1744,7 +1727,11 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, c_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        c_quad.with_transform(&text_world),
+                    );
                 }
 
                 for st in &range.strikethroughs {
@@ -1761,7 +1748,11 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, st_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        st_quad.with_transform(&text_world),
+                    );
                 }
 
                 for un in &range.underlines {
@@ -1778,10 +1769,15 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, un_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        un_quad.with_transform(&text_world),
+                    );
                 }
             }
         } else if cmd.kind() == RenderCommandKind::ScrollbarV {
+            let world = cmd.transform().scaled_space(scale_factor);
             let node = cmd.node();
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
             if scrollbar_style.visibility == ScrollbarVisibility::Never {
@@ -1851,7 +1847,11 @@ fn prepare_command_slice<'a, I>(
                                 [0.0; 4],
                                 clip_rect,
                             );
-                            push_solid_quad(quad_instances, draw_batches, top_track_quad);
+                            push_solid_quad(
+                                quad_instances,
+                                draw_batches,
+                                top_track_quad.with_transform(&world),
+                            );
                         }
 
                         // Bottom track segment: [thumb_y + thumb_h + gap .. track_bottom]
@@ -1871,7 +1871,11 @@ fn prepare_command_slice<'a, I>(
                                 [0.0; 4],
                                 clip_rect,
                             );
-                            push_solid_quad(quad_instances, draw_batches, bot_track_quad);
+                            push_solid_quad(
+                                quad_instances,
+                                draw_batches,
+                                bot_track_quad.with_transform(&world),
+                            );
                         }
                     }
 
@@ -1889,10 +1893,15 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, thumb_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        thumb_quad.with_transform(&world),
+                    );
                 }
             }
         } else if cmd.kind() == RenderCommandKind::ScrollbarH {
+            let world = cmd.transform().scaled_space(scale_factor);
             let node = cmd.node();
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
             if scrollbar_style.visibility == ScrollbarVisibility::Never {
@@ -1961,7 +1970,11 @@ fn prepare_command_slice<'a, I>(
                                 [0.0; 4],
                                 clip_rect,
                             );
-                            push_solid_quad(quad_instances, draw_batches, left_track_quad);
+                            push_solid_quad(
+                                quad_instances,
+                                draw_batches,
+                                left_track_quad.with_transform(&world),
+                            );
                         }
 
                         // Right track segment: [thumb_x + thumb_w + gap .. track_right]
@@ -1981,7 +1994,11 @@ fn prepare_command_slice<'a, I>(
                                 [0.0; 4],
                                 clip_rect,
                             );
-                            push_solid_quad(quad_instances, draw_batches, right_track_quad);
+                            push_solid_quad(
+                                quad_instances,
+                                draw_batches,
+                                right_track_quad.with_transform(&world),
+                            );
                         }
                     }
 
@@ -1999,7 +2016,11 @@ fn prepare_command_slice<'a, I>(
                         [0.0; 4],
                         clip_rect,
                     );
-                    push_solid_quad(quad_instances, draw_batches, thumb_quad);
+                    push_solid_quad(
+                        quad_instances,
+                        draw_batches,
+                        thumb_quad.with_transform(&world),
+                    );
                 }
             }
         }
@@ -2037,7 +2058,15 @@ fn prepare_debug_highlight(
             [0.0; 4],
             [-1.0, -1.0, -1.0, -1.0],
         );
-        push_solid_quad(quad_instances, draw_batches, highlight_quad);
+        let world = context
+            .layout
+            .world_transform(highlighted.0)
+            .scaled_space(scale_factor);
+        push_solid_quad(
+            quad_instances,
+            draw_batches,
+            highlight_quad.with_transform(&world),
+        );
     }
 }
 
@@ -2266,56 +2295,102 @@ mod tests {
     }
 
     #[test]
-    fn test_node_transform_is_scale_plus_offset() {
-        // Text maps glyphs through `origin + total_scale * p` instead of
-        // walking the ancestors per glyph: that must match the full walk.
+    fn test_nested_scales_compose_about_each_centre() {
+        // Each scale pivots on its own node's centre, and children inherit
+        // their ancestors' transforms: the world transform must match scaling
+        // about every centre in turn, innermost first.
         let mut ctx = Context::new();
-        ctx.scale_factor = 1.25;
         let outer = ctx.create_node();
         outer.update_constraints(&mut ctx, |c| {
             c.width = Size::Fixed(400);
             c.height = Size::Fixed(300);
             c.padding = crate::style::Edges::all(30.0).into();
         });
-        outer.update_effects(&mut ctx, |e| e.scale = 0.9);
         let mid = ctx.create_node();
         mid.update_constraints(&mut ctx, |c| {
             c.width = Size::Fixed(200);
             c.height = Size::Fixed(120);
             c.padding = crate::style::Edges::all(12.0).into();
         });
-        mid.update_effects(&mut ctx, |e| e.scale = 1.07);
         let label = ctx.create_node();
         label.update_constraints(&mut ctx, |c| {
             c.width = Size::Fixed(80);
             c.height = Size::Fixed(20);
         });
-        label.update_effects(&mut ctx, |e| e.scale = 0.95);
         outer.append(&mut ctx, mid);
         mid.append(&mut ctx, label);
         ctx.root_attach(outer);
+        let scales = [(outer, 0.9), (mid, 1.07), (label, 0.95)];
+        for (n, k) in scales {
+            n.update_effects(&mut ctx, |e| e.transform.scale = [k, k]);
+        }
         ctx.compute_layout(400.0, 300.0);
 
-        let scale = compute_effective_scale(&ctx, label);
-        let origin = transform_node_point(&ctx, label, (0.0, 0.0));
-        // The single-walk version text uses agrees with the separate helpers.
-        let state = text_batch::node_render_state(&ctx, label);
-        assert!((state.scale - scale).abs() < 1e-6);
-        assert!((state.origin.0 - origin.0).abs() < 1e-3);
-        assert!((state.origin.1 - origin.1).abs() < 1e-3);
-        assert!((state.alpha - compute_effective_opacity(&ctx, label)).abs() < 1e-6);
         for p in [(0.0, 0.0), (55.0, 20.0), (61.25, 33.5), (300.0, -4.0)] {
-            let walked = transform_node_point(&ctx, label, p);
-            let affine = (origin.0 + p.0 * scale, origin.1 + p.1 * scale);
+            let mut expected = p;
+            for (n, k) in scales.iter().rev() {
+                let c = n.get_computed(&ctx).unwrap();
+                let (cx, cy) = (c.x + c.w / 2.0, c.y + c.h / 2.0);
+                expected = (cx + (expected.0 - cx) * k, cy + (expected.1 - cy) * k);
+            }
+            let drawn = transform_node_point(&mut ctx, label, p);
             assert!(
-                (walked.0 - affine.0).abs() < 1e-3,
-                "{walked:?} vs {affine:?}"
-            );
-            assert!(
-                (walked.1 - affine.1).abs() < 1e-3,
-                "{walked:?} vs {affine:?}"
+                (drawn.0 - expected.0).abs() < 1e-3 && (drawn.1 - expected.1).abs() < 1e-3,
+                "{drawn:?} vs {expected:?}"
             );
         }
+        let world = ctx.layout.world_transform(label.0);
+        assert!((world.a - 0.9 * 1.07 * 0.95).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_rotated_box_quad_carries_its_transform() {
+        let mut ctx = Context::new();
+        ctx.scale_factor = 2.0;
+        let root = ctx.create_node();
+        root.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(400);
+            c.height = Size::Fixed(300);
+        });
+        let card = ctx.create_node();
+        card.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(100);
+            c.height = Size::Fixed(50);
+        });
+        card.update_effects(&mut ctx, |e| {
+            e.background = crate::Color::red.into();
+            e.transform.rotate = 90.0;
+        });
+        root.append(&mut ctx, card);
+        ctx.root_attach(root);
+
+        let quads = collect_quads(&mut ctx, 800, 600);
+        assert_eq!(quads.len(), 1);
+        let q = quads[0];
+        // Geometry stays in physical layout space, unrotated.
+        assert_eq!((q.pos, q.quad_size), ([0.0, 0.0], [200.0, 100.0]));
+        // A quarter turn: (a, b, c, d) = (0, 1, -1, 0), about the centre
+        // (100, 50) in physical pixels, so the translation is (150, -50).
+        let [a, b, c, d] = q.transform;
+        assert!(a.abs() < 1e-5 && (b - 1.0).abs() < 1e-5);
+        assert!((c + 1.0).abs() < 1e-5 && d.abs() < 1e-5);
+        assert!((q.shadow_params[1] - 150.0).abs() < 1e-3);
+        assert!((q.shadow_params[2] + 50.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_untransformed_quads_use_the_identity() {
+        let mut ctx = Context::new();
+        let node = ctx.create_node();
+        node.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(50);
+            c.height = Size::Fixed(50);
+        });
+        node.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
+        ctx.root_attach(node);
+        let q = collect_quads(&mut ctx, 100, 100)[0];
+        assert_eq!(q.transform, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!((q.shadow_params[1], q.shadow_params[2]), (0.0, 0.0));
     }
 
     #[test]
@@ -2379,36 +2454,27 @@ mod tests {
             c.width = Size::Fixed(100);
             c.height = Size::Fixed(100);
         });
-        parent.update_effects(&mut ctx, |e| {
-            e.scale = 0.5;
-        });
+        parent.update_effects(&mut ctx, |e| e.transform.scale = [0.5, 0.5]);
 
         let child = ctx.create_node();
         child.update_constraints(&mut ctx, |c| {
             c.width = Size::Fixed(20);
             c.height = Size::Fixed(20);
         });
-        child.update_effects(&mut ctx, |e| {
-            e.scale = 0.8;
-        });
+        child.update_effects(&mut ctx, |e| e.transform.scale = [0.8, 0.8]);
 
         parent.append(&mut ctx, child);
         ctx.root_attach(parent);
         ctx.compute_layout(100.0, 100.0);
 
-        // Effective scale compounds: 0.5 * 0.8 = 0.4
-        let parent_scale = compute_effective_scale(&ctx, parent);
-        let child_scale = compute_effective_scale(&ctx, child);
-        assert!((parent_scale - 0.5).abs() < 1e-4);
-        assert!((child_scale - 0.4).abs() < 1e-4);
-
-        // Transform child center point relative to parent scale
-        // Parent center is (50, 50). Child is at (0, 0) relative to parent -> center (10, 10).
-        // (10 - 50) * 0.5 + 50 = -20 + 50 = 30.
-        let child_center = (10.0, 10.0);
-        let transformed = transform_point_ancestors(&ctx, child, child_center);
-        assert!((transformed.0 - 30.0).abs() < 1e-4);
-        assert!((transformed.1 - 30.0).abs() < 1e-4);
+        // The child's centre (10, 10) stays put under its own scale, then
+        // moves with the parent's about (50, 50): (10 - 50) * 0.5 + 50 = 30.
+        let centre = transform_node_point(&mut ctx, child, (10.0, 10.0));
+        assert!((centre.0 - 30.0).abs() < 1e-4);
+        assert!((centre.1 - 30.0).abs() < 1e-4);
+        // Effective scale compounds: 0.5 * 0.8 = 0.4.
+        assert!((ctx.layout.world_transform(child.0).a - 0.4).abs() < 1e-5);
+        assert!((ctx.layout.world_transform(parent.0).a - 0.5).abs() < 1e-5);
     }
 
     #[test]
@@ -2603,6 +2669,7 @@ mod tests {
                 caret: None,
                 style: Default::default(),
                 alpha: 1.0,
+                transform: crate::layout::Affine::IDENTITY,
             },
         );
         let dummy_canvas = HashMap::new();
@@ -2682,6 +2749,7 @@ mod tests {
                 caret: None,
                 style: Default::default(),
                 alpha: 1.0,
+                transform: crate::layout::Affine::IDENTITY,
             },
         );
 
@@ -2761,6 +2829,7 @@ mod tests {
                 caret: Some([20.0, 5.0, 2.0, 15.0]),
                 style: Default::default(),
                 alpha: 1.0,
+                transform: crate::layout::Affine::IDENTITY,
             },
         );
         let dummy_canvas = HashMap::new();
@@ -2902,10 +2971,10 @@ mod tests {
 
         // At scale 1.05 (e.g. hover zoom):
         let scale = 1.05f32;
-        btn.update_effects(&mut ctx, |e| e.scale = scale);
+        btn.update_effects(&mut ctx, |e| e.transform.scale = [scale, scale]);
 
-        let pt_a = transform_node_point(&ctx, btn, (glyph_a_local, 20.0));
-        let pt_b = transform_node_point(&ctx, btn, (glyph_b_local, 20.0));
+        let pt_a = transform_node_point(&mut ctx, btn, (glyph_a_local, 20.0));
+        let pt_b = transform_node_point(&mut ctx, btn, (glyph_b_local, 20.0));
         let scaled_distance = pt_b.0 - pt_a.0;
 
         // Mathematical kerning invariance: distance must scale by exactly `scale`
@@ -2919,9 +2988,9 @@ mod tests {
 
         // At scale 0.95 (e.g. press):
         let scale_press = 0.95f32;
-        btn.update_effects(&mut ctx, |e| e.scale = scale_press);
-        let pt_a_press = transform_node_point(&ctx, btn, (glyph_a_local, 20.0));
-        let pt_b_press = transform_node_point(&ctx, btn, (glyph_b_local, 20.0));
+        btn.update_effects(&mut ctx, |e| e.transform.scale = [scale_press, scale_press]);
+        let pt_a_press = transform_node_point(&mut ctx, btn, (glyph_a_local, 20.0));
+        let pt_b_press = transform_node_point(&mut ctx, btn, (glyph_b_local, 20.0));
         let pressed_distance = pt_b_press.0 - pt_a_press.0;
         let expected_press_distance = original_distance * scale_press;
         assert!(
@@ -2975,8 +3044,8 @@ mod tests {
             let subpx_b = total_quarters_b.rem_euclid(4) as u8;
             let anchor_b = local_b - (subpx_b as f32) * 0.25;
 
-            let pt_a = transform_node_point(&ctx, card, (anchor_a, 10.0));
-            let pt_b = transform_node_point(&ctx, card, (anchor_b, 10.0));
+            let pt_a = transform_node_point(&mut ctx, card, (anchor_a, 10.0));
+            let pt_b = transform_node_point(&mut ctx, card, (anchor_b, 10.0));
 
             // Continuous subpixel positioning restores the fractional subpx offset:
             let visual_a = pt_a.0 + (subpx_a as f32) * 0.25;

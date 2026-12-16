@@ -166,7 +166,7 @@ fn apply_motion_step(
 
     node.update_effects(ctx, |eff| {
         eff.opacity = opacity.clamp(0.0, 1.0);
-        eff.scale = scale;
+        eff.transform.scale = [scale; 2];
     });
 }
 
@@ -265,7 +265,7 @@ fn rebuild_presence_internal<V, State, Msg>(
                 let final_scale = view.enter_motion.resolve_scale(1.0);
                 node.update_effects(ctx, |eff| {
                     eff.opacity = final_opacity.clamp(0.0, 1.0);
-                    eff.scale = final_scale;
+                    eff.transform.scale = [final_scale; 2];
                 });
             }
         }
@@ -445,7 +445,7 @@ where
                                 let final_scale = self.enter_motion.resolve_scale(1.0);
                                 node.update_effects(ctx, |eff| {
                                     eff.opacity = final_opacity.clamp(0.0, 1.0);
-                                    eff.scale = final_scale;
+                                    eff.transform.scale = [final_scale; 2];
                                 });
                             } else {
                                 ctx.request_frame();
@@ -601,7 +601,7 @@ mod tests {
 
         let eff_after = node.get_effects(&ctx).unwrap();
         assert_eq!(eff_after.opacity, 1.0);
-        assert_eq!(eff_after.scale, 1.0);
+        assert_eq!(eff_after.transform.scale[0], 1.0);
     }
 
     #[test]

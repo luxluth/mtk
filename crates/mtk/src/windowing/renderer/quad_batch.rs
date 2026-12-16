@@ -12,7 +12,7 @@ pub struct QuadInstance {
     pub border_widths: [f32; 4], // top, right, bottom, left
     pub shadow_color: [f32; 4],
     pub shadow_offset: [f32; 4], // offset_x, offset_y, blur_radius, spread_radius
-    pub shadow_params: [f32; 4], // inset (1.0 or 0.0), _pad0, _pad1, alpha
+    pub shadow_params: [f32; 4], // inset (1.0 or 0.0), translate_x, translate_y, alpha
     pub effects: [f32; 4],       // vibrancy, vibrancy_darkness, passes, _pad
     pub clip_rect: [f32; 4],     // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
     pub gradient_color: [f32; 4], // stop 1 color
@@ -20,20 +20,25 @@ pub struct QuadInstance {
     pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial), angle/center_x, center_y, radius
     pub gradient_stops: [f32; 4],  // stop0_pos, stop1_pos, stop2_pos, num_stops
     pub padding_widths: [f32; 4],  // top, right, bottom, left
+    /// Linear part (a, b, c, d) of the transform from the box's physical
+    /// layout coordinates to the screen; its translation is in `shadow_params`.
+    pub transform: [f32; 4],
 }
 
 impl QuadInstance {
+    // At the 16-attribute limit: `pos` and `quad_size` are read as one vec4,
+    // which leaves location 1 for the transform.
     pub const ATTRIBS: [wgpu::VertexAttribute; 16] = [
-        // 0: pos
+        // 0: pos, quad_size
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x2,
+            format: wgpu::VertexFormat::Float32x4,
             offset: 0,
             shader_location: 0,
         },
-        // 1: quad_size
+        // 1: transform (linear part)
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x2,
-            offset: 8,
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 240,
             shader_location: 1,
         },
         // 2: color
@@ -152,7 +157,16 @@ impl QuadInstance {
             gradient_params: [0.0; 4],
             gradient_stops: [0.0, 1.0, 1.0, 1.0],
             padding_widths: [0.0; 4],
+            transform: [1.0, 0.0, 0.0, 1.0],
         }
+    }
+
+    /// Draws the quad through `m` (physical layout space to screen).
+    pub fn with_transform(mut self, m: &mtk_layout::Affine) -> Self {
+        self.transform = [m.a, m.b, m.c, m.d];
+        self.shadow_params[1] = m.e;
+        self.shadow_params[2] = m.f;
+        self
     }
 
     pub fn desc() -> wgpu::VertexBufferLayout<'static> {
@@ -215,18 +229,19 @@ mod tests {
 
     #[test]
     fn test_quad_instance_layout() {
-        assert_eq!(std::mem::size_of::<QuadInstance>(), 240);
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 256);
         assert_eq!(std::mem::align_of::<QuadInstance>(), 4);
         assert_eq!(std::mem::size_of::<SolidPushConstants>(), 8);
 
         let desc = QuadInstance::desc();
-        assert_eq!(desc.array_stride, 240);
+        assert_eq!(desc.array_stride, 256);
         assert_eq!(desc.step_mode, wgpu::VertexStepMode::Instance);
         assert_eq!(desc.attributes.len(), 16);
 
-        // Verify that attributes are strictly contiguous and non-overlapping
+        // pos and quad_size are read as one vec4; the transform sits at the end.
         assert_eq!(desc.attributes[0].offset, 0);
-        assert_eq!(desc.attributes[1].offset, 8);
+        assert_eq!(desc.attributes[0].format, wgpu::VertexFormat::Float32x4);
+        assert_eq!(desc.attributes[1].offset, 240);
         assert_eq!(desc.attributes[2].offset, 16);
         assert_eq!(desc.attributes[3].offset, 32);
         assert_eq!(desc.attributes[4].offset, 48);

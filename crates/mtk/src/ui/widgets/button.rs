@@ -312,14 +312,14 @@ impl<State, Msg: Clone> View<State> for Button<Msg> {
                     element.is_pressed = true;
                     ctx.request_focus(element.node);
                     element.node.update_effects(ctx, |e| {
-                        e.scale = 0.96;
+                        e.transform.scale = [0.96; 2];
                     });
                     ctx.request_frame();
                     (EventResult::Handled, None)
                 } else if !pressed && element.is_pressed {
                     element.is_pressed = false;
                     element.node.update_effects(ctx, |e| {
-                        e.scale = 1.0;
+                        e.transform.scale = [1.0; 2];
                     });
                     ctx.request_frame();
                     if is_hit {

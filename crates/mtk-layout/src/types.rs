@@ -995,4 +995,7 @@ pub struct RenderCommand {
     pub clip: Rect,
     pub z_index: i32,
     pub has_clip: bool,
+    /// Layout space to screen space for this node (its own and its ancestors'
+    /// transforms); `computed` stays in layout space.
+    pub transform: crate::Affine,
 }

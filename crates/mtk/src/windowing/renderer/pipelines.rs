@@ -26,7 +26,24 @@ pub struct ImmediateData {
     /// Where the image lands inside the box (x, y, w, h from its top-left, in
     /// physical pixels), from its `ObjectFit`. Zero width: the whole box.
     pub image_rect: [f32; 4],
+    /// Linear part (a, b, c, d) of the transform from physical layout
+    /// coordinates to the screen.
+    pub transform: [f32; 4],
+    pub translate: [f32; 2],
+    pub _pad1: [f32; 2],
 }
+
+impl ImmediateData {
+    /// Draws through `m` (physical layout space to screen).
+    pub fn with_transform(mut self, m: &mtk_layout::Affine) -> Self {
+        self.transform = [m.a, m.b, m.c, m.d];
+        self.translate = [m.e, m.f];
+        self
+    }
+}
+
+// The WGSL struct rounds up to a multiple of 16 bytes: keep the layouts equal.
+const _: () = assert!(std::mem::size_of::<ImmediateData>() == 192);
 
 /// GPU Render Pipelines and associated Bind Group Layouts.
 pub struct Pipelines {
@@ -316,5 +333,43 @@ impl Pipelines {
             texture_bind_group_layout,
             texture_sampler,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every shader compiles and every pipeline validates (vertex layouts,
+    /// immediates sizes), on whatever GPU the tests run on.
+    #[test]
+    fn test_pipelines_validate() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let (device, _queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: wgpu::Features::IMMEDIATES,
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+            .expect("device");
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let _pipelines = Pipelines::new(&device, &config);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
     }
 }
