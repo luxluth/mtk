@@ -195,14 +195,17 @@ impl TextBatch {
                     clip_text: text_effects,
                 } = node_render_state(context, node);
 
-                // Glyphs are laid out from the text origin snapped to the
-                // quarter-pixel grid; the remainder is added back when they
-                // are placed, so the outlines land exactly where they did.
+                // Glyph bitmaps are sampled with linear filtering, so they are
+                // only sharp when their quads sit on whole pixels. The origin is
+                // split into a pixel column and a quarter-pixel phase; glyphs
+                // are rasterised for their phase and placed on whole pixels
+                // from that column (at most a quarter pixel off their exact
+                // position). Baselines are rounded at placement below.
                 let base_x = text_x * scale_factor;
                 let base_y = text_y * scale_factor;
                 let base_quarters = (base_x * 4.0).round();
-                let snapped_x = base_quarters * 0.25;
                 let phase = (base_quarters as i64).rem_euclid(4) as u8;
+                let pixel_x = (base_quarters - phase as f32) * 0.25;
 
                 let fresh;
                 let glyphs: &[CachedGlyph] = if let Some(eff) = text_effects {
@@ -212,7 +215,7 @@ impl TextBatch {
                         &mut out,
                         layout,
                         scale_factor,
-                        snapped_x - base_x,
+                        phase,
                         Some((eff, actual_text_width, actual_text_height)),
                         atlas,
                         queue,
@@ -243,7 +246,7 @@ impl TextBatch {
                             &mut entry.glyphs,
                             layout,
                             scale_factor,
-                            snapped_x - base_x,
+                            phase,
                             None,
                             atlas,
                             queue,
@@ -254,13 +257,22 @@ impl TextBatch {
                     &entry.glyphs
                 };
 
+                // Scaled text (an animation in flight) moves smoothly instead:
+                // its glyphs are resampled anyway.
+                let on_pixel_grid = (total_scale - 1.0).abs() < 1e-4;
                 for g in glyphs {
                     let mut color = g.color;
                     color[3] *= alpha;
+                    let baseline = base_y + g.baseline;
+                    let baseline = if on_pixel_grid {
+                        baseline.round()
+                    } else {
+                        baseline
+                    };
                     text_instances.push(TextInstance {
                         pos: [
-                            origin.0 + (base_x + g.x) * total_scale,
-                            origin.1 + (base_y + g.y) * total_scale,
+                            origin.0 + (pixel_x + g.x) * total_scale,
+                            origin.1 + (baseline + g.y) * total_scale,
                         ],
                         size: [g.w * total_scale, g.h * total_scale],
                         uv_pos: g.uv_pos,
@@ -517,11 +529,14 @@ pub(crate) fn node_render_state(
     state
 }
 
-/// A glyph ready to draw, relative to its text's origin and before the
-/// node's transform and opacity.
+/// A glyph ready to draw, before the node's transform and opacity.
 #[derive(Clone, Copy)]
 struct CachedGlyph {
+    /// Left edge of the bitmap in whole pixels from the text origin's pixel column.
     x: f32,
+    /// Baseline below the text origin, in pixels (fractional; rounded when placed).
+    baseline: f32,
+    /// Top edge of the bitmap in whole pixels from the baseline.
     y: f32,
     w: f32,
     h: f32,
@@ -542,15 +557,16 @@ struct NodeGlyphs {
     glyphs: Vec<CachedGlyph>,
 }
 
-/// Rasterises (or finds in the atlas) every glyph of `layout`, placed from
-/// an origin `snap` pixels off the text's real one. `clip_text` colours
-/// glyphs from a `background-clip: text` ancestor's background.
+/// Rasterises (or finds in the atlas) every glyph of `layout` for a text
+/// origin `phase` quarter pixels right of a pixel column, and places each on
+/// whole pixels from that column. `clip_text` colours glyphs from a
+/// `background-clip: text` ancestor's background.
 #[allow(clippy::too_many_arguments)]
 fn build_glyphs(
     out: &mut Vec<CachedGlyph>,
     layout: &parley::Layout<crate::Color>,
     scale_factor: f32,
-    snap: f32,
+    phase: u8,
     clip_text: Option<(&crate::effects::Effects, f32, f32)>,
     atlas: &mut Atlas,
     queue: &wgpu::Queue,
@@ -580,12 +596,13 @@ fn build_glyphs(
 
             let mut scaler = None;
             for glyph in glyph_run.positioned_glyphs() {
-                // Relative to the snapped origin, which sits on the
-                // quarter-pixel grid: the sub-pixel variant depends only on
-                // the glyph's own offset.
-                let local_x = snap + glyph.x * scale_factor;
+                // Pen position from the origin's pixel column, on the
+                // quarter-pixel grid: the variant is rasterised that far into
+                // the pixel, and its bitmap starts on the pixel itself.
+                let local_x = phase as f32 * 0.25 + glyph.x * scale_factor;
                 let quarters = (local_x * 4.0).round() as i32;
                 let subpx = quarters.rem_euclid(4) as u8;
+                let pixel = (quarters - subpx as i32) / 4;
                 let cache_key = CacheKey {
                     font_ptr,
                     font_size: (font_size * 1000.0) as u32,
@@ -643,10 +660,10 @@ fn build_glyphs(
                     brush.into()
                 };
 
-                let subpx_offset = subpx as f32 * 0.25;
                 out.push(CachedGlyph {
-                    x: local_x - snap - subpx_offset + info.offset_x as f32,
-                    y: glyph.y * scale_factor + info.offset_y as f32,
+                    x: (pixel + info.offset_x) as f32,
+                    baseline: glyph.y * scale_factor,
+                    y: info.offset_y as f32,
                     w: info.physical_w as f32,
                     h: info.physical_h as f32,
                     uv_pos: [info.uv_x, info.uv_y],
@@ -731,6 +748,48 @@ mod tests {
                 v
             })
             .collect()
+    }
+
+    #[test]
+    fn test_unscaled_glyphs_land_on_whole_pixels() {
+        let Some(gpu) = gpu() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut atlas = Atlas::new(&gpu.0);
+        let mut batch = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+
+        let mut ctx = Context::new();
+        ctx.scale_factor = 1.25;
+        let root = ctx.create_node();
+        root.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(400);
+            c.height = Size::Fixed(300);
+        });
+        let card = ctx.create_node();
+        root.append(&mut ctx, card);
+        let label = ctx.create_node();
+        label.set_text(&mut ctx, "Small text, sharp edges: 0123456789");
+        card.append(&mut ctx, label);
+        ctx.root_attach(root);
+
+        // Fractional offsets, at a fractional scale factor: nothing lines up by luck.
+        for pad in [0.0, 3.3, 7.55, 10.9] {
+            card.update_constraints(&mut ctx, |k| {
+                k.padding = crate::style::Edges::all(pad).into()
+            });
+            let glyphs = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
+            assert!(!glyphs.is_empty());
+            for g in &glyphs {
+                assert_eq!(g[0], g[0].round(), "x off the pixel grid at padding {pad}");
+                assert_eq!(g[1], g[1].round(), "y off the pixel grid at padding {pad}");
+            }
+        }
+
+        // Scaled text keeps its exact, fractional placement.
+        card.update_effects(&mut ctx, |e| e.scale = 0.9);
+        let scaled = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
+        assert!(scaled.iter().any(|g| g[1] != g[1].round()));
     }
 
     #[test]
