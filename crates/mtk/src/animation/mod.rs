@@ -50,7 +50,50 @@ impl Spring {
     pub const fn slow() -> Self {
         Self::new(1.0, 80.0, 18.0)
     }
+
+    /// How long the free spring takes to settle, in seconds: the time after
+    /// which it stays within [`Spring::SETTLE_TOLERANCE`] of its target.
+    ///
+    /// [`AnimatedValue::spring_to`] plays the spring over this time, at its
+    /// natural pace.
+    pub fn settle_time(&self) -> f64 {
+        if self.mass <= 0.0 || self.stiffness <= 0.0 {
+            return 0.0;
+        }
+        let w0 = (self.stiffness / self.mass).sqrt();
+        // An undamped spring never settles: bound its zeta to keep the
+        // time finite.
+        let zeta = (self.dampening / (2.0 * (self.mass * self.stiffness).sqrt())).max(0.05);
+        if zeta < 1.0 {
+            // The oscillation stays under the envelope
+            // e^(-zeta w0 t) / sqrt(1 - zeta^2).
+            (1.0 / (Self::SETTLE_TOLERANCE * (1.0 - zeta * zeta).sqrt())).ln() / (zeta * w0)
+        } else {
+            // e^(-x) (1 + x) = SETTLE_TOLERANCE, with x = w0 t.
+            CRITICAL_SETTLE_X / w0
+        }
+    }
+
+    /// How close to its target a settled spring stays (0.1 %).
+    pub const SETTLE_TOLERANCE: f64 = 1e-3;
+
+    /// The spring's position (0 at rest, 1 at the target) after `t` seconds.
+    fn position(&self, t: f64) -> f64 {
+        let w0 = (self.stiffness / self.mass).sqrt();
+        let zeta = self.dampening / (2.0 * (self.mass * self.stiffness).sqrt());
+        if zeta < 1.0 {
+            let wd = w0 * (1.0 - zeta * zeta).sqrt();
+            let a = zeta * w0 / wd;
+            1.0 - (-zeta * w0 * t).exp() * ((wd * t).cos() + a * (wd * t).sin())
+        } else {
+            1.0 - (-w0 * t).exp() * (1.0 + w0 * t)
+        }
+    }
 }
+
+/// The root of e^(-x) (1 + x) = [`Spring::SETTLE_TOLERANCE`]: where a
+/// critically damped spring settles, in units of 1 / w0.
+const CRITICAL_SETTLE_X: f64 = 9.233_413_476_451_586;
 
 impl Default for Spring {
     fn default() -> Self {
@@ -63,7 +106,10 @@ impl Default for Spring {
 pub enum Curve {
     /// Cubic Bezier curve defined by control points `p1` and `p2`.
     Bezier { p1: Vector2, p2: Vector2 },
-    /// Harmonic spring oscillator physics curve.
+    /// Harmonic spring oscillator physics curve, stretched to the
+    /// animation's duration: the spring settles exactly at its end. Mass,
+    /// stiffness and dampening set the motion's shape (how much it
+    /// overshoots and rings), the duration sets its pace.
     Spring {
         mass: f64,
         stiffness: f64,
@@ -112,7 +158,10 @@ impl Curve {
         }
     }
 
-    /// Harmonic spring curve based on a [`Spring`] configuration.
+    /// Harmonic spring curve based on a [`Spring`] configuration, played
+    /// over the animation's duration (see [`Curve::Spring`]). To play a
+    /// spring at its natural pace, give it [`Spring::settle_time`] as its
+    /// duration, as [`AnimatedValue::spring_to`] does.
     pub fn spring(spring: Spring) -> Self {
         Self::Spring {
             mass: spring.mass,
@@ -135,20 +184,15 @@ impl Curve {
                 stiffness,
                 dampening,
             } => {
-                if *mass <= 0.0 {
+                let spring = Spring::new(*mass, *stiffness, *dampening);
+                let settle = spring.settle_time();
+                if settle <= 0.0 {
                     return 1.0;
                 }
-
-                let w0 = (stiffness / mass).sqrt();
-                let zeta = dampening / (2.0 * (mass * stiffness).sqrt());
-
-                if zeta < 1.0 {
-                    let wd = w0 * (1.0 - zeta * zeta).sqrt();
-                    let a = zeta * w0 / wd;
-                    1.0 - (-zeta * w0 * time).exp() * ((wd * time).cos() + a * (wd * time).sin())
-                } else {
-                    1.0 - (-w0 * time).exp() * (1.0 + w0 * time)
-                }
+                // Spring time runs from 0 to its settle time over [0, 1];
+                // the leftover (under the tolerance) fades in linearly so the
+                // curve ends exactly at 1, with no snap.
+                spring.position(time * settle) + (1.0 - spring.position(settle)) * time
             }
         }
     }
@@ -637,9 +681,15 @@ impl<T: Animatable> AnimatedValue<T> {
         }
     }
 
-    /// Transitions to `target` using a spring configuration.
+    /// Transitions to `target` using a spring configuration, at the
+    /// spring's natural pace: over its [`Spring::settle_time`].
     pub fn spring_to(&mut self, target: T, now: f64, spring: Spring) {
-        self.set_target(target, now, 500.0, Curve::spring(spring));
+        self.set_target(
+            target,
+            now,
+            spring.settle_time() * 1000.0,
+            Curve::spring(spring),
+        );
     }
 
     /// Transitions to `target` over `duration_ms` with `curve`.
@@ -713,6 +763,68 @@ mod tests {
         assert!(!still_animating);
         assert_eq!(val.get(), 100.0);
         assert!(!val.is_animating());
+    }
+
+    const PRESETS: [Spring; 6] = [
+        Spring::gentle(),
+        Spring::bouncy(),
+        Spring::stiff(),
+        Spring::slow(),
+        Spring::new(1.0, 36.0, 10.0),
+        Spring::new(2.0, 50.0, 40.0), // overdamped
+    ];
+
+    /// Past its settle time, a spring stays within the tolerance.
+    #[test]
+    fn test_spring_settle_time() {
+        for spring in PRESETS {
+            let settle = spring.settle_time();
+            assert!(settle > 0.0, "{spring:?}");
+            for i in 0..=200 {
+                let t = settle * (1.0 + i as f64 / 100.0);
+                assert!(
+                    (spring.position(t) - 1.0).abs() <= Spring::SETTLE_TOLERANCE + 1e-12,
+                    "{spring:?} at {t}"
+                );
+            }
+        }
+        let x = CRITICAL_SETTLE_X;
+        assert!(((-x).exp() * (1.0 + x) - Spring::SETTLE_TOLERANCE).abs() < 1e-12);
+    }
+
+    /// A spring curve settles exactly at the end of the duration, wherever
+    /// its stiffness would have it settle on its own.
+    #[test]
+    fn test_spring_curve_spans_the_duration() {
+        for spring in PRESETS {
+            let curve = Curve::spring(spring);
+            assert_eq!(curve.eval(0.0), 0.0, "{spring:?}");
+            assert!((curve.eval(1.0) - 1.0).abs() < 1e-12, "{spring:?}");
+            // Not settled a fifth of the way in.
+            assert!((curve.eval(0.2) - 1.0).abs() > 0.01, "{spring:?}");
+        }
+        // The pace comes from the duration: springs of the same damping
+        // ratio and different stiffness trace the same curve.
+        let soft = Curve::spring(Spring::new(1.0, 100.0, 10.0));
+        let hard = Curve::spring(Spring::new(1.0, 400.0, 20.0));
+        for i in 0..=20 {
+            let t = i as f64 / 20.0;
+            assert!((soft.eval(t) - hard.eval(t)).abs() < 1e-9, "at {t}");
+        }
+    }
+
+    /// `spring_to` plays the spring at its natural pace.
+    #[test]
+    fn test_spring_to_lasts_the_settle_time() {
+        let spring = Spring::stiff();
+        let settle_ms = spring.settle_time() * 1000.0;
+        let mut val = AnimatedValue::new(0.0f64);
+        val.spring_to(1.0, 0.0, spring);
+        assert!(val.tick(settle_ms * 0.5));
+        let mid = val.get();
+        assert!((mid - spring.position(spring.settle_time() * 0.5)).abs() < 1e-3);
+        assert!(!val.tick(settle_ms));
+        assert_eq!(val.get(), 1.0);
     }
 
     #[test]

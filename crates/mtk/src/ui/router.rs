@@ -6,7 +6,7 @@
 use std::marker::PhantomData;
 use std::time::Instant;
 
-use crate::animation::AnimatedValue;
+use crate::animation::{AnimatedValue, Curve};
 use crate::debugger::SourceLocation;
 use crate::style::{Overflow, PositionStrategy, Size, Style};
 use crate::ui::event::EventResult;
@@ -228,8 +228,11 @@ where
             element.active_morphs = pairs
                 .into_iter()
                 .map(|p| {
+                    // Linear in time: each flight eases once, with its
+                    // morphable's curve or the page transition's.
                     let mut anim_progress = AnimatedValue::new(0.0);
-                    anim_progress.set_target(1.0, 0.0, duration as f64, curve);
+                    anim_progress.set_target(1.0, 0.0, duration as f64, Curve::linear());
+                    let flight_curve = p.target.transition.curve_or(curve);
                     ActiveMorphFlight {
                         id: p.id,
                         source_node: p.source.node,
@@ -237,6 +240,7 @@ where
                         source_placeholder: None,
                         target_placeholder: None,
                         transition: p.target.transition,
+                        curve: flight_curve,
                         source_rect: None,
                         target_rect: None,
                         source_effects: None,
@@ -253,9 +257,11 @@ where
             if duration > 0.0 {
                 element.anim_progress = AnimatedValue::new(0.0);
                 element.anim_start = Instant::now();
+                // Linear time; the page transition and each flight apply
+                // their own curve to it.
                 element
                     .anim_progress
-                    .set_target(1.0, 0.0, duration as f64, curve);
+                    .set_target(1.0, 0.0, duration as f64, Curve::linear());
 
                 // Immediately set initial overlapping positions and opacities so layout
                 // recomputations do not split space or squash children before the first tick.
@@ -320,8 +326,11 @@ where
         {
             let now = element.anim_start.elapsed().as_secs_f64() * 1000.0;
             element.anim_progress.tick(now);
-            let progress = element.anim_progress.get();
+            // Linear in time: an overshooting curve does not end the
+            // transition early.
+            let time = element.anim_progress.get();
             let animating = element.anim_progress.is_animating();
+            let progress = element.current_transition.curve.eval(time as f64) as f32;
 
             let container_bounds = element.container_node.get_computed(ctx);
             let (screen_w, screen_h) = container_bounds
@@ -347,11 +356,11 @@ where
                 ctx,
                 element.container_node,
                 &mut element.active_morphs,
-                Some(progress),
+                Some(time),
             );
 
             // If transition finished, clean up outgoing view and restore normal flow positioning
-            if !animating || progress >= 0.999 {
+            if !animating || time >= 0.999 {
                 settle_morphs(ctx, &mut element.active_morphs);
                 if let Some((out_node, _)) = element.outgoing.take() {
                     out_node.remove(ctx);
@@ -717,6 +726,96 @@ mod tests {
         View::<()>::handle_event(&r2, &mut el, &(), Event::Tick { dt: 0.25 }, &mut ctx);
         assert!(el.outgoing.is_none());
         assert!(el.active_morphs.is_empty());
+    }
+
+    /// The shuttle's x, `at_ms` into a 1000 ms transition with `curve`, of a
+    /// 100 px morphable flying from x = 0 to x = 600 (`flight_curve`: the
+    /// morphable's own curve, if any).
+    fn shuttle_x_at(curve: Curve, flight_curve: Option<Curve>, at_ms: u64) -> f32 {
+        use crate::style::{Length, PositionStrategy};
+        use crate::ui::morph::MorphViewExt;
+
+        let hero = |left: f32| {
+            let v = text::<_, ()>("Hero")
+                .style(
+                    Style::new()
+                        .position(PositionStrategy::absolute().top(0.).left(left))
+                        .width(Size::Fixed(100))
+                        .height(Size::Fixed(50)),
+                )
+                .morph("hero");
+            match flight_curve {
+                Some(c) => v.curve(c),
+                None => v,
+            }
+        };
+        let page = |left: f32| {
+            column((hero(left),)).style(
+                Style::new()
+                    .width(Size::Fixed(800))
+                    .height(Size::Fixed(600)),
+            )
+        };
+        let spec = PageTransition::fade().duration_ms(1000.0).curve(curve);
+        let r1 = router(1, page(0.0)).transition(spec.clone());
+        let r2 = router(2, page(600.0)).transition(spec);
+
+        let mut ctx = Context::new();
+        let mut el = View::<()>::build(&r1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&r1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::rebuild(&r2, &r1, &mut ctx, &mut el);
+        ctx.compute_layout(800.0, 600.0);
+
+        el.anim_start = Instant::now() - std::time::Duration::from_millis(at_ms);
+        View::<()>::handle_event(&r2, &mut el, &(), Event::Tick { dt: 0.0 }, &mut ctx);
+        let shuttle = el.active_morphs[0].shuttle_node.expect("shuttle");
+        match shuttle.get_constraints(&ctx).unwrap().positioning {
+            PositionStrategy::Absolute {
+                left: Length::Px(x),
+                ..
+            } => x,
+            other => panic!("shuttle not placed: {other:?}"),
+        }
+    }
+
+    /// A flight is eased once: by the page transition's curve unless the
+    /// morphable sets its own.
+    #[test]
+    fn test_router_morph_flight_is_eased_once() {
+        use crate::animation::Spring;
+        // Timing jitter: a few ms of a 1000 ms flight across 600 px.
+        let close = |x: f32, expected: f32| (x - expected).abs() < 15.0;
+
+        // Linear transition, default morphable: halfway at 500 ms.
+        let x = shuttle_x_at(Curve::linear(), None, 500);
+        assert!(close(x, 300.0), "linear: {x}");
+
+        // Spring transition, default morphable: the spring, once.
+        let gentle = Curve::spring(Spring::gentle());
+        let x = shuttle_x_at(gentle, None, 200);
+        let once = 600.0 * gentle.eval(0.2) as f32;
+        assert!(close(x, once), "spring: {x}, expected {once}");
+
+        // The morphable's own curve replaces the transition's.
+        let x = shuttle_x_at(gentle, Some(Curve::linear()), 500);
+        assert!(close(x, 300.0), "own curve: {x}");
+    }
+
+    /// An overshooting curve does not end the transition at its first pass
+    /// over the target.
+    #[test]
+    fn test_router_overshoot_does_not_end_transition() {
+        use crate::animation::Spring;
+        let bouncy = Curve::spring(Spring::bouncy());
+        let t = (1..100)
+            .map(|i| i as f64 / 100.0)
+            .find(|t| bouncy.eval(*t) >= 0.999)
+            .expect("overshoots");
+        assert!(t < 0.9);
+        // Still flying there, past the target.
+        let x = shuttle_x_at(bouncy, None, (t * 1000.0) as u64 + 30);
+        assert!(x > 600.0, "{x}");
     }
 
     #[test]

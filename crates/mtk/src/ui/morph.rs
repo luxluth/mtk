@@ -57,8 +57,11 @@ impl std::fmt::Display for MorphId {
 /// Configuration settings for a shared element morph animation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MorphTransition {
-    /// Trajectory curve (analytical spring or easing curve) guiding the flight.
-    pub curve: Curve,
+    /// Trajectory curve (analytical spring or easing curve) guiding the
+    /// flight. `None` follows the surrounding transition: a router's page
+    /// transition curve, or a gentle spring in a [`MorphScope`]. The curve
+    /// eases the flight once, over the flight's duration.
+    pub curve: Option<Curve>,
     /// Duration of the morph transition in milliseconds.
     pub duration_ms: f32,
     /// Normalized progress `[0.0, 1.0]` where content cross-fading begins.
@@ -72,7 +75,7 @@ pub struct MorphTransition {
 impl Default for MorphTransition {
     fn default() -> Self {
         Self {
-            curve: Curve::spring(Spring::gentle()),
+            curve: None,
             duration_ms: 350.0,
             cross_fade_start: 0.35,
             cross_fade_end: 0.65,
@@ -89,14 +92,20 @@ impl MorphTransition {
 
     /// Configures the trajectory with an analytical spring physics solver.
     pub fn spring(mut self, spring: Spring) -> Self {
-        self.curve = Curve::spring(spring);
+        self.curve = Some(Curve::spring(spring));
         self
     }
 
     /// Configures the trajectory with an explicit [`Curve`].
     pub fn curve(mut self, curve: Curve) -> Self {
-        self.curve = curve;
+        self.curve = Some(curve);
         self
+    }
+
+    /// The curve a flight eases with: this transition's own, or `fallback`,
+    /// the surrounding transition's.
+    pub fn curve_or(&self, fallback: Curve) -> Curve {
+        self.curve.unwrap_or(fallback)
     }
 
     /// Sets transition duration in milliseconds.
@@ -175,15 +184,19 @@ pub fn morphable<Id: Into<MorphId>, V>(id: Id, view: V) -> Morphable<MorphId, V>
 }
 
 impl<Id, V> Morphable<Id, V> {
-    /// Configures the morph trajectory with an analytical spring.
+    /// Configures the morph trajectory with an analytical spring, played over
+    /// the flight's duration. Without one, the flight follows the router's
+    /// page transition curve (a gentle spring in a [`MorphScope`]).
     pub fn spring(mut self, spring: Spring) -> Self {
-        self.transition.curve = Curve::spring(spring);
+        self.transition.curve = Some(Curve::spring(spring));
         self
     }
 
-    /// Configures the morph trajectory with an explicit curve.
+    /// Configures the morph trajectory with an explicit curve. Without one,
+    /// the flight follows the router's page transition curve (a gentle spring
+    /// in a [`MorphScope`]).
     pub fn curve(mut self, curve: Curve) -> Self {
-        self.transition.curve = curve;
+        self.transition.curve = Some(curve);
         self
     }
 
@@ -317,6 +330,9 @@ pub struct ActiveMorphFlight {
     pub source_placeholder: Option<Node>,
     pub target_placeholder: Option<Node>,
     pub transition: MorphTransition,
+    /// The one curve easing the flight: `anim_progress` (or the router's
+    /// progress) is linear in time.
+    pub curve: Curve,
     pub source_rect: Option<Rect>,
     pub target_rect: Option<Rect>,
     pub source_effects: Option<Effects>,
@@ -483,7 +499,7 @@ pub fn apply_morph_step(
                 flight.anim_progress.get()
             });
 
-            let p = flight.transition.curve.eval(progress as f64) as f32;
+            let p = flight.curve.eval(progress as f64) as f32;
 
             let curr_x = if progress >= 0.999 {
                 t_rect.x
@@ -714,6 +730,7 @@ impl<V> MorphScope<V> {
                                     source_placeholder: None,
                                     target_placeholder: None,
                                     transition: MorphTransition::default(),
+                                    curve: Curve::linear(),
                                     source_rect: None,
                                     target_rect: None,
                                     source_effects: None,
@@ -742,13 +759,16 @@ impl<V> MorphScope<V> {
                             transition: MorphTransition::default(),
                         });
 
+                    // Linear in time: the flight's curve eases it once, in
+                    // apply_morph_step.
                     let mut anim_progress = AnimatedValue::new(0.0);
                     anim_progress.set_target(
                         1.0,
                         0.0,
                         info.transition.duration_ms as f64,
-                        info.transition.curve,
+                        Curve::linear(),
                     );
+                    let curve = info.transition.curve_or(Curve::spring(Spring::gentle()));
 
                     element.active_morphs.push(ActiveMorphFlight {
                         id: id.clone(),
@@ -757,6 +777,7 @@ impl<V> MorphScope<V> {
                         source_placeholder: None,
                         target_placeholder: None,
                         transition: info.transition,
+                        curve,
                         source_rect: None,
                         target_rect: None,
                         source_effects: None,
