@@ -47,7 +47,8 @@ pub use morph::{
 };
 use mtk_layout::Computed;
 pub use overlay::{
-    Overlay, OverlayElement, OverlayPlacement, ViewOverlayExt, compute_overlay_position, overlay,
+    Overlay, OverlayElement, OverlayPlacement, SubMenu, SubMenuElement, ViewOverlayExt,
+    compute_overlay_position, overlay, submenu,
 };
 pub use presence::{Presence, PresenceViewExt, presence};
 pub use router::{Router, router};

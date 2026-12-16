@@ -1,11 +1,11 @@
 //! Anchored flyouts and floating overlays that escape ancestor clipping containers.
 //!
 //! Provides [`overlay`], [`Overlay`], and [`ViewOverlayExt`] for popovers, dropdowns,
-//! and context menus that position themselves relative to an anchor or cursor coordinates
+//! and context menus (with nested [`submenu`]s) that position themselves relative to an anchor or cursor coordinates
 //! with collision detection (flipping/clamping) and presence enter/exit motions.
 
 use std::marker::PhantomData;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::animation::{AnimatedValue, Curve};
 use crate::debugger::SourceLocation;
@@ -193,6 +193,11 @@ pub struct Overlay<AnchorV, FlyoutV, Msg, F = fn() -> Msg> {
     pub(crate) exit_motion: Motion,
     pub(crate) duration_ms: f32,
     pub(crate) curve: Curve,
+    /// Whether opening this overlay claims the context's overlay layer. Sub-menus
+    /// live inside their parent's flyout, which already owns the layer.
+    pub(crate) register_layer: bool,
+    /// Width of the wrapper holding the anchor and the flyout.
+    pub(crate) container_width: Size,
     pub(crate) source_loc: Option<SourceLocation>,
     pub(crate) _marker: PhantomData<Msg>,
 }
@@ -220,6 +225,8 @@ pub fn overlay<AnchorV, FlyoutV, Msg>(
         exit_motion: Motion::fade_out(),
         duration_ms: 150.0,
         curve: Curve::ease_out(),
+        register_layer: true,
+        container_width: Size::Fit,
         source_loc: Some(SourceLocation::here("Overlay")),
         _marker: PhantomData,
     }
@@ -302,6 +309,8 @@ impl<AnchorV, FlyoutV, Msg, F> Overlay<AnchorV, FlyoutV, Msg, F> {
             exit_motion: self.exit_motion,
             duration_ms: self.duration_ms,
             curve: self.curve,
+            register_layer: self.register_layer,
+            container_width: self.container_width,
             source_loc: self.source_loc,
             _marker: PhantomData,
         }
@@ -345,6 +354,30 @@ pub struct OverlayElement<AnchorEl, FlyoutEl> {
     is_entering: bool,
     base_pos: (f32, f32),
     resolved_placement: OverlayPlacement,
+    /// Stacking order of the flyout, fixed when it opens (see [`flyout_z_index`]).
+    flyout_z: i32,
+}
+
+/// Lowest stacking order given to a flyout.
+const OVERLAY_Z_INDEX: i32 = 9000;
+
+/// Stacking order for a flyout opened from `container`: one above the nearest
+/// ancestor that sets its own, and never below [`OVERLAY_Z_INDEX`].
+///
+/// Flyouts that share a z-index paint in tree order, so a sub-menu's flyout,
+/// which sits inside its parent menu, would otherwise be painted over by the
+/// parent's later rows.
+fn flyout_z_index(ctx: &Context, container: Node) -> i32 {
+    let mut node = Some(container);
+    while let Some(n) = node {
+        if let Some(z) = n.get_constraints(ctx).map(|c| c.z_index)
+            && z != 0
+        {
+            return (z + 1).max(OVERLAY_Z_INDEX);
+        }
+        node = n.parent(ctx);
+    }
+    OVERLAY_Z_INDEX
 }
 
 fn apply_overlay_motion_step(
@@ -352,6 +385,7 @@ fn apply_overlay_motion_step(
     motion: &Motion,
     progress: f32,
     node: Node,
+    z_index: i32,
     base_top: f32,
     base_left: f32,
     width: f32,
@@ -370,7 +404,7 @@ fn apply_overlay_motion_step(
             right: crate::style::Length::Auto,
         };
         c.unclipped = true;
-        c.z_index = 9000;
+        c.z_index = z_index;
     });
 
     node.update_effects(ctx, |eff| {
@@ -433,11 +467,129 @@ fn update_overlay_geometry<AnchorEl, FlyoutEl, AnchorV, FlyoutV, Msg, F>(
             motion,
             progress,
             node,
+            element.flyout_z,
             rel_y,
             rel_x,
             flyout_bounds.w.max(1.0),
             flyout_bounds.h.max(1.0),
         );
+    }
+}
+
+impl<AnchorV, FlyoutV, Msg, F> Overlay<AnchorV, FlyoutV, Msg, F> {
+    /// Rebuilds the anchor and the flyout, then moves the flyout towards `open`.
+    ///
+    /// `open` replaces `self.is_open`, so views that own their open state (sub-menus)
+    /// can drive the same transitions.
+    pub(crate) fn sync_open<State>(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut OverlayElement<AnchorV::Element, FlyoutV::Element>,
+        open: bool,
+    ) where
+        AnchorV: View<State, Message = Msg>,
+        FlyoutV: View<State, Message = Msg>,
+    {
+        self.anchor_view
+            .rebuild(&prev.anchor_view, ctx, &mut element.anchor_element);
+
+        match (open, element.is_open) {
+            (true, true) => {
+                if let Some((fl_node, ref mut fl_el)) = element.flyout_element {
+                    self.flyout_view.rebuild(&prev.flyout_view, ctx, fl_el);
+                    let z = element.flyout_z;
+                    fl_node.update_constraints(ctx, |c| {
+                        c.unclipped = true;
+                        c.z_index = z;
+                    });
+                }
+                update_overlay_geometry(self, ctx, element);
+            }
+            (false, false) => {}
+            (true, false) => self.open_flyout(ctx, element, true),
+            (false, true) => self.close_flyout(ctx, element),
+        }
+    }
+
+    /// Builds the flyout and starts its enter motion (`animate`) or shows it at rest.
+    pub(crate) fn open_flyout<State, AnchorEl>(
+        &self,
+        ctx: &mut Context,
+        element: &mut OverlayElement<AnchorEl, FlyoutV::Element>,
+        animate: bool,
+    ) where
+        FlyoutV: View<State, Message = Msg>,
+    {
+        if let Some((out_node, mut out_el)) = element.outgoing_flyout.take() {
+            self.flyout_view.teardown(ctx, &mut out_el);
+            out_node.remove(ctx);
+            ctx.destroy_node(out_node);
+        }
+
+        let fl_el = self.flyout_view.build(ctx);
+        let fl_node = self.flyout_view.get_node(&fl_el);
+
+        let z = flyout_z_index(ctx, element.container_node);
+        element.flyout_z = z;
+        fl_node.update_constraints(ctx, |c| {
+            c.unclipped = true;
+            c.z_index = z;
+        });
+
+        element.container_node.append(ctx, fl_node);
+        element.flyout_element = Some((fl_node, fl_el));
+        element.is_open = true;
+        element.is_entering = true;
+        if self.register_layer {
+            ctx.show_overlay(fl_node);
+        }
+
+        if animate && self.duration_ms > 0.0 {
+            element.anim_progress = AnimatedValue::new(0.0);
+            element.anim_start = Instant::now();
+            element
+                .anim_progress
+                .set_target(1.0, 0.0, self.duration_ms as f64, self.curve);
+            update_overlay_geometry(self, ctx, element);
+            ctx.request_frame();
+        } else {
+            element.anim_progress = AnimatedValue::new(1.0);
+            update_overlay_geometry(self, ctx, element);
+        }
+    }
+
+    /// Starts the flyout's exit motion, or removes it at once when there is none.
+    pub(crate) fn close_flyout<State, AnchorEl>(
+        &self,
+        ctx: &mut Context,
+        element: &mut OverlayElement<AnchorEl, FlyoutV::Element>,
+    ) where
+        FlyoutV: View<State, Message = Msg>,
+    {
+        if self.register_layer {
+            ctx.hide_overlay();
+        }
+        let Some((fl_node, mut fl_el)) = element.flyout_element.take() else {
+            return;
+        };
+        element.is_open = false;
+        element.is_entering = false;
+
+        if self.duration_ms > 0.0 {
+            element.outgoing_flyout = Some((fl_node, fl_el));
+            element.anim_progress = AnimatedValue::new(0.0);
+            element.anim_start = Instant::now();
+            element
+                .anim_progress
+                .set_target(1.0, 0.0, self.duration_ms as f64, self.curve);
+            update_overlay_geometry(self, ctx, element);
+            ctx.request_frame();
+        } else {
+            self.flyout_view.teardown(ctx, &mut fl_el);
+            fl_node.remove(ctx);
+            ctx.destroy_node(fl_node);
+        }
     }
 }
 
@@ -458,7 +610,7 @@ where
         }
 
         Style::new()
-            .width(Size::Fit)
+            .width(self.container_width)
             .height(Size::Fit)
             .overflow(Overflow::Visible)
             .apply_to_node(ctx, container_node);
@@ -479,106 +631,18 @@ where
             is_entering: false,
             base_pos: (0.0, 0.0),
             resolved_placement: self.placement,
+            flyout_z: OVERLAY_Z_INDEX,
         };
 
         if self.is_open {
-            let fl_el = self.flyout_view.build(ctx);
-            let fl_node = self.flyout_view.get_node(&fl_el);
-
-            fl_node.update_constraints(ctx, |c| {
-                c.unclipped = true;
-                c.z_index = 9000;
-            });
-
-            container_node.append(ctx, fl_node);
-            element.flyout_element = Some((fl_node, fl_el));
-            element.is_open = true;
-            element.is_entering = true;
-            ctx.show_overlay(fl_node);
-
-            update_overlay_geometry(self, ctx, &mut element);
+            self.open_flyout(ctx, &mut element, false);
         }
 
         element
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
-        self.anchor_view
-            .rebuild(&prev.anchor_view, ctx, &mut element.anchor_element);
-
-        match (self.is_open, element.is_open) {
-            (true, true) => {
-                if let Some((fl_node, ref mut fl_el)) = element.flyout_element {
-                    self.flyout_view.rebuild(&prev.flyout_view, ctx, fl_el);
-                    fl_node.update_constraints(ctx, |c| {
-                        c.unclipped = true;
-                        c.z_index = 9000;
-                    });
-                }
-                update_overlay_geometry(self, ctx, element);
-            }
-            (false, false) => {}
-            (true, false) => {
-                if let Some((out_node, mut out_el)) = element.outgoing_flyout.take() {
-                    self.flyout_view.teardown(ctx, &mut out_el);
-                    out_node.remove(ctx);
-                    ctx.destroy_node(out_node);
-                }
-
-                let fl_el = self.flyout_view.build(ctx);
-                let fl_node = self.flyout_view.get_node(&fl_el);
-
-                fl_node.update_constraints(ctx, |c| {
-                    c.unclipped = true;
-                    c.z_index = 9000;
-                });
-
-                element.container_node.append(ctx, fl_node);
-                element.flyout_element = Some((fl_node, fl_el));
-                element.is_open = true;
-                element.is_entering = true;
-                ctx.show_overlay(fl_node);
-
-                if self.duration_ms > 0.0 {
-                    element.anim_progress = AnimatedValue::new(0.0);
-                    element.anim_start = Instant::now();
-                    element
-                        .anim_progress
-                        .set_target(1.0, 0.0, self.duration_ms as f64, self.curve);
-                    update_overlay_geometry(self, ctx, element);
-                    ctx.request_frame();
-                } else {
-                    element.anim_progress = AnimatedValue::new(1.0);
-                    update_overlay_geometry(self, ctx, element);
-                }
-            }
-            (false, true) => {
-                ctx.hide_overlay();
-                if let Some((fl_node, fl_el)) = element.flyout_element.take() {
-                    element.is_open = false;
-                    element.is_entering = false;
-
-                    if self.duration_ms > 0.0 {
-                        element.outgoing_flyout = Some((fl_node, fl_el));
-                        element.anim_progress = AnimatedValue::new(0.0);
-                        element.anim_start = Instant::now();
-                        element.anim_progress.set_target(
-                            1.0,
-                            0.0,
-                            self.duration_ms as f64,
-                            self.curve,
-                        );
-                        update_overlay_geometry(self, ctx, element);
-                        ctx.request_frame();
-                    } else {
-                        let mut fl_el = fl_el;
-                        self.flyout_view.teardown(ctx, &mut fl_el);
-                        fl_node.remove(ctx);
-                        ctx.destroy_node(fl_node);
-                    }
-                }
-            }
-        }
+        self.sync_open(prev, ctx, element, self.is_open);
     }
 
     fn rebuild_with_parent(
@@ -598,7 +662,9 @@ where
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
-        ctx.hide_overlay();
+        if self.register_layer && element.is_open {
+            ctx.hide_overlay();
+        }
         if let Some((out_node, mut out_el)) = element.outgoing_flyout.take() {
             self.flyout_view.teardown(ctx, &mut out_el);
             out_node.remove(ctx);
@@ -738,6 +804,11 @@ pub trait ViewOverlayExt: Sized {
         cursor_pos: Option<(f32, f32)>,
         menu: MenuV,
     ) -> Overlay<Self, MenuV, Msg, fn() -> Msg>;
+
+    /// Turns this view into a menu item that opens `menu` beside it on hover.
+    ///
+    /// See [`submenu`].
+    fn submenu<MenuV, Msg>(self, menu: MenuV) -> SubMenu<Self, MenuV, Msg>;
 }
 
 impl<V> ViewOverlayExt for V {
@@ -756,6 +827,293 @@ impl<V> ViewOverlayExt for V {
             .anchor_point(cursor_pos)
             .placement(OverlayPlacement::BottomStart)
             .offset(2.0)
+    }
+
+    fn submenu<MenuV, Msg>(self, menu: MenuV) -> SubMenu<Self, MenuV, Msg> {
+        submenu(self, menu)
+    }
+}
+
+/// A menu item that opens a nested menu beside it, for use inside a context menu,
+/// a popover or another sub-menu.
+///
+/// It keeps its own open state: the nested menu opens once the pointer has rested on
+/// the trigger for the open delay (or at once on click), and closes once the pointer
+/// has been outside both the trigger and the nested menu for the close delay. The
+/// close delay lets the pointer cross other items on its way to the nested menu.
+///
+/// Dismissal is left to the outermost overlay: when it closes, every nested menu
+/// goes with it, and an item clicked anywhere in the tree reaches the app as usual.
+pub struct SubMenu<TriggerV, MenuV, Msg> {
+    overlay: Overlay<TriggerV, MenuV, Msg, fn() -> Msg>,
+    open_delay: Duration,
+    close_delay: Duration,
+}
+
+/// Creates a [`SubMenu`]: `trigger` is the row shown in the parent menu, `menu` the
+/// nested menu it opens.
+///
+/// The nested menu opens to the right of the trigger, or to its left when there is no
+/// room. Both delays default to 200 ms; keeping the close delay no longer than the open
+/// delay means a sibling's menu never appears before this one has gone.
+#[track_caller]
+pub fn submenu<TriggerV, MenuV, Msg>(
+    trigger: TriggerV,
+    menu: MenuV,
+) -> SubMenu<TriggerV, MenuV, Msg> {
+    let mut overlay = overlay(trigger, menu)
+        .placement(OverlayPlacement::RightStart)
+        .offset(2.0)
+        .close_on_escape(false)
+        .close_on_click_outside(false)
+        .duration_ms(120.0);
+    overlay.register_layer = false;
+    overlay.container_width = Size::Fill;
+    overlay.source_loc = Some(SourceLocation::here("SubMenu"));
+    SubMenu {
+        overlay,
+        open_delay: Duration::from_millis(200),
+        close_delay: Duration::from_millis(200),
+    }
+}
+
+impl<TriggerV, MenuV, Msg> SubMenu<TriggerV, MenuV, Msg> {
+    /// Sets how long the pointer must rest on the trigger before the nested menu opens.
+    pub fn open_delay(mut self, delay: Duration) -> Self {
+        self.open_delay = delay;
+        self
+    }
+
+    /// Sets the open delay in milliseconds.
+    pub fn open_delay_ms(self, ms: u64) -> Self {
+        self.open_delay(Duration::from_millis(ms))
+    }
+
+    /// Sets how long the pointer may stay away from the trigger and the nested menu
+    /// before the nested menu closes.
+    pub fn close_delay(mut self, delay: Duration) -> Self {
+        self.close_delay = delay;
+        self
+    }
+
+    /// Sets the close delay in milliseconds.
+    pub fn close_delay_ms(self, ms: u64) -> Self {
+        self.close_delay(Duration::from_millis(ms))
+    }
+
+    /// Sets the preferred placement of the nested menu. Defaults to
+    /// [`OverlayPlacement::RightStart`].
+    pub fn placement(mut self, placement: OverlayPlacement) -> Self {
+        self.overlay.placement = placement;
+        self
+    }
+
+    /// Sets the gap between the trigger and the nested menu. A negative value overlaps them.
+    pub fn offset(mut self, offset: f32) -> Self {
+        self.overlay.offset = offset;
+        self
+    }
+
+    /// Sets the enter animation motion.
+    pub fn enter(mut self, motion: Motion) -> Self {
+        self.overlay.enter_motion = motion;
+        self
+    }
+
+    /// Sets the exit animation motion.
+    pub fn exit(mut self, motion: Motion) -> Self {
+        self.overlay.exit_motion = motion;
+        self
+    }
+
+    /// Sets transition duration in milliseconds.
+    pub fn duration_ms(mut self, duration_ms: f32) -> Self {
+        self.overlay.duration_ms = duration_ms;
+        self
+    }
+
+    /// Sets easing curve for transition animations.
+    pub fn curve(mut self, curve: Curve) -> Self {
+        self.overlay.curve = curve;
+        self
+    }
+}
+
+/// Persistent state element for a [`SubMenu`].
+pub struct SubMenuElement<TriggerEl, MenuEl> {
+    inner: OverlayElement<TriggerEl, MenuEl>,
+    /// Whether the pointer is over the trigger or anywhere in the nested menu tree.
+    hovered: bool,
+    /// When `hovered` last changed; the open and close delays count from here.
+    hover_changed_at: Instant,
+    /// The last pointer move, as it arrived, replayed when the menu closes between
+    /// pointer moves so the trigger drops the hover it was kept in.
+    last_cursor: Option<Event>,
+}
+
+fn hits_subtree(ctx: &Context, hit_nodes: &[Node], node: Node) -> bool {
+    hit_nodes.contains(&node) || hit_nodes.iter().any(|n| n.is_descendant_of(ctx, node))
+}
+
+impl<State, TriggerV, MenuV, Msg> View<State> for SubMenu<TriggerV, MenuV, Msg>
+where
+    TriggerV: View<State, Message = Msg>,
+    MenuV: View<State, Message = Msg>,
+    Msg: 'static,
+{
+    type Element = SubMenuElement<TriggerV::Element, MenuV::Element>;
+    type Message = Msg;
+
+    fn build(&self, ctx: &mut Context) -> Self::Element {
+        SubMenuElement {
+            inner: View::<State>::build(&self.overlay, ctx),
+            hovered: false,
+            hover_changed_at: Instant::now(),
+            last_cursor: None,
+        }
+    }
+
+    fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+        let open = element.inner.is_open;
+        self.overlay
+            .sync_open(&prev.overlay, ctx, &mut element.inner, open);
+    }
+
+    fn rebuild_with_parent(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut Self::Element,
+        parent: Node,
+        next_sibling: Option<Node>,
+    ) {
+        if let Some(sibling) = next_sibling {
+            element.inner.container_node.put_before(ctx, sibling);
+        } else {
+            parent.append(ctx, element.inner.container_node);
+        }
+        View::<State>::rebuild(self, prev, ctx, element);
+    }
+
+    fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
+        View::<State>::teardown(&self.overlay, ctx, &mut element.inner);
+    }
+
+    fn get_node(&self, element: &Self::Element) -> Node {
+        element.inner.container_node
+    }
+
+    fn handle_event(
+        &self,
+        element: &mut Self::Element,
+        state: &State,
+        event: Event,
+        ctx: &mut Context,
+    ) -> (EventResult, Option<Self::Message>) {
+        let mut changed = false;
+        let was_open = element.inner.is_open;
+
+        match &event {
+            Event::CursorMoved { hit_nodes, .. } => {
+                element.last_cursor = Some(event.clone());
+                // The container holds the trigger and the nested menu, and nested menus
+                // further down are inside that, so one subtree test covers them all.
+                let hovered = hits_subtree(ctx, hit_nodes, element.inner.container_node);
+                if hovered != element.hovered {
+                    element.hovered = hovered;
+                    element.hover_changed_at = Instant::now();
+                }
+            }
+            Event::MouseInput {
+                pressed: true,
+                hit_nodes,
+                ..
+            } if !element.inner.is_open
+                && hits_subtree(ctx, hit_nodes, element.inner.anchor_node) =>
+            {
+                element.hovered = true;
+                element.hover_changed_at = Instant::now();
+                self.overlay
+                    .open_flyout::<State, _>(ctx, &mut element.inner, true);
+                changed = true;
+            }
+            _ => {}
+        }
+
+        if element.hovered != element.inner.is_open {
+            let delay = if element.hovered {
+                self.open_delay
+            } else {
+                self.close_delay
+            };
+            if element.hover_changed_at.elapsed() >= delay {
+                if element.hovered {
+                    self.overlay
+                        .open_flyout::<State, _>(ctx, &mut element.inner, true);
+                } else {
+                    self.overlay
+                        .close_flyout::<State, _>(ctx, &mut element.inner);
+                }
+                changed = true;
+            } else {
+                // Keep ticking until the delay runs out.
+                ctx.request_frame();
+            }
+        }
+
+        // While the nested menu is open its trigger stays hovered, wherever the
+        // pointer is: the row keeps its highlight while the pointer is in the menu.
+        let anchor = element.inner.anchor_node;
+        let event = match event {
+            Event::CursorMoved {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                mut hit_nodes,
+            } if element.inner.is_open => {
+                if !hit_nodes.contains(&anchor) {
+                    hit_nodes.push(anchor);
+                }
+                Event::CursorMoved {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                    hit_nodes,
+                }
+            }
+            event => event,
+        };
+        let is_pointer_move = matches!(event, Event::CursorMoved { .. });
+
+        let (res, msg) =
+            View::<State>::handle_event(&self.overlay, &mut element.inner, state, event, ctx);
+
+        // Closed by the timer rather than by a pointer move: tell the trigger where
+        // the pointer really is, so it lets go of the hover it was kept in.
+        if was_open
+            && !element.inner.is_open
+            && !is_pointer_move
+            && let Some(cursor) = element.last_cursor.clone()
+        {
+            let (_, replay_msg) =
+                View::<State>::handle_event(&self.overlay, &mut element.inner, state, cursor, ctx);
+            if msg.is_none() && replay_msg.is_some() {
+                return (EventResult::Handled, replay_msg);
+            }
+        }
+
+        (if changed { EventResult::Handled } else { res }, msg)
+    }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        View::<State>::on_layout(&self.overlay, &mut element.inner, computed, ctx);
     }
 }
 
@@ -1025,5 +1383,256 @@ mod tests {
             matches!(fl_cons_after.positioning, PositionStrategy::Absolute { .. }),
             "fl_cons.positioning must remain Absolute after hover"
         );
+    }
+    fn cursor_over(hit_nodes: Vec<Node>) -> Event {
+        Event::CursorMoved {
+            x: 0.0,
+            y: 0.0,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            hit_nodes,
+        }
+    }
+
+    fn backdate<TE, ME>(element: &mut SubMenuElement<TE, ME>, ms: u64) {
+        element.hover_changed_at = Instant::now() - Duration::from_millis(ms);
+    }
+
+    #[test]
+    fn test_submenu_opens_and_closes_after_hover_delays() {
+        let mut ctx = Context::new();
+        let sm = submenu(text::<_, ()>("More"), text::<_, ()>("Leaf"))
+            .open_delay_ms(200)
+            .close_delay_ms(200)
+            .duration_ms(0.0);
+        let mut el = View::<()>::build(&sm, &mut ctx);
+        let trigger = el.inner.anchor_node;
+
+        // Resting on the trigger: nothing until the open delay has passed.
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![trigger]), &mut ctx);
+        assert!(el.hovered);
+        assert!(!el.inner.is_open);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(!el.inner.is_open);
+
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.inner.is_open);
+        let menu_node = el.inner.flyout_element.as_ref().unwrap().0;
+
+        // Moving onto the nested menu keeps it open, however long the pointer stays.
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![menu_node]), &mut ctx);
+        backdate(&mut el, 1000);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.inner.is_open);
+
+        // Leaving both: it survives the close delay, then goes.
+        let other = ctx.create_node();
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![other]), &mut ctx);
+        assert!(!el.hovered);
+        assert!(el.inner.is_open);
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(!el.inner.is_open);
+        assert!(el.inner.flyout_element.is_none());
+    }
+
+    #[test]
+    fn test_submenu_pointer_returning_cancels_close() {
+        let mut ctx = Context::new();
+        let sm = submenu(text::<_, ()>("More"), text::<_, ()>("Leaf")).duration_ms(0.0);
+        let mut el = View::<()>::build(&sm, &mut ctx);
+        let trigger = el.inner.anchor_node;
+        let other = ctx.create_node();
+
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![trigger]), &mut ctx);
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.inner.is_open);
+
+        // Crossing a sibling item briefly, then reaching the trigger again.
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![other]), &mut ctx);
+        backdate(&mut el, 100);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![trigger]), &mut ctx);
+        backdate(&mut el, 1000);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.inner.is_open);
+    }
+
+    #[test]
+    fn test_submenu_click_opens_immediately() {
+        let mut ctx = Context::new();
+        let sm = submenu(text::<_, ()>("More"), text::<_, ()>("Leaf")).duration_ms(0.0);
+        let mut el = View::<()>::build(&sm, &mut ctx);
+        let trigger = el.inner.anchor_node;
+
+        let (res, _) = View::<()>::handle_event(
+            &sm,
+            &mut el,
+            &(),
+            Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: true,
+                hit_nodes: vec![trigger],
+                x: 0.0,
+                y: 0.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(res, EventResult::Handled);
+        assert!(el.inner.is_open);
+    }
+
+    #[test]
+    fn test_submenu_leaves_overlay_layer_to_root_menu() {
+        let mut ctx = Context::new();
+        let root_menu = ctx.create_node();
+        ctx.show_overlay(root_menu);
+
+        let sm = submenu(text::<_, ()>("More"), text::<_, ()>("Leaf")).duration_ms(0.0);
+        let mut el = View::<()>::build(&sm, &mut ctx);
+        let trigger = el.inner.anchor_node;
+        let other = ctx.create_node();
+
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![trigger]), &mut ctx);
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.inner.is_open);
+        assert_eq!(ctx.overlay_node(), Some(root_menu));
+
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![other]), &mut ctx);
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(!el.inner.is_open);
+        assert_eq!(ctx.overlay_node(), Some(root_menu));
+
+        View::<()>::teardown(&sm, &mut ctx, &mut el);
+        assert!(ctx.is_overlay_open());
+    }
+
+    #[test]
+    fn test_submenu_fills_row_and_opens_beside_it() {
+        let mut ctx = Context::new();
+        let menu = crate::ui::widgets::column((
+            text::<_, ()>("Open"),
+            submenu(
+                text::<_, ()>("More"),
+                crate::ui::widgets::column((text::<_, ()>("Leaf"),))
+                    .style(Style::new().width(Size::Fixed(120))),
+            )
+            .offset(2.0)
+            .duration_ms(0.0),
+        ))
+        .style(
+            Style::new()
+                .width(Size::Fixed(180))
+                .padding(Edges::all(6.0)),
+        );
+        let mut el = View::<()>::build(&menu, &mut ctx);
+        let menu_node = View::<()>::get_node(&menu, &el);
+        ctx.root_attach(menu_node);
+
+        let sm_el = &mut (el.0).1.1;
+        let trigger = sm_el.inner.anchor_node;
+        let _ = View::<()>::handle_event(
+            &menu.inner.children.1,
+            sm_el,
+            &(),
+            Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: true,
+                hit_nodes: vec![trigger],
+                x: 0.0,
+                y: 0.0,
+            },
+            &mut ctx,
+        );
+
+        // Lay out, let the overlay place itself from the computed bounds, lay out again.
+        ctx.compute_layout(800.0, 600.0);
+        let comp = menu_node.get_computed(&ctx).unwrap();
+        View::<()>::on_layout(&menu, &mut el, comp, &mut ctx);
+        ctx.compute_layout(800.0, 600.0);
+
+        let row = (el.0).1.1.inner.container_node.get_computed(&ctx).unwrap();
+        let flyout = (el.0).1.1.inner.flyout_element.as_ref().unwrap().0;
+        let fly = flyout.get_computed(&ctx).unwrap();
+
+        assert_eq!(row.w, 168.0, "trigger row fills the menu's content width");
+        assert_eq!(fly.x, row.x + row.w + 2.0, "nested menu opens to the right");
+        assert_eq!(fly.y, row.y, "nested menu aligns with the trigger's top");
+        assert_eq!(fly.w, 120.0);
+    }
+    #[test]
+    fn test_nested_flyouts_stack_above_their_parent_menu() {
+        let mut ctx = Context::new();
+        let menu = crate::ui::widgets::column((
+            submenu(text::<_, ()>("More"), text::<_, ()>("Leaf")).duration_ms(0.0),
+            text::<_, ()>("Later row"),
+        ));
+        let root = text::<_, ()>("Anchor")
+            .overlay(menu)
+            .is_open(true)
+            .duration_ms(0.0);
+        let mut el = View::<()>::build(&root, &mut ctx);
+        let (menu_node, menu_el) = el.flyout_element.as_mut().unwrap();
+        assert_eq!(
+            menu_node.get_constraints(&ctx).unwrap().z_index,
+            OVERLAY_Z_INDEX
+        );
+
+        let sm_el = &mut menu_el.1.0;
+        let trigger = sm_el.inner.anchor_node;
+        let sm_view = &root.flyout_view.children.0;
+        let _ = View::<()>::handle_event(
+            sm_view,
+            sm_el,
+            &(),
+            Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: true,
+                hit_nodes: vec![trigger],
+                x: 0.0,
+                y: 0.0,
+            },
+            &mut ctx,
+        );
+        let nested = sm_el.inner.flyout_element.as_ref().unwrap().0;
+        assert_eq!(
+            nested.get_constraints(&ctx).unwrap().z_index,
+            OVERLAY_Z_INDEX + 1,
+            "a sub-menu paints above every row of the menu it opens from"
+        );
+    }
+    #[test]
+    fn test_submenu_trigger_stays_hovered_while_menu_is_open() {
+        let mut ctx = Context::new();
+        let trigger = text::<_, ()>("Share")
+            .style(Style::new().on_hover(|s| s.bg_color(crate::Color::white)));
+        let sm = submenu(trigger, text::<_, ()>("Copy Link")).duration_ms(0.0);
+        let mut el = View::<()>::build(&sm, &mut ctx);
+        let trigger_node = el.inner.anchor_node;
+        let other = ctx.create_node();
+
+        let _ =
+            View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![trigger_node]), &mut ctx);
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.inner.is_open);
+        let menu_node = el.inner.flyout_element.as_ref().unwrap().0;
+
+        // In the nested menu, off the trigger: the trigger keeps its hover.
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![menu_node]), &mut ctx);
+        assert!(el.inner.anchor_element.1.is_hovered);
+
+        // Elsewhere, still open during the close delay: still highlighted.
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), cursor_over(vec![other]), &mut ctx);
+        assert!(el.inner.anchor_element.1.is_hovered);
+
+        // The menu closes on a tick, with no pointer move: the hover goes with it.
+        backdate(&mut el, 250);
+        let _ = View::<()>::handle_event(&sm, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(!el.inner.is_open);
+        assert!(!el.inner.anchor_element.1.is_hovered);
     }
 }
