@@ -36,6 +36,10 @@ pub(crate) struct RenderTimings {
     pub svgs_async: u32,
     /// Images uploaded to the GPU.
     pub images: u32,
+    /// Box quads drawn, and the area they cover in window areas (how many
+    /// times the box shader runs over each pixel, on average).
+    pub quads: u32,
+    pub quad_area: f32,
     /// GPU time of the most recently completed frame (lags a frame or two),
     /// when the GPU supports timestamp queries.
     pub gpu: Option<Duration>,
@@ -147,13 +151,15 @@ impl FrameStats {
                 line += &format!(" {name} {}", ms(*d));
             }
             line += &format!(
-                " render {} (acquire {} text {} uploads {} encode {} submit {}) | glyphs {} svg {}+{}async images {}",
+                " render {} (acquire {} text {} uploads {} encode {} submit {}) | quads {} ({:.1}x window) glyphs {} svg {}+{} async images {}",
                 ms(render_total),
                 ms(render.acquire),
                 ms(render.text),
                 ms(render.uploads),
                 ms(render.encode),
                 ms(render.submit),
+                render.quads,
+                render.quad_area,
                 render.glyphs,
                 render.svgs_sync,
                 render.svgs_async,
@@ -387,17 +393,25 @@ impl GpuTimer {
                 let to_duration = |ticks: u64| {
                     Duration::from_nanos((ticks as f64 * self.period_ns as f64) as u64)
                 };
+                // Timestamps are allocated out of GPU order (a pass's end
+                // before the marks inside it), so order them by time first.
+                let mut timeline: Vec<(u64, &'static str)> = slot
+                    .marks
+                    .iter()
+                    .map(|&(index, label)| (stamps[index as usize], label))
+                    .collect();
+                timeline.sort_by_key(|&(stamp, _)| stamp);
                 let mut breakdown: Vec<(&'static str, Duration)> = Vec::new();
-                for w in slot.marks.windows(2) {
-                    let (prev, (index, label)) = (w[0].0, w[1]);
-                    let ticks = stamps[index as usize].saturating_sub(stamps[prev as usize]);
+                for w in timeline.windows(2) {
+                    let (prev, (stamp, label)) = (w[0].0, w[1]);
+                    let took = to_duration(stamp - prev);
                     match breakdown.iter_mut().find(|(l, _)| *l == label) {
-                        Some((_, d)) => *d += to_duration(ticks),
-                        None => breakdown.push((label, to_duration(ticks))),
+                        Some((_, d)) => *d += took,
+                        None => breakdown.push((label, took)),
                     }
                 }
-                let first = stamps.first().copied().unwrap_or(0);
-                let last = stamps.last().copied().unwrap_or(0);
+                let first = timeline.first().map_or(0, |t| t.0);
+                let last = timeline.last().map_or(0, |t| t.0);
                 self.last = Some(to_duration(last.saturating_sub(first)));
                 self.last_breakdown = breakdown;
             }

@@ -373,6 +373,7 @@ impl Renderer {
             self.quad_batch
                 .ensure_capacity(&self.device, quad_instances.len());
             self.quad_batch.upload(&self.queue, &quad_instances);
+            self.count_quads(&quad_instances);
 
             // Ensure offscreen scene target and blur pyramid match window size
             self.scene.resize(
@@ -549,6 +550,7 @@ impl Renderer {
             self.quad_batch
                 .ensure_capacity(&self.device, quad_instances.len());
             self.quad_batch.upload(&self.queue, &quad_instances);
+            self.count_quads(&quad_instances);
 
             {
                 let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1578,25 +1580,37 @@ fn prepare_command_slice<'a, I>(
                             )
                         }
                     };
-                let quad = QuadInstance {
-                    pos: [scaled_x, scaled_y],
-                    quad_size: [scaled_w, scaled_h],
-                    color,
-                    border_radii,
-                    border_color: effects.border.color.into(),
-                    border_widths,
-                    shadow_color: prim_color,
-                    shadow_offset: prim_offset,
-                    shadow_params: prim_params,
-                    effects: [vibrancy, 0.0, passes, bg_clip_val],
-                    clip_rect,
-                    gradient_color: grad_color,
-                    gradient_color2: grad_color2,
-                    gradient_params: grad_params,
-                    gradient_stops: grad_stops,
-                    padding_widths,
-                };
-                push_solid_quad(quad_instances, draw_batches, quad);
+                // Most boxes are layout containers that draw nothing, yet a
+                // quad would run the box shader over their whole area (and
+                // pages nest several window-sized ones): skip them.
+                let border_color: [f32; 4] = effects.border.color.into();
+                let draws_background = bg_clip_val < 2.5
+                    && (color[3] > 0.0 || grad_color[3] > 0.0 || grad_color2[3] > 0.0);
+                let draws_border = border_color[3] > 0.0 && border_widths.iter().any(|w| *w > 0.0);
+                let draws_shadow = prim_color[3] > 0.0;
+                let draws_something =
+                    draws_background || draws_border || draws_shadow || vibrancy > 0.0;
+                if draws_something && effective_alpha > 0.0 {
+                    let quad = QuadInstance {
+                        pos: [scaled_x, scaled_y],
+                        quad_size: [scaled_w, scaled_h],
+                        color,
+                        border_radii,
+                        border_color: effects.border.color.into(),
+                        border_widths,
+                        shadow_color: prim_color,
+                        shadow_offset: prim_offset,
+                        shadow_params: prim_params,
+                        effects: [vibrancy, 0.0, passes, bg_clip_val],
+                        clip_rect,
+                        gradient_color: grad_color,
+                        gradient_color2: grad_color2,
+                        gradient_params: grad_params,
+                        gradient_stops: grad_stops,
+                        padding_widths,
+                    };
+                    push_solid_quad(quad_instances, draw_batches, quad);
+                }
             }
 
             if Some(node) == context.focused_node() {
@@ -2017,6 +2031,32 @@ fn prepare_debug_highlight(
     }
 }
 
+impl Renderer {
+    /// Frame stats: how many box quads this frame draws and how much of the
+    /// window they cover, counting the margin a shadow adds around a box.
+    fn count_quads(&mut self, quads: &[QuadInstance]) {
+        if !crate::windowing::frame_stats::stats_enabled() {
+            return;
+        }
+        let window = (self.size.width.max(1) * self.size.height.max(1)) as f32;
+        let area: f32 = quads
+            .iter()
+            .map(|q| {
+                let shadow = if q.shadow_color[3] > 0.0 {
+                    let [ox, oy, blur, spread] = q.shadow_offset;
+                    blur * 1.5 + 1.0 + spread.max(0.0) + ox.abs().max(oy.abs())
+                } else {
+                    0.0
+                };
+                let grow = shadow.max(2.0) * 2.0;
+                (q.quad_size[0] + grow) * (q.quad_size[1] + grow)
+            })
+            .sum();
+        self.timings.quads = quads.len() as u32;
+        self.timings.quad_area = area / window;
+    }
+}
+
 fn execute_draw_batches<'a>(
     render_pass: &mut wgpu::RenderPass<'a>,
     batches: &[DrawBatch],
@@ -2190,6 +2230,83 @@ mod tests {
     use crate::Context;
     use crate::style::Size;
 
+    fn collect_quads(ctx: &mut Context, w: u32, h: u32) -> Vec<QuadInstance> {
+        ctx.compute_layout(w as f32, h as f32);
+        ctx.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+        });
+        let mut quads = Vec::new();
+        let mut batches = Vec::new();
+        prepare_command_slice(
+            ctx.render_list().enumerate(),
+            w,
+            h,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            ctx,
+            &mut quads,
+            &mut batches,
+        );
+        quads
+    }
+
+    #[test]
+    fn test_invisible_boxes_emit_no_quads() {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        root.update_constraints(&mut ctx, |c| {
+            c.width = Size::Fixed(800);
+            c.height = Size::Fixed(600);
+        });
+        // Nothing to draw: no background, border colour without width,
+        // border width with a transparent colour, a transparent shadow.
+        let plain = ctx.create_node();
+        let colour_only = ctx.create_node();
+        colour_only.update_effects(&mut ctx, |e| e.border.color = crate::Color::red);
+        let width_only = ctx.create_node();
+        width_only.update_constraints(&mut ctx, |c| {
+            c.border = crate::style::Edges::all(2.0).into()
+        });
+        let clear_shadow = ctx.create_node();
+        clear_shadow.update_effects(&mut ctx, |e| e.box_shadow.blur_radius = 8.0);
+        // Visible: a background, a border, a shadow.
+        let filled = ctx.create_node();
+        filled.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
+        let bordered = ctx.create_node();
+        bordered.update_constraints(&mut ctx, |c| {
+            c.border = crate::style::Edges::all(1.0).into()
+        });
+        bordered.update_effects(&mut ctx, |e| e.border.color = crate::Color::blue);
+        let shadowed = ctx.create_node();
+        shadowed.update_effects(&mut ctx, |e| {
+            e.box_shadow.color = crate::Color::black;
+            e.box_shadow.blur_radius = 8.0;
+        });
+        for n in [
+            plain,
+            colour_only,
+            width_only,
+            clear_shadow,
+            filled,
+            bordered,
+            shadowed,
+        ] {
+            n.update_constraints(&mut ctx, |c| {
+                c.width = Size::Fixed(50);
+                c.height = Size::Fixed(50);
+            });
+            root.append(&mut ctx, n);
+        }
+        ctx.root_attach(root);
+
+        assert_eq!(collect_quads(&mut ctx, 800, 600).len(), 3);
+    }
+
     #[test]
     fn test_hierarchical_scale_cascading() {
         let mut ctx = Context::new();
@@ -2241,6 +2358,7 @@ mod tests {
             c.height = Size::Fixed(600);
             c.flex_direction = crate::FlexDirection::Column;
         });
+        root.update_effects(&mut ctx, |e| e.background = crate::Color::white.into());
 
         for i in 0..10 {
             let child = ctx.create_node();
@@ -2311,6 +2429,7 @@ mod tests {
             c.height = Size::Fixed(200);
             c.overflow = crate::Overflow::Scroll;
         });
+        scroll_container.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
 
         for _ in 0..5 {
             let item = ctx.create_node();
@@ -2318,6 +2437,7 @@ mod tests {
                 c.width = Size::Fixed(100);
                 c.height = Size::Fixed(50);
             });
+            item.update_effects(&mut ctx, |e| e.background = crate::Color::blue.into());
             scroll_container.append(&mut ctx, item);
         }
 
@@ -2539,6 +2659,7 @@ mod tests {
             c.border = crate::style::LengthEdges::all(2.0);
             c.overflow = crate::Overflow::Scroll;
         });
+        container.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
 
         let text_node = ctx.create_node();
         text_node.update_constraints(&mut ctx, |c| {
@@ -2692,10 +2813,8 @@ mod tests {
             &mut quad_instances,
             &mut draw_batches,
         );
-        assert!(!quad_instances.is_empty());
-        let q_suppressed = quad_instances[0];
-        assert_eq!(q_suppressed.color[3], 0.0);
-        assert_eq!(q_suppressed.shadow_offset[2], 0.0);
+        // Suppressed: background and shadow are hidden, so nothing is drawn.
+        assert!(quad_instances.is_empty());
     }
 
     #[test]
@@ -3003,11 +3122,9 @@ mod tests {
         assert_eq!(cb_quad.effects[3], 2.0); // 2.0 = ContentBox
         assert_eq!(cb_quad.padding_widths, [16.0, 12.0, 16.0, 12.0]);
 
-        let tb_quad = quad_instances
-            .iter()
-            .find(|q| q.gradient_params[0] == 1.0 && q.effects[3] == 3.0)
-            .expect("Text clip quad");
-        assert_eq!(tb_quad.effects[3], 3.0); // 3.0 = Text
+        // Text clip: the gradient is drawn by the text pipeline and the box
+        // has no border or shadow, so it emits no quad.
+        assert!(!quad_instances.iter().any(|q| q.effects[3] == 3.0));
     }
 }
 
