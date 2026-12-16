@@ -1116,10 +1116,42 @@ impl Context {
         }
     }
 
+    /// The morphable nodes of `root`'s subtree (`root` included), in tree
+    /// (pre-order) order: the order the views declare them and paint in.
+    pub fn morph_nodes_in_tree_order(&self, root: Node) -> Vec<Node> {
+        let mut out = Vec::new();
+        if self.morph_registry.is_empty() {
+            return out;
+        }
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            if self.morph_registry.contains_key(&node) {
+                out.push(node);
+            }
+            let first = stack.len();
+            stack.extend(node.children_iter(self));
+            stack[first..].reverse();
+        }
+        out
+    }
+
     /// Discovers matching pairs of morphable elements between an outgoing and incoming view subtree.
+    ///
+    /// Pairs come out in the tree order of their targets, so flights (which
+    /// all share one z-index) paint the way the incoming view would.
     pub fn find_morph_pairs(&self, out_root: Node, cur_root: Node) -> Vec<MorphPair> {
         let mut pairs = Vec::new();
-        for (id, nodes) in &self.morph_nodes_by_id {
+        let mut seen = std::collections::HashSet::new();
+        for target_node in self.morph_nodes_in_tree_order(cur_root) {
+            let Some(id) = self.morph_registry.get(&target_node).map(|i| &i.id) else {
+                continue;
+            };
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(nodes) = self.morph_nodes_by_id.get(id) else {
+                continue;
+            };
             let mut source = None;
             let mut target = None;
             for &node in nodes {

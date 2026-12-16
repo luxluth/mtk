@@ -145,6 +145,14 @@ pub struct Morphable<Id, V> {
 
 /// Wraps a view to mark it as a shared morphable element across page transitions.
 ///
+/// Flights paint in the order their targets appear in the incoming view: a
+/// background declared before the content flies under it.
+///
+/// Morphables do not nest: a flight carries the whole source and target
+/// subtrees, so a morphable inside another one rides along with the outer
+/// flight and its own flight is not seen. Keep morphables that fly together as
+/// siblings (a background beside the content, not around it).
+///
 /// # Examples
 /// ```no_run
 /// # use mtk::*;
@@ -767,6 +775,20 @@ impl<V> MorphScope<V> {
                 element.known_nodes.insert(id.clone(), first);
             }
         }
+
+        // Flights share one z-index and paint in the order their shuttles are
+        // created: follow the tree order of their targets, as the view does.
+        if element.active_morphs.len() > 1 {
+            let order: HashMap<Node, usize> = ctx
+                .morph_nodes_in_tree_order(element.container_node)
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| (n, i))
+                .collect();
+            element
+                .active_morphs
+                .sort_by_key(|f| order.get(&f.target_node).copied().unwrap_or(usize::MAX));
+        }
     }
 }
 
@@ -953,6 +975,68 @@ mod tests {
 
         let pairs_after = ctx.find_morph_pairs(root_a, root_b);
         assert_eq!(pairs_after.len(), 0);
+    }
+
+    /// Pairs come out in tree order, so flights (all at the same z-index)
+    /// paint in the order the views declare them.
+    #[test]
+    fn test_morph_pairs_follow_tree_order() {
+        let mut ctx = Context::new();
+        let ids: Vec<String> = (0..8).map(|i| format!("m{i}")).collect();
+
+        let root_a = ctx.create_node();
+        let root_b = ctx.create_node();
+        let mut built = Vec::new();
+        for id in &ids {
+            for root in [root_a, root_b] {
+                let v = text::<_, ()>(id.clone()).morph(id.clone());
+                let el = View::<()>::build(&v, &mut ctx);
+                root.append(&mut ctx, el.node);
+                built.push((v, el));
+            }
+        }
+
+        let pairs = ctx.find_morph_pairs(root_a, root_b);
+        let order: Vec<MorphId> = pairs.iter().map(|p| p.id.clone()).collect();
+        let expected: Vec<MorphId> = ids.iter().map(|id| MorphId::new(id.as_str())).collect();
+        assert_eq!(order, expected);
+
+        for (v, mut el) in built {
+            View::<()>::teardown(&v, &mut ctx, &mut el);
+        }
+    }
+
+    /// A morph scope starts its flights in the tree order of their targets.
+    #[test]
+    fn test_morph_scope_flights_follow_tree_order() {
+        use crate::ui::presence::presence;
+        use crate::ui::widgets::column;
+
+        let side = || {
+            column((
+                text::<_, ()>("bg").morph("bg"),
+                text::<_, ()>("cover").morph("cover"),
+                text::<_, ()>("title").morph("title"),
+                text::<_, ()>("artist").morph("artist"),
+                text::<_, ()>("time").morph("time"),
+            ))
+        };
+        let scope = |show_b: bool| {
+            morph_scope(column((
+                presence(!show_b, side()).duration_ms(200.0),
+                presence(show_b, side()).duration_ms(200.0),
+            )))
+        };
+
+        let mut ctx = Context::new();
+        let v1 = scope(false);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        let v2 = scope(true);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+
+        let order: Vec<String> = el.active_morphs.iter().map(|f| f.id.to_string()).collect();
+        assert_eq!(order, ["bg", "cover", "title", "artist", "time"]);
+        View::<()>::teardown(&v2, &mut ctx, &mut el);
     }
 
     #[test]
