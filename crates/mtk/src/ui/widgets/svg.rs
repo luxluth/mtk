@@ -111,18 +111,18 @@ impl<State, Msg> View<State> for Svg<Msg> {
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
-        let data = if self.style_opts != SvgStyle::default() {
-            self.data
-                .with_style(&self.style_opts)
-                .unwrap_or_else(|_| self.data.clone())
-        } else {
-            self.data.clone()
-        };
-
         if self.data.id != prev.data.id
             || self.fit != prev.fit
             || self.style_opts != prev.style_opts
         {
+            // Restyling re-parses the SVG: only do it when something changed.
+            let data = if self.style_opts != SvgStyle::default() {
+                self.data
+                    .with_style(&self.style_opts)
+                    .unwrap_or_else(|_| self.data.clone())
+            } else {
+                self.data.clone()
+            };
             ctx.svgs.borrow_mut().insert(element.node, (data, self.fit));
             element.node.set_dirty(ctx);
         }

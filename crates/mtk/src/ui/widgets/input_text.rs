@@ -101,8 +101,12 @@ impl InputText {
         };
         if let Some(ref style) = self.custom_style {
             let is_focused = Some(element.node) == ctx.focused_node();
+            // The focus style only overrides what it sets: a focus style that
+            // changes the border keeps the base text colour.
+            let focused_style;
             let custom_text_style = if is_focused && let Some(focus) = style.focus() {
-                &focus.base_text_style
+                focused_style = style.clone().merge(focus.clone());
+                &focused_style.base_text_style
             } else {
                 &style.base_text_style
             };
@@ -785,6 +789,28 @@ mod tests {
         // Editor MUST sync and clear even though it remains focused
         assert_eq!(element.editor.text(), "");
 
+        widget.teardown(&mut ctx, &mut element);
+    }
+
+    /// A focus style that only changes the border keeps the base text colour.
+    #[test]
+    fn test_focus_style_keeps_base_text_color() {
+        let white = crate::rgb!(250, 250, 250);
+        let widget = input_text().style(
+            Style::new()
+                .text_color(white)
+                .on_focus(|s| s.border(1.0, crate::rgb!(0, 0, 255))),
+        );
+        let mut ctx = Context::new();
+        let mut element = widget.build(&mut ctx);
+        ctx.request_focus(element.node);
+        widget.rebuild(&widget, &mut ctx, &mut element);
+
+        let info = element
+            .node
+            .get_text_userdata::<TextRenderInfo>(&ctx)
+            .unwrap();
+        assert_eq!(info.style.color, white);
         widget.teardown(&mut ctx, &mut element);
     }
 }

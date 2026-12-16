@@ -75,8 +75,10 @@ impl TextArea {
     fn sync_render_nodes(&self, ctx: &mut Context, element: &mut TextAreaInner) {
         let text_style = if let Some(ref style) = self.custom_style {
             let is_focused = Some(element.node) == ctx.focused_node();
+            // The focus style only overrides what it sets: a focus style that
+            // changes the border keeps the base text colour.
             if is_focused && let Some(focus) = style.focus() {
-                focus.base_text_style.clone()
+                style.clone().merge(focus.clone()).base_text_style
             } else {
                 style.base_text_style.clone()
             }

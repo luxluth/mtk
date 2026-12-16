@@ -203,6 +203,19 @@ impl<Msg, F> Chip<Msg, F> {
     }
 }
 
+/// Draws the chip's delete cross as the internal close icon. A "✕" text
+/// glyph is missing from most UI fonts, and finding a fallback font for it
+/// cost tens of milliseconds on first use.
+fn set_close_icon(ctx: &mut Context, node: Node, color: Color) {
+    if let Ok(data) = crate::image::SvgData::from_str_with_color(super::csd::CLOSE_ICON_SVG, color)
+    {
+        ctx.svgs
+            .borrow_mut()
+            .insert(node, (data, crate::image::ObjectFit::Contain));
+        node.set_dirty(ctx);
+    }
+}
+
 pub struct ChipElement {
     pub(crate) container_node: Node,
     pub(crate) label_node: Node,
@@ -249,17 +262,11 @@ where
 
         let delete_node = if self.on_delete.is_some() {
             let del_node = ctx.create_node();
-            del_node.set_text_with_userdata(
-                ctx,
-                "✕",
-                TextStyle {
-                    font_size: 11.0,
-                    font_weight: FontWeight::BOLD,
-                    color: self.text_color,
-                    wrap: false,
-                    ..Default::default()
-                },
-            );
+            del_node.update_constraints(ctx, |c| {
+                c.width = crate::style::Size::Fixed(10);
+                c.height = crate::style::Size::Fixed(10);
+            });
+            set_close_icon(ctx, del_node, self.text_color);
             container_node.append(ctx, del_node);
             Some(del_node)
         } else {
@@ -286,18 +293,10 @@ where
                     ..Default::default()
                 },
             );
-            if let Some(del) = element.delete_node {
-                del.set_text_with_userdata(
-                    ctx,
-                    "✕",
-                    TextStyle {
-                        font_size: 11.0,
-                        font_weight: FontWeight::BOLD,
-                        color: self.text_color,
-                        wrap: false,
-                        ..Default::default()
-                    },
-                );
+            if let Some(del) = element.delete_node
+                && self.text_color != prev.text_color
+            {
+                set_close_icon(ctx, del, self.text_color);
             }
         }
         if self.background != prev.background {
@@ -309,6 +308,7 @@ where
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
         if let Some(del) = element.delete_node {
+            ctx.svgs.borrow_mut().remove(&del);
             del.remove(ctx);
             ctx.destroy_node(del);
         }

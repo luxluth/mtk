@@ -99,6 +99,16 @@ pub struct StyledView<V> {
     pub(crate) style: Style,
 }
 
+impl<V> StyledView<V> {
+    /// Merges `style` over this view's style: what `style` sets wins, the rest
+    /// is kept. Without this, `.style(a).style(b)` would wrap the view twice and
+    /// the outer style would replace the inner one wholesale on the same node.
+    pub fn style(mut self, style: Style) -> Self {
+        self.style = self.style.merge(style);
+        self
+    }
+}
+
 impl<State, V: View<State>> View<State> for StyledView<V> {
     type Element = (V::Element, StyledViewState);
     type Message = V::Message;
@@ -1282,5 +1292,31 @@ mod tests {
         let none = grid_view(None);
         View::<()>::rebuild(&none, &three, &mut ctx, &mut el);
         assert!(ctx.layout.get_grid(node.0).is_none());
+    }
+
+    /// `.style(a).style(b)` merges `b` over `a` instead of replacing `a`.
+    #[test]
+    fn test_chained_style_calls_merge() {
+        use crate::ui::widgets::container;
+
+        let view = container((text::<_, ()>("A"),))
+            .style(
+                Style::new()
+                    .bg_color(crate::rgb!(200, 0, 0))
+                    .padding(Edges::all(4.0)),
+            )
+            .style(Style::new().margin_left(crate::style::Length::Auto));
+        let mut ctx = Context::new();
+        let el = View::<()>::build(&view, &mut ctx);
+        let node = View::<()>::get_node(&view, &el);
+
+        let cons = node.get_constraints(&ctx).unwrap();
+        assert_eq!(cons.margin.left, crate::style::Length::Auto);
+        assert_eq!(cons.padding, crate::style::LengthEdges::all(4.0));
+        let effects = ctx.effects.get(&node).cloned().unwrap();
+        assert_eq!(
+            effects.background,
+            crate::Background::Color(crate::rgb!(200, 0, 0))
+        );
     }
 }

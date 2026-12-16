@@ -736,3 +736,53 @@ fn test_grid_auto_columns_fit_fill_item_content() {
     assert_eq!((c0.x, c0.w, c0.h), (0.0, 40.0, 100.0));
     assert_eq!((c1.x, c1.w, c1.h), (40.0, 60.0, 100.0));
 }
+
+/// A `Fill` item stretches across its column even with the default
+/// `justify_items: Start`, and a 100%-wide child resolves against it.
+#[test]
+fn test_grid_fill_item_stretches_and_resolves_child_percent() {
+    let mut engine = LayoutEngine::new();
+    let root = engine.create_node();
+    engine.set_constraints(
+        root,
+        Constraints {
+            width: Size::Fixed(632),
+            layout_mode: LayoutMode::Grid,
+            column_gap: Length::Px(16.0),
+            ..Default::default()
+        },
+    );
+    engine.set_grid(
+        root,
+        GridTemplate {
+            columns: GridTrack::repeat(3, GridTrack::minmax(0.0, crate::GridTrackMax::Fr(1.0))),
+            ..Default::default()
+        },
+    );
+    let tile = engine.create_node();
+    engine.set_constraints(
+        tile,
+        Constraints {
+            width: Size::Fill,
+            ..Default::default()
+        },
+    );
+    engine.append(root, tile);
+    let frame = engine.create_node();
+    engine.set_constraints(
+        frame,
+        Constraints {
+            width: Size::Percent(1.0),
+            height: Size::Fixed(170),
+            ..Default::default()
+        },
+    );
+    engine.append(tile, frame);
+    engine.root_attach(root);
+    engine.compute_layout(632.0, 400.0, dummy_measure);
+
+    // (632 - 2 * 16) / 3 = 200 per column.
+    assert_eq!(engine.get_computed(tile).unwrap().w, 200.0);
+    let f = *engine.get_computed(frame).unwrap();
+    assert_eq!((f.w, f.h), (200.0, 170.0));
+}
