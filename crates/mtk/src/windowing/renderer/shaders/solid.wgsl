@@ -27,23 +27,25 @@ struct VertexInput {
 }
 
 struct VertexOutput {
+    // Everything but fragP is the same for the whole box: flat, so the GPU
+    // does not interpolate it per pixel.
     @builtin(position) clip_position: vec4<f32>,
     @location(0) fragP: vec2<f32>,
-    @location(1) fragQuadSize: vec2<f32>,
-    @location(2) fragBorderRadii: vec4<f32>,
-    @location(3) fragColor: vec4<f32>,
-    @location(4) fragBorderColor: vec4<f32>,
-    @location(5) fragBorderWidths: vec4<f32>,
-    @location(6) fragShadowColor: vec4<f32>,
-    @location(7) fragShadowOffset: vec4<f32>,
-    @location(8) fragShadowParams: vec4<f32>,
-    @location(9) fragEffects: vec4<f32>,
-    @location(10) fragClipRect: vec4<f32>,
-    @location(11) fragGradientColor: vec4<f32>,
-    @location(12) fragGradientColor2: vec4<f32>,
-    @location(13) fragGradientParams: vec4<f32>,
-    @location(14) fragGradientStops: vec4<f32>,
-    @location(15) fragPaddingWidths: vec4<f32>,
+    @location(1) @interpolate(flat) fragQuadSize: vec2<f32>,
+    @location(2) @interpolate(flat) fragBorderRadii: vec4<f32>,
+    @location(3) @interpolate(flat) fragColor: vec4<f32>,
+    @location(4) @interpolate(flat) fragBorderColor: vec4<f32>,
+    @location(5) @interpolate(flat) fragBorderWidths: vec4<f32>,
+    @location(6) @interpolate(flat) fragShadowColor: vec4<f32>,
+    @location(7) @interpolate(flat) fragShadowOffset: vec4<f32>,
+    @location(8) @interpolate(flat) fragShadowParams: vec4<f32>,
+    @location(9) @interpolate(flat) fragEffects: vec4<f32>,
+    @location(10) @interpolate(flat) fragClipRect: vec4<f32>,
+    @location(11) @interpolate(flat) fragGradientColor: vec4<f32>,
+    @location(12) @interpolate(flat) fragGradientColor2: vec4<f32>,
+    @location(13) @interpolate(flat) fragGradientParams: vec4<f32>,
+    @location(14) @interpolate(flat) fragGradientStops: vec4<f32>,
+    @location(15) @interpolate(flat) fragPaddingWidths: vec4<f32>,
 }
 
 @vertex
@@ -184,11 +186,6 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
 
-    let dist = sdRoundedBox(p, b, in.fragBorderRadii);
-
-    // Outer edge alpha (smooth anti-aliasing)
-    let outer_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, dist), 0.0, 1.0);
-
     var base_color = in.fragColor;
     let grad_type = in.fragGradientParams.x;
 
@@ -228,6 +225,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
+
+    // Fast path: most of a box's pixels sit well inside it, where the
+    // edges, corners, border and an outer shadow cannot reach. Without a
+    // blur, an inset shadow or a content-box clip, such a pixel is just the
+    // background colour: skip the rest.
+    let r = in.fragBorderRadii;
+    let bw = in.fragBorderWidths;
+    let edge = max(max(max(r.x, r.y), max(r.z, r.w)), max(max(bw.x, bw.y), max(bw.z, bw.w))) + 1.0;
+    if in.fragEffects.x <= 0.0 && in.fragShadowParams.x < 0.5 && in.fragEffects.w < 1.5
+        && all(abs(p) < b - vec2<f32>(edge)) {
+        let a = base_color.a * in.fragShadowParams.w;
+        if a <= 0.001 {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(base_color.rgb, a);
+    }
+
+    let dist = sdRoundedBox(p, b, in.fragBorderRadii);
+
+    // Outer edge alpha (smooth anti-aliasing)
+    let outer_alpha = clamp(1.0 - smoothstep(-0.75, 0.75, dist), 0.0, 1.0);
 
     let vibrancy = in.fragEffects.x;
     let vibrancy_darkness = in.fragEffects.y;

@@ -25,9 +25,10 @@ var<immediate> imm: ImmediateData;
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) fragP: vec2<f32>,
-    @location(1) fragQuadSize: vec2<f32>,
-    @location(2) fragBorderRadii: vec4<f32>,
-    @location(3) fragAlpha: f32,
+    // Constant over the quad: flat, so not interpolated per pixel.
+    @location(1) @interpolate(flat) fragQuadSize: vec2<f32>,
+    @location(2) @interpolate(flat) fragBorderRadii: vec4<f32>,
+    @location(3) @interpolate(flat) fragAlpha: f32,
 }
 
 @group(0) @binding(0) var t_texture: texture_2d<f32>;
