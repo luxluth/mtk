@@ -7,7 +7,7 @@ use mtk::animation::Curve;
 use mtk::image::{ImageData, ObjectFit, SvgData};
 use mtk::style::{
     AlignItems, BackgroundClip, Edges, GridPlacement, GridTrack, GridTrackMax, JustifyContent,
-    Length, LengthEdges, PositionStrategy, Size, Style, TextStyle,
+    Length, LengthEdges, Overflow, PositionStrategy, Size, Style, TextStyle,
 };
 use mtk::text::TextSpan;
 use mtk::text_property::{Alignment, FontWeight};
@@ -364,8 +364,9 @@ where
 }
 
 /// A page: its sections stacked in a scrolling column. Pages are absolutely
-/// positioned so the outgoing and incoming page overlap during transitions.
-fn page<V>(sections: V) -> BoxedView<GalleryState, GalleryMsg>
+/// positioned so the outgoing and incoming page overlap during transitions,
+/// and opaque so they do not show through each other.
+fn page<V>(t: Theme, sections: V) -> BoxedView<GalleryState, GalleryMsg>
 where
     V: mtk::ui::ViewSequence<GalleryState, Message = GalleryMsg> + 'static,
     V::Elements: 'static,
@@ -392,7 +393,8 @@ where
                 right: Length::Px(0.0),
             })
             .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0)),
+            .height(Size::Percent(1.0))
+            .bg_color(t.app_bg),
     )
     .boxed()
 }
@@ -585,7 +587,13 @@ fn app(state: &GalleryState) -> impl View<GalleryState, Message = GalleryMsg> + 
                 }
             },
         ),))
-        .style(Style::new().width(Size::Percent(1.0)).height(Size::Fill)),
+        .style(
+            Style::new()
+                .width(Size::Percent(1.0))
+                .height(Size::Fill)
+                // Keep sliding pages off the sidebar and header.
+                .overflow(Overflow::Hidden),
+        ),
     ))
     .style(Style::new().width(Size::Fill).height(Size::Fill));
 
@@ -608,86 +616,89 @@ fn app(state: &GalleryState) -> impl View<GalleryState, Message = GalleryMsg> + 
 // ==========================================
 
 fn buttons_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, GalleryMsg> {
-    page((
-        section(
-            t,
-            "Variants",
-            "Primary, secondary, danger, custom background and disabled. Hover each for its tooltip.",
-            column((
+    page(
+        t,
+        (
+            section(
+                t,
+                "Variants",
+                "Primary, secondary, danger, custom background and disabled. Hover each for its tooltip.",
+                column((
+                    cluster(
+                        10.0,
+                        (
+                            button("Increment")
+                                .on_click(GalleryMsg::Increment)
+                                .tooltip("Adds one to the counter"),
+                            button("Decrement")
+                                .secondary()
+                                .on_click(GalleryMsg::Decrement)
+                                .tooltip("Subtracts one"),
+                            button("Reset")
+                                .danger()
+                                .on_click(GalleryMsg::Reset)
+                                .tooltip("Back to zero")
+                                .placement(TooltipPlacement::Bottom)
+                                .animation(TooltipAnimation::FadeAndScale)
+                                .delay_ms(400),
+                            button("Gradient")
+                                .background(LinearGradient::horizontal(
+                                    rgb!(99, 102, 241),
+                                    rgb!(236, 72, 153),
+                                ))
+                                .tooltip("LinearGradient background")
+                                .placement(TooltipPlacement::Bottom),
+                            button("Disabled").disabled(true).tooltip("Not clickable"),
+                        ),
+                    ),
+                    row((
+                        label("Counter", 13.0, FontWeight::MEDIUM, t.muted),
+                        label(&state.counter.to_string(), 28.0, FontWeight::BOLD, t.accent),
+                    ))
+                    .style(Style::new().gap(12.0).align_items(AlignItems::Center)),
+                ))
+                .style(Style::new().gap(18.0).width(Size::Percent(1.0))),
+            ),
+            section(
+                t,
+                "Custom styles",
+                "Any button takes a full Style: hover and pressed states animate with transitions.",
                 cluster(
                     10.0,
                     (
-                        button("Increment")
-                            .on_click(GalleryMsg::Increment)
-                            .tooltip("Adds one to the counter"),
-                        button("Decrement")
-                            .secondary()
-                            .on_click(GalleryMsg::Decrement)
-                            .tooltip("Subtracts one"),
-                        button("Reset")
-                            .danger()
-                            .on_click(GalleryMsg::Reset)
-                            .tooltip("Back to zero")
-                            .placement(TooltipPlacement::Bottom)
-                            .animation(TooltipAnimation::FadeAndScale)
-                            .delay_ms(400),
-                        button("Gradient")
-                            .background(LinearGradient::horizontal(
-                                rgb!(99, 102, 241),
-                                rgb!(236, 72, 153),
-                            ))
-                            .tooltip("LinearGradient background")
-                            .placement(TooltipPlacement::Bottom),
-                        button("Disabled").disabled(true).tooltip("Not clickable"),
-                    ),
-                ),
-                row((
-                    label("Counter", 13.0, FontWeight::MEDIUM, t.muted),
-                    label(&state.counter.to_string(), 28.0, FontWeight::BOLD, t.accent),
-                ))
-                .style(Style::new().gap(12.0).align_items(AlignItems::Center)),
-            ))
-            .style(Style::new().gap(18.0).width(Size::Percent(1.0))),
-        ),
-        section(
-            t,
-            "Custom styles",
-            "Any button takes a full Style: hover and pressed states animate with transitions.",
-            cluster(
-                10.0,
-                (
-                    button("Outline").style(
-                        Style::new()
-                            .padding(Edges::symmetric(16.0, 9.0))
-                            .corner_radius(8.0)
-                            .bg_color(rgba!(0, 0, 0, 0))
-                            .border(1.0, t.accent)
-                            .text_color(t.accent)
-                            .transition_all(150.0, Curve::ease_out())
-                            .on_hover(|s| s.bg_color(t.accent_soft)),
-                    ),
-                    button("Pill").style(
-                        Style::new()
-                            .padding(Edges::symmetric(20.0, 9.0))
-                            .corner_radius(999.0)
-                            .bg_color(t.text)
-                            .text_color(t.surface)
-                            .transition_all(150.0, Curve::ease_out())
-                            .on_active(|s| s.scale(0.96)),
-                    ),
-                    button("Ghost").style(
-                        Style::new()
-                            .padding(Edges::symmetric(16.0, 9.0))
-                            .corner_radius(8.0)
-                            .bg_color(rgba!(0, 0, 0, 0))
-                            .text_color(t.muted)
-                            .transition_all(150.0, Curve::ease_out())
-                            .on_hover(|s| s.bg_color(t.surface_alt).text_color(t.text)),
+                        button("Outline").style(
+                            Style::new()
+                                .padding(Edges::symmetric(16.0, 9.0))
+                                .corner_radius(8.0)
+                                .bg_color(rgba!(0, 0, 0, 0))
+                                .border(1.0, t.accent)
+                                .text_color(t.accent)
+                                .transition_all(150.0, Curve::ease_out())
+                                .on_hover(|s| s.bg_color(t.accent_soft)),
+                        ),
+                        button("Pill").style(
+                            Style::new()
+                                .padding(Edges::symmetric(20.0, 9.0))
+                                .corner_radius(999.0)
+                                .bg_color(t.text)
+                                .text_color(t.surface)
+                                .transition_all(150.0, Curve::ease_out())
+                                .on_active(|s| s.scale(0.96)),
+                        ),
+                        button("Ghost").style(
+                            Style::new()
+                                .padding(Edges::symmetric(16.0, 9.0))
+                                .corner_radius(8.0)
+                                .bg_color(rgba!(0, 0, 0, 0))
+                                .text_color(t.muted)
+                                .transition_all(150.0, Curve::ease_out())
+                                .on_hover(|s| s.bg_color(t.surface_alt).text_color(t.text)),
+                        ),
                     ),
                 ),
             ),
         ),
-    ))
+    )
 }
 
 fn selection_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, GalleryMsg> {
@@ -696,60 +707,63 @@ fn selection_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gal
         "Balanced (60 fps)".to_string(),
         "Power saver (30 fps)".to_string(),
     ];
-    page((
-        section(
-            t,
-            "Checkboxes",
-            "Independent on/off choices, with a disabled example.",
-            cluster(
-                24.0,
-                (
-                    checkbox(state.notifications)
-                        .label("Push notifications")
-                        .label_color(t.text)
-                        .on_toggle(GalleryMsg::SetNotifications),
-                    checkbox(state.analytics)
-                        .label("Usage analytics")
-                        .label_color(t.text)
-                        .on_toggle(GalleryMsg::SetAnalytics),
-                    checkbox(true)
-                        .label("Required (disabled)")
-                        .label_color(t.muted)
-                        .disabled(true),
+    page(
+        t,
+        (
+            section(
+                t,
+                "Checkboxes",
+                "Independent on/off choices, with a disabled example.",
+                cluster(
+                    24.0,
+                    (
+                        checkbox(state.notifications)
+                            .label("Push notifications")
+                            .label_color(t.text)
+                            .on_toggle(GalleryMsg::SetNotifications),
+                        checkbox(state.analytics)
+                            .label("Usage analytics")
+                            .label_color(t.text)
+                            .on_toggle(GalleryMsg::SetAnalytics),
+                        checkbox(true)
+                            .label("Required (disabled)")
+                            .label_color(t.muted)
+                            .disabled(true),
+                    ),
                 ),
             ),
-        ),
-        section(
-            t,
-            "Switches",
-            "Animated toggles for settings that apply immediately.",
-            cluster(
-                28.0,
-                (
-                    switch(state.auto_save)
-                        .label("Auto-save")
-                        .label_color(t.text)
-                        .on_toggle(GalleryMsg::SetAutoSave),
-                    switch(state.dark_mode)
-                        .label("Dark theme")
-                        .label_color(t.text)
-                        .on_toggle(GalleryMsg::SetDarkMode),
-                    switch(false)
-                        .label("Locked (disabled)")
-                        .label_color(t.muted)
-                        .disabled(true),
+            section(
+                t,
+                "Switches",
+                "Animated toggles for settings that apply immediately.",
+                cluster(
+                    28.0,
+                    (
+                        switch(state.auto_save)
+                            .label("Auto-save")
+                            .label_color(t.text)
+                            .on_toggle(GalleryMsg::SetAutoSave),
+                        switch(state.dark_mode)
+                            .label("Dark theme")
+                            .label_color(t.text)
+                            .on_toggle(GalleryMsg::SetDarkMode),
+                        switch(false)
+                            .label("Locked (disabled)")
+                            .label_color(t.muted)
+                            .disabled(true),
+                    ),
                 ),
             ),
+            section(
+                t,
+                "Radio group",
+                "One choice out of several.",
+                radio_group(state.frequency, profiles, GalleryMsg::SelectFrequency)
+                    .label_color(t.text)
+                    .active_color(t.accent),
+            ),
         ),
-        section(
-            t,
-            "Radio group",
-            "One choice out of several.",
-            radio_group(state.frequency, profiles, GalleryMsg::SelectFrequency)
-                .label_color(t.text)
-                .active_color(t.accent),
-        ),
-    ))
+    )
 }
 
 fn inputs_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, GalleryMsg> {
@@ -758,45 +772,48 @@ fn inputs_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Galler
     } else {
         format!("Signed in as @{}", state.username)
     };
-    page((
-        section(
-            t,
-            "Text field",
-            "Single line, with placeholder, selection, clipboard and IME support.",
-            column((
-                caption(t, "Handle"),
-                adapt(
-                    input_text()
-                        .placeholder("Enter a username…")
-                        .style(input_style(t, 40)),
-                    GalleryState::username,
-                    GalleryMsg::SetUsername,
-                ),
-                paragraph(&preview, t.muted),
-            ))
-            .style(Style::new().gap(8.0).width(Size::Percent(1.0))),
+    page(
+        t,
+        (
+            section(
+                t,
+                "Text field",
+                "Single line, with placeholder, selection, clipboard and IME support.",
+                column((
+                    caption(t, "Handle"),
+                    adapt(
+                        input_text()
+                            .placeholder("Enter a username…")
+                            .style(input_style(t, 40)),
+                        GalleryState::username,
+                        GalleryMsg::SetUsername,
+                    ),
+                    paragraph(&preview, t.muted),
+                ))
+                .style(Style::new().gap(8.0).width(Size::Percent(1.0))),
+            ),
+            section(
+                t,
+                "Text area",
+                "Multi-line editing with undo (Ctrl+Z) and redo (Ctrl+Shift+Z).",
+                column((
+                    caption(t, "Bio"),
+                    adapt(
+                        text_area().style(input_style(t, 120)),
+                        GalleryState::bio,
+                        GalleryMsg::SetBio,
+                    ),
+                    label(
+                        &format!("{} characters", state.bio.chars().count()),
+                        12.0,
+                        FontWeight::NORMAL,
+                        t.muted,
+                    ),
+                ))
+                .style(Style::new().gap(8.0).width(Size::Percent(1.0))),
+            ),
         ),
-        section(
-            t,
-            "Text area",
-            "Multi-line editing with undo (Ctrl+Z) and redo (Ctrl+Shift+Z).",
-            column((
-                caption(t, "Bio"),
-                adapt(
-                    text_area().style(input_style(t, 120)),
-                    GalleryState::bio,
-                    GalleryMsg::SetBio,
-                ),
-                label(
-                    &format!("{} characters", state.bio.chars().count()),
-                    12.0,
-                    FontWeight::NORMAL,
-                    t.muted,
-                ),
-            ))
-            .style(Style::new().gap(8.0).width(Size::Percent(1.0))),
-        ),
-    ))
+    )
 }
 
 fn feedback_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, GalleryMsg> {
@@ -820,58 +837,61 @@ fn feedback_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gall
         })
         .collect();
 
-    page((
-        section(
-            t,
-            "Sliders & progress",
-            "A slider drives the progress bar below it; the last bar is indeterminate.",
-            column((
-                value_row("Volume", format!("{:.0}%", state.volume)),
-                slider(state.volume, 0.0, 100.0).on_change(GalleryMsg::SetVolume),
-                progress_bar(state.volume / 100.0).fill_color(t.accent),
-                value_row("Brightness", format!("{:.0}%", state.brightness)),
-                slider(state.brightness, 0.0, 100.0).on_change(GalleryMsg::SetBrightness),
-                progress_bar(state.brightness / 100.0).fill_color(rgb!(245, 158, 11)),
-                value_row("Background sync", "running".into()),
-                progress_bar(0.0)
-                    .indeterminate(true)
-                    .fill_color(rgb!(168, 85, 247)),
-            ))
-            .style(Style::new().gap(10.0).width(Size::Percent(1.0))),
-        ),
-        section(
-            t,
-            "Badges",
-            "Status pills in four tones.",
-            cluster(
-                8.0,
-                (
-                    badge("Healthy").success(),
-                    badge("Syncing").info(),
-                    badge("Degraded").warning(),
-                    badge("Offline").error(),
+    page(
+        t,
+        (
+            section(
+                t,
+                "Sliders & progress",
+                "A slider drives the progress bar below it; the last bar is indeterminate.",
+                column((
+                    value_row("Volume", format!("{:.0}%", state.volume)),
+                    slider(state.volume, 0.0, 100.0).on_change(GalleryMsg::SetVolume),
+                    progress_bar(state.volume / 100.0).fill_color(t.accent),
+                    value_row("Brightness", format!("{:.0}%", state.brightness)),
+                    slider(state.brightness, 0.0, 100.0).on_change(GalleryMsg::SetBrightness),
+                    progress_bar(state.brightness / 100.0).fill_color(rgb!(245, 158, 11)),
+                    value_row("Background sync", "running".into()),
+                    progress_bar(0.0)
+                        .indeterminate(true)
+                        .fill_color(rgb!(168, 85, 247)),
+                ))
+                .style(Style::new().gap(10.0).width(Size::Percent(1.0))),
+            ),
+            section(
+                t,
+                "Badges",
+                "Status pills in four tones.",
+                cluster(
+                    8.0,
+                    (
+                        badge("Healthy").success(),
+                        badge("Syncing").info(),
+                        badge("Degraded").warning(),
+                        badge("Offline").error(),
+                    ),
                 ),
             ),
+            section(
+                t,
+                "Chips",
+                "Removable tags in a wrapping row. Click × to remove one.",
+                column((
+                    row(tags).style(
+                        Style::new()
+                            .width(Size::Percent(1.0))
+                            .gap(8.0)
+                            .wrap()
+                            .align_items(AlignItems::Center),
+                    ),
+                    button("Restore tags")
+                        .secondary()
+                        .on_click(GalleryMsg::ResetTags),
+                ))
+                .style(Style::new().gap(14.0).width(Size::Percent(1.0))),
+            ),
         ),
-        section(
-            t,
-            "Chips",
-            "Removable tags in a wrapping row. Click × to remove one.",
-            column((
-                row(tags).style(
-                    Style::new()
-                        .width(Size::Percent(1.0))
-                        .gap(8.0)
-                        .wrap()
-                        .align_items(AlignItems::Center),
-                ),
-                button("Restore tags")
-                    .secondary()
-                    .on_click(GalleryMsg::ResetTags),
-            ))
-            .style(Style::new().gap(14.0).width(Size::Percent(1.0))),
-        ),
-    ))
+    )
 }
 
 fn overlays_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, GalleryMsg> {
@@ -881,58 +901,61 @@ fn overlays_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gall
         "taffy (layout)".to_string(),
         "Parley (text)".to_string(),
     ];
-    page((
-        section(
-            t,
-            "Layers",
-            "A full-height sheet and a centred modal, each on its own layer with a scrim.",
-            cluster(
-                10.0,
-                (
-                    button("Open sheet").on_click(GalleryMsg::OpenPlayer(true)),
-                    button("Open modal")
-                        .secondary()
-                        .on_click(GalleryMsg::OpenModal(true)),
+    page(
+        t,
+        (
+            section(
+                t,
+                "Layers",
+                "A full-height sheet and a centred modal, each on its own layer with a scrim.",
+                cluster(
+                    10.0,
+                    (
+                        button("Open sheet").on_click(GalleryMsg::OpenPlayer(true)),
+                        button("Open modal")
+                            .secondary()
+                            .on_click(GalleryMsg::OpenModal(true)),
+                    ),
+                ),
+            ),
+            section(
+                t,
+                "Dropdown",
+                "A select menu drawn in an overlay above the page.",
+                dropdown(Some(state.framework), presets)
+                    .background(t.input_bg)
+                    .text_color(t.text)
+                    .border_color(t.input_border)
+                    .on_select(GalleryMsg::SelectFramework),
+            ),
+            section(
+                t,
+                "Tooltip placement",
+                "Tooltips anchor to any side of their target.",
+                cluster(
+                    10.0,
+                    (
+                        button("Top")
+                            .secondary()
+                            .tooltip("Above")
+                            .placement(TooltipPlacement::Top),
+                        button("Bottom")
+                            .secondary()
+                            .tooltip("Below")
+                            .placement(TooltipPlacement::Bottom),
+                        button("Left")
+                            .secondary()
+                            .tooltip("To the left")
+                            .placement(TooltipPlacement::Left),
+                        button("Right")
+                            .secondary()
+                            .tooltip("To the right")
+                            .placement(TooltipPlacement::Right),
+                    ),
                 ),
             ),
         ),
-        section(
-            t,
-            "Dropdown",
-            "A select menu drawn in an overlay above the page.",
-            dropdown(Some(state.framework), presets)
-                .background(t.input_bg)
-                .text_color(t.text)
-                .border_color(t.input_border)
-                .on_select(GalleryMsg::SelectFramework),
-        ),
-        section(
-            t,
-            "Tooltip placement",
-            "Tooltips anchor to any side of their target.",
-            cluster(
-                10.0,
-                (
-                    button("Top")
-                        .secondary()
-                        .tooltip("Above")
-                        .placement(TooltipPlacement::Top),
-                    button("Bottom")
-                        .secondary()
-                        .tooltip("Below")
-                        .placement(TooltipPlacement::Bottom),
-                    button("Left")
-                        .secondary()
-                        .tooltip("To the left")
-                        .placement(TooltipPlacement::Left),
-                    button("Right")
-                        .secondary()
-                        .tooltip("To the right")
-                        .placement(TooltipPlacement::Right),
-                ),
-            ),
-        ),
-    ))
+    )
 }
 
 fn typography_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
@@ -988,38 +1011,41 @@ fn typography_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
             .bg_color(t.surface_alt),
     );
 
-    page((
-        section(
-            t,
-            "Type scale",
-            "Sizes and weights used through the gallery.",
-            scale,
-        ),
-        section(
-            t,
-            "Rich text",
-            "Coloured, bold and hoverable spans over one text run.",
-            code_block,
-        ),
-        section(
-            t,
-            "Gradient text",
-            "A background gradient clipped to the glyphs.",
-            text("Native, fast, and pretty").style(
-                Style::new()
-                    .bg_gradient(LinearGradient::horizontal(
-                        rgb!(99, 102, 241),
-                        rgb!(236, 72, 153),
-                    ))
-                    .bg_clip(BackgroundClip::Text)
-                    .set_text_style(TextStyle {
-                        font_size: 30.0,
-                        font_weight: FontWeight::EXTRA_BOLD,
-                        ..Default::default()
-                    }),
+    page(
+        t,
+        (
+            section(
+                t,
+                "Type scale",
+                "Sizes and weights used through the gallery.",
+                scale,
+            ),
+            section(
+                t,
+                "Rich text",
+                "Coloured, bold and hoverable spans over one text run.",
+                code_block,
+            ),
+            section(
+                t,
+                "Gradient text",
+                "A background gradient clipped to the glyphs.",
+                text("Native, fast, and pretty").style(
+                    Style::new()
+                        .bg_gradient(LinearGradient::horizontal(
+                            rgb!(99, 102, 241),
+                            rgb!(236, 72, 153),
+                        ))
+                        .bg_clip(BackgroundClip::Text)
+                        .set_text_style(TextStyle {
+                            font_size: 30.0,
+                            font_weight: FontWeight::EXTRA_BOLD,
+                            ..Default::default()
+                        }),
+                ),
             ),
         ),
-    ))
+    )
 }
 
 fn media_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, GalleryMsg> {
@@ -1106,12 +1132,15 @@ fn media_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gallery
             .gap(16.0),
     );
 
-    page((section(
+    page(
         t,
-        "Images, SVG and canvas",
-        "Each tile is one widget; the grid uses three equal minmax(0, 1fr) columns.",
-        grid,
-    ),))
+        (section(
+            t,
+            "Images, SVG and canvas",
+            "Each tile is one widget; the grid uses three equal minmax(0, 1fr) columns.",
+            grid,
+        ),),
+    )
 }
 
 fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
@@ -1180,24 +1209,27 @@ fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
         })
         .collect();
 
-    page((
-        section(
-            t,
-            "Virtual list",
-            "10,000 rows; only the visible ones exist as nodes.",
-            list,
+    page(
+        t,
+        (
+            section(
+                t,
+                "Virtual list",
+                "10,000 rows; only the visible ones exist as nodes.",
+                list,
+            ),
+            section(
+                t,
+                "Horizontal scroll",
+                "A scroll view locked to the x axis. Shift + wheel, or drag the scrollbar.",
+                scroll_view(
+                    row(swatches).style(Style::new().gap(12.0).padding(Edges::symmetric(0.0, 4.0))),
+                )
+                .axis(ScrollAxis::Horizontal)
+                .style(Style::new().width(Size::Percent(1.0))),
+            ),
         ),
-        section(
-            t,
-            "Horizontal scroll",
-            "A scroll view locked to the x axis. Shift + wheel, or drag the scrollbar.",
-            scroll_view(
-                row(swatches).style(Style::new().gap(12.0).padding(Edges::symmetric(0.0, 4.0))),
-            )
-            .axis(ScrollAxis::Horizontal)
-            .style(Style::new().width(Size::Percent(1.0))),
-        ),
-    ))
+    )
 }
 
 fn hue_to_rgb(h: f32) -> (u8, u8, u8) {
@@ -1286,39 +1318,42 @@ fn layout_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
         )
     };
 
-    page((
-        section(
-            t,
-            "Grid",
-            "Three 1fr columns with column and row spans, placed automatically.",
-            grid,
-        ),
-        section(
-            t,
-            "Auto margins",
-            "An auto margin takes the free space on its side: push to the end, or centre.",
-            column((toolbar, centred)).style(Style::new().gap(10.0).width(Size::Percent(1.0))),
-        ),
-        section(
-            t,
-            "Percentages",
-            "Padding, gaps, min/max sizes and offsets accept percentages of the parent.",
-            percent,
-        ),
-        section(
-            t,
-            "Background clip",
-            "Where the background stops: border box, padding box, content box.",
-            cluster(
-                12.0,
-                (
-                    clip_box("border-box", BackgroundClip::BorderBox),
-                    clip_box("padding-box", BackgroundClip::PaddingBox),
-                    clip_box("content-box", BackgroundClip::ContentBox),
+    page(
+        t,
+        (
+            section(
+                t,
+                "Grid",
+                "Three 1fr columns with column and row spans, placed automatically.",
+                grid,
+            ),
+            section(
+                t,
+                "Auto margins",
+                "An auto margin takes the free space on its side: push to the end, or centre.",
+                column((toolbar, centred)).style(Style::new().gap(10.0).width(Size::Percent(1.0))),
+            ),
+            section(
+                t,
+                "Percentages",
+                "Padding, gaps, min/max sizes and offsets accept percentages of the parent.",
+                percent,
+            ),
+            section(
+                t,
+                "Background clip",
+                "Where the background stops: border box, padding box, content box.",
+                cluster(
+                    12.0,
+                    (
+                        clip_box("border-box", BackgroundClip::BorderBox),
+                        clip_box("padding-box", BackgroundClip::PaddingBox),
+                        clip_box("content-box", BackgroundClip::ContentBox),
+                    ),
                 ),
             ),
         ),
-    ))
+    )
 }
 
 // ==========================================
