@@ -197,7 +197,7 @@ fn main() {
                     Style::new()
                         .padding(Edges::all(10.0))
                         .set_text_style(TextStyle {
-                            font_size: 20.0,
+                            font_size: mtk::style::Length::Px(20.0),
                             color: clr!(white),
                             ..Default::default()
                         }),
@@ -206,7 +206,7 @@ fn main() {
                     .style(Style::new().gap(12.0).padding(Edges::symmetric(0.0, 6.0))),
                 text(status_info).style(Style::new().padding(Edges::all(5.0)).set_text_style(
                     TextStyle {
-                        font_size: 13.0,
+                        font_size: mtk::style::Length::Px(13.0),
                         color: rgba!(200, 200, 220, 200),
                         ..Default::default()
                     },

@@ -1236,7 +1236,7 @@ fn rounded_clip_radii(
             let r = context
                 .effects
                 .get(&node)
-                .map(|e| e.border.radius)
+                .map(|e| e.border.radius.resolve(comp.w, comp.h, &context.units()))
                 .unwrap_or_default();
             let outer = css_corner_radii([r.tl, r.tr, r.br, r.bl], comp.w, comp.h);
             let bd = comp.border;
@@ -1433,20 +1433,24 @@ fn prepare_command_slice<'a, I>(
 
             let effective_alpha = compute_effective_opacity(context, node);
 
-            let border_radii = [
-                effects.border.radius.tl * scale_factor,
-                effects.border.radius.tr * scale_factor,
-                effects.border.radius.br * scale_factor,
-                effects.border.radius.bl * scale_factor,
-            ];
+            // Resolved against the box: a percentage of its shorter side.
+            let r = effects
+                .border
+                .radius
+                .resolve(computed.w, computed.h, &context.units())
+                .scaled(scale_factor);
+            let border_radii = [r.tl, r.tr, r.br, r.bl];
 
             let shadow_scale = scale_factor;
+            let units = context.units();
             let make_shadow_data = |s: &crate::effects::BoxShadow| {
+                // Resolved against the box, then to physical pixels.
+                let g = s.resolve(computed.w, computed.h, &units);
                 let offset = [
-                    s.offset[0] * shadow_scale,
-                    s.offset[1] * shadow_scale,
-                    s.blur_radius * shadow_scale,
-                    s.spread_radius * shadow_scale,
+                    g.offset[0] * shadow_scale,
+                    g.offset[1] * shadow_scale,
+                    g.blur_radius * shadow_scale,
+                    g.spread_radius * shadow_scale,
                 ];
                 let params = [if s.inset { 1.0 } else { 0.0 }, 0.0, 0.0, effective_alpha];
                 let color: [f32; 4] = s.color.into();
@@ -1958,12 +1962,16 @@ fn prepare_command_slice<'a, I>(
                     let track_bottom = track_top + track_h;
                     let thumb_y = track_top + scroll_pct * (track_h - thumb_h);
 
-                    let border_radii = [
-                        scrollbar_style.radius.tl * scale_factor,
-                        scrollbar_style.radius.tr * scale_factor,
-                        scrollbar_style.radius.br * scale_factor,
-                        scrollbar_style.radius.bl * scale_factor,
-                    ];
+                    // Resolved against the thumb (a percentage of its thickness).
+                    let r = scrollbar_style
+                        .radius
+                        .resolve(
+                            thumb_w / scale_factor,
+                            thumb_h / scale_factor,
+                            &context.units(),
+                        )
+                        .scaled(scale_factor);
+                    let border_radii = [r.tl, r.tr, r.br, r.bl];
 
                     // Material 3 segmented track quads
                     if let Some(track_color) = scrollbar_style.track_color {
@@ -2081,12 +2089,16 @@ fn prepare_command_slice<'a, I>(
                         - thumb_h
                         - margin;
 
-                    let border_radii = [
-                        scrollbar_style.radius.tl * scale_factor,
-                        scrollbar_style.radius.tr * scale_factor,
-                        scrollbar_style.radius.br * scale_factor,
-                        scrollbar_style.radius.bl * scale_factor,
-                    ];
+                    // Resolved against the thumb (a percentage of its thickness).
+                    let r = scrollbar_style
+                        .radius
+                        .resolve(
+                            thumb_w / scale_factor,
+                            thumb_h / scale_factor,
+                            &context.units(),
+                        )
+                        .scaled(scale_factor);
+                    let border_radii = [r.tl, r.tr, r.br, r.bl];
 
                     // Material 3 segmented track quads
                     if let Some(track_color) = scrollbar_style.track_color {
@@ -2183,12 +2195,14 @@ fn prepare_debug_highlight(
             [computed.x * scale_factor, computed.y * scale_factor],
             [computed.w * scale_factor, computed.h * scale_factor],
             [0.06, 0.72, 0.95, 0.15],
-            [
-                effects.border.radius.tl * scale_factor,
-                effects.border.radius.tr * scale_factor,
-                effects.border.radius.br * scale_factor,
-                effects.border.radius.bl * scale_factor,
-            ],
+            {
+                let r = effects
+                    .border
+                    .radius
+                    .resolve(computed.w, computed.h, &context.units())
+                    .scaled(scale_factor);
+                [r.tl, r.tr, r.br, r.bl]
+            },
             [0.06, 0.72, 0.95, 0.9],
             [outline_thickness; 4],
             [0.0; 4],
@@ -2658,7 +2672,7 @@ mod tests {
             c.border = crate::style::Edges::all(2.0).into()
         });
         let clear_shadow = ctx.create_node();
-        clear_shadow.update_effects(&mut ctx, |e| e.box_shadow.blur_radius = 8.0);
+        clear_shadow.update_effects(&mut ctx, |e| e.box_shadow.blur_radius = 8.0.into());
         // Visible: a background, a border, a shadow.
         let filled = ctx.create_node();
         filled.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
@@ -2670,7 +2684,7 @@ mod tests {
         let shadowed = ctx.create_node();
         shadowed.update_effects(&mut ctx, |e| {
             e.box_shadow.color = crate::Color::black;
-            e.box_shadow.blur_radius = 8.0;
+            e.box_shadow.blur_radius = 8.0.into();
         });
         for n in [
             plain,

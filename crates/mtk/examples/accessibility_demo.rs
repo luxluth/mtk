@@ -104,28 +104,28 @@ fn app(state: &A11yDemoState) -> impl View<A11yDemoState, Message = A11yDemoMsg>
     };
 
     let title_style = TextStyle {
-        font_size: 22.0,
+        font_size: mtk::style::Length::Px(22.0),
         font_weight: FontWeight::BOLD,
         color: text_color,
         ..Default::default()
     };
 
     let section_title_style = TextStyle {
-        font_size: 15.0,
+        font_size: mtk::style::Length::Px(15.0),
         font_weight: FontWeight::SEMI_BOLD,
         color: text_color,
         ..Default::default()
     };
 
     let body_style = TextStyle {
-        font_size: 13.0,
+        font_size: mtk::style::Length::Px(13.0),
         font_weight: FontWeight::NORMAL,
         color: text_color,
         ..Default::default()
     };
 
     let status_style = TextStyle {
-        font_size: 13.0,
+        font_size: mtk::style::Length::Px(13.0),
         font_weight: FontWeight::MEDIUM,
         color: if state.high_contrast {
             rgb!(134, 239, 172)

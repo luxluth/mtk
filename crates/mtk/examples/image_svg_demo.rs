@@ -59,7 +59,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         column((
             text("MTK GPU Vector SVG & Image Viewer").style(Style::new().set_text_style(
                 TextStyle {
-                    font_size: 22.0,
+                    font_size: mtk::style::Length::Px(22.0),
                     font_weight: FontWeight::BOLD,
                     color: rgb!(15, 23, 42),
                     ..Default::default()
@@ -70,7 +70,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                 state.current_fit, fit_explanation, effective_w, effective_h
             ))
             .style(Style::new().set_text_style(TextStyle {
-                font_size: 13.0,
+                font_size: mtk::style::Length::Px(13.0),
                 color: rgb!(100, 116, 139),
                 ..Default::default()
             })),
@@ -87,7 +87,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
             scroll_view(
                 column((
                     text("Frame & Fit Settings").style(Style::new().set_text_style(TextStyle {
-                        font_size: 15.0,
+                        font_size: mtk::style::Length::Px(15.0),
                         font_weight: FontWeight::SEMI_BOLD,
                         color: rgb!(15, 23, 42),
                         ..Default::default()
@@ -95,7 +95,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                     column((
                         text("Aspect Ratio Presets:").style(Style::new().set_text_style(
                             TextStyle {
-                                font_size: 12.0,
+                                font_size: mtk::style::Length::Px(12.0),
                                 font_weight: FontWeight::SEMI_BOLD,
                                 color: rgb!(71, 85, 105),
                                 ..Default::default()
@@ -117,7 +117,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                     .style(Style::new().gap(6.0)),
                     column((
                         text("ObjectFit Mode:").style(Style::new().set_text_style(TextStyle {
-                            font_size: 12.0,
+                            font_size: mtk::style::Length::Px(12.0),
                             font_weight: FontWeight::SEMI_BOLD,
                             color: rgb!(71, 85, 105),
                             ..Default::default()
@@ -138,7 +138,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                     column((
                         text(format!("Interactive Zoom: {:.2}x", state.zoom_pct)).style(
                             Style::new().set_text_style(TextStyle {
-                                font_size: 13.0,
+                                font_size: mtk::style::Length::Px(13.0),
                                 font_weight: FontWeight::SEMI_BOLD,
                                 color: rgb!(15, 23, 42),
                                 ..Default::default()
@@ -162,7 +162,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                             state.frame_width, state.frame_height
                         ))
                         .style(Style::new().set_text_style(TextStyle {
-                            font_size: 12.0,
+                            font_size: mtk::style::Length::Px(12.0),
                             color: rgb!(100, 116, 139),
                             ..Default::default()
                         })),
@@ -177,7 +177,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                     column((
                         text("Procedural RGBA8 Bitmap").style(Style::new().set_text_style(
                             TextStyle {
-                                font_size: 12.0,
+                                font_size: mtk::style::Length::Px(12.0),
                                 font_weight: FontWeight::SEMI_BOLD,
                                 color: rgb!(15, 23, 42),
                                 ..Default::default()

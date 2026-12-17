@@ -44,13 +44,13 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                 Style::new()
                     .padding(Edges::all(0.0).right(8.0))
                     .set_text_style(TextStyle {
-                        font_size: 15.0,
+                        font_size: mtk::style::Length::Px(15.0),
                         color: rgb!(99, 102, 241),
                         ..Default::default()
                     }),
             ),
             text("Workstation Audio Hub").style(Style::new().set_text_style(TextStyle {
-                font_size: 13.0,
+                font_size: mtk::style::Length::Px(13.0),
                 font_weight: FontWeight::SEMI_BOLD,
                 color: text_primary,
                 ..Default::default()
@@ -76,7 +76,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
     let body = column((
         text("Modern Composable CSD").style(
             Style::new().set_text_style(TextStyle {
-                font_size: 22.0,
+                font_size: mtk::style::Length::Px(22.0),
                 font_weight: FontWeight::BOLD,
                 color: text_primary,
                 ..Default::default()
@@ -85,7 +85,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         text("The entire UI is wrapped in `csd_frame(body)`, allowing custom shadows, borders, and corner radii. The `action_buttons()` component can be composed wherever you like.")
             .style(
                 Style::new().width(Size::Fill).set_text_style(TextStyle {
-                    font_size: 14.0,
+                    font_size: mtk::style::Length::Px(14.0),
                     color: text_secondary,
                     wrap: true,
                     ..Default::default()
@@ -99,7 +99,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         column((
             text(format!("Clicks: {}", state.click_count)).style(
                 Style::new().set_text_style(TextStyle {
-                    font_size: 14.0,
+                    font_size: mtk::style::Length::Px(14.0),
                     font_weight: FontWeight::MEDIUM,
                     color: text_primary,
                     ..Default::default()
@@ -107,7 +107,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
             ),
             text(format!("Status: {}", state.status)).style(
                 Style::new().set_text_style(TextStyle {
-                    font_size: 13.0,
+                    font_size: mtk::style::Length::Px(13.0),
                     color: rgb!(96, 165, 250),
                     ..Default::default()
                 }),

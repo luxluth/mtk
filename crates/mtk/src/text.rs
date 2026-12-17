@@ -373,6 +373,9 @@ pub struct TextContext {
     pub previous_cache: hashbrown::HashMap<TextLayoutCacheKey, Arc<TextLayoutCacheEntry>>,
     /// Maximum capacity per generation before aging out `previous_cache`.
     pub generation_capacity: usize,
+    /// What font sizes in `rem`, viewport units or calcs refer to: the units
+    /// of the last layout (`Context` keeps it up to date).
+    pub units: crate::style::UnitContext,
 }
 
 impl TextContext {
@@ -384,6 +387,7 @@ impl TextContext {
             current_cache: hashbrown::HashMap::new(),
             previous_cache: hashbrown::HashMap::new(),
             generation_capacity: 4096,
+            units: crate::style::UnitContext::default(),
         }
     }
 
@@ -438,7 +442,8 @@ impl TextContext {
 
         let lookup_key = TextLayoutLookupKey {
             text,
-            font_size_bits: text_style.font_size.to_bits(),
+            // The size in pixels: a change of units shapes the text anew.
+            font_size_bits: text_style.font_px(&self.units).to_bits(),
             font_family: &text_style.font_family,
             font_weight_bits: text_style.font_weight.value().to_bits(),
             font_style: font_style_u8,
@@ -475,7 +480,7 @@ impl TextContext {
                 .ranged_builder(&mut self.font_cx, text, display_scale, quantize);
 
         builder.push_default(StyleProperty::Brush(text_style.color));
-        builder.push_default(StyleProperty::FontSize(text_style.font_size));
+        builder.push_default(StyleProperty::FontSize(text_style.font_px(&self.units)));
         builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
             text_style.line_height.resolve(),
         )));
@@ -585,7 +590,7 @@ pub fn measure_text(
             .lines()
             .next()
             .map(|l| l.metrics().inline_min_coord)
-            .unwrap_or(text_style.font_size),
+            .unwrap_or(text_style.font_px(&ctx_guard.units)),
     }
 }
 
@@ -745,12 +750,15 @@ pub fn get_cursor_geometry(
 ) -> (f32, f32, f32) {
     let mut text_context = shared_ctx.lock().unwrap();
     let TextContext {
-        font_cx, layout_cx, ..
+        font_cx,
+        layout_cx,
+        units,
+        ..
     } = &mut *text_context;
 
     let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
 
-    builder.push_default(StyleProperty::FontSize(text_style.font_size));
+    builder.push_default(StyleProperty::FontSize(text_style.font_px(units)));
     builder.push_default(parley::style::FontFamily::from(
         text_style.font_family.as_ref(),
     ));

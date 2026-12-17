@@ -149,7 +149,7 @@ where
             ctx,
             selected_text,
             TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 font_weight: FontWeight::MEDIUM,
                 color: self.text_color,
                 wrap: false,
@@ -161,7 +161,7 @@ where
             ctx,
             "▾",
             TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 color: rgb!(100, 116, 139),
                 wrap: false,
                 ..Default::default()
@@ -234,7 +234,7 @@ where
                 ctx,
                 opt,
                 TextStyle {
-                    font_size: 13.0,
+                    font_size: crate::style::Length::Px(13.0),
                     font_weight: if is_sel {
                         FontWeight::SEMI_BOLD
                     } else {
@@ -294,7 +294,7 @@ where
                 ctx,
                 selected_text,
                 TextStyle {
-                    font_size: 14.0,
+                    font_size: crate::style::Length::Px(14.0),
                     font_weight: FontWeight::MEDIUM,
                     color: self.text_color,
                     wrap: false,
@@ -324,7 +324,7 @@ where
                     ctx,
                     opt_text,
                     TextStyle {
-                        font_size: 13.0,
+                        font_size: crate::style::Length::Px(13.0),
                         font_weight: if is_sel {
                             FontWeight::SEMI_BOLD
                         } else {

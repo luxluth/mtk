@@ -525,15 +525,13 @@ mod tests {
         );
         ctx.compute_layout(400.0, 100.0);
         let (w, h) = resolve_node_bounds(&ctx, node);
-        assert!(node.get_effects(&ctx).unwrap().transform.translate[0] > 0.0);
+        let x = node.get_effects(&ctx).unwrap().transform.translate[0].as_px();
+        assert!(x.unwrap() > 0.0);
 
         Motion::slide_in_right().apply(&mut ctx, node, 0.5, w, h);
         assert!(!ctx.layout.is_dirty(node.0));
         Motion::slide_in_right().apply(&mut ctx, node, 1.0, w, h);
-        assert_eq!(
-            node.get_effects(&ctx).unwrap().transform.translate,
-            [0.0, 0.0]
-        );
+        assert!(node.get_effects(&ctx).unwrap().transform.is_identity());
     }
 
     #[test]

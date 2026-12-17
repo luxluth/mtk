@@ -44,7 +44,7 @@ fn update(state: &mut State, msg: Msg) {
 
 fn label(content: impl Into<String>, size: f32, color: Color) -> impl View<State, Message = Msg> {
     text(content.into()).style(Style::new().set_text_style(TextStyle {
-        font_size: size,
+        font_size: mtk::style::Length::Px(size),
         color,
         ..Default::default()
     }))
@@ -57,7 +57,7 @@ fn swatch(
     hovered: impl FnOnce(Style) -> Style + 'static,
 ) -> impl View<State, Message = Msg> {
     row((text("A").style(Style::new().set_text_style(TextStyle {
-        font_size: 20.0,
+        font_size: mtk::style::Length::Px(20.0),
         color: Color::white,
         font_weight: mtk::text_property::FontWeight::BOLD,
         ..Default::default()

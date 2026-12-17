@@ -290,7 +290,7 @@ fn label(
     color: Color,
 ) -> impl View<GalleryState, Message = GalleryMsg> + use<> {
     text(s).style(Style::new().set_text_style(TextStyle {
-        font_size: size,
+        font_size: mtk::style::Length::Px(size),
         font_weight: weight,
         color,
         ..Default::default()
@@ -300,7 +300,7 @@ fn label(
 /// Wrapping body text that takes the full width of its container.
 fn paragraph(s: &str, color: Color) -> impl View<GalleryState, Message = GalleryMsg> + use<> {
     text(s).style(Style::new().width(Size::Fill).set_text_style(TextStyle {
-        font_size: 13.0,
+        font_size: mtk::style::Length::Px(13.0),
         color,
         wrap: true,
         ..Default::default()
@@ -408,7 +408,7 @@ fn input_style(t: Theme, height: u32) -> Style {
         .border(1.0, t.input_border)
         .corner_radius(8.0)
         .set_text_style(TextStyle {
-            font_size: 14.0,
+            font_size: mtk::style::Length::Px(14.0),
             color: t.text,
             caret_color: t.accent,
             ..Default::default()
@@ -433,7 +433,7 @@ fn nav_item(
         .transition_all(120.0, Curve::ease_out());
     let style = if active {
         base.bg_color(t.accent_soft).set_text_style(TextStyle {
-            font_size: 14.0,
+            font_size: mtk::style::Length::Px(14.0),
             font_weight: FontWeight::SEMI_BOLD,
             color: t.accent,
             alignment: Alignment::Left,
@@ -442,7 +442,7 @@ fn nav_item(
     } else {
         base.bg_color(rgba!(0, 0, 0, 0))
             .set_text_style(TextStyle {
-                font_size: 14.0,
+                font_size: mtk::style::Length::Px(14.0),
                 font_weight: FontWeight::MEDIUM,
                 color: t.muted,
                 alignment: Alignment::Left,
@@ -998,7 +998,7 @@ fn typography_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
         TextSpan::new(43..50).color(num),
     ];
     let code_block = column((rich_text(code).spans(spans).text_style(TextStyle {
-        font_size: 13.0,
+        font_size: mtk::style::Length::Px(13.0),
         font_family: "monospace".into(),
         color: t.text,
         ..Default::default()
@@ -1038,7 +1038,7 @@ fn typography_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
                         ))
                         .bg_clip(BackgroundClip::Text)
                         .set_text_style(TextStyle {
-                            font_size: 30.0,
+                            font_size: mtk::style::Length::Px(30.0),
                             font_weight: FontWeight::EXTRA_BOLD,
                             ..Default::default()
                         }),

@@ -16,11 +16,11 @@ fn update(_state: &mut AppState, _msg: AppMsg) {}
 fn app(_state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
     column((
         text("Seamless Scroll Everywhere Demo").style(Style::new().set_text_style(TextStyle {
-            font_size: 26.0,
+            font_size: mtk::style::Length::Px(26.0),
             ..Default::default()
         })),
         text("1. Vertical Intrinsic Scroll:").style(Style::new().set_text_style(TextStyle {
-            font_size: 16.0,
+            font_size: mtk::style::Length::Px(16.0),
             ..Default::default()
         })),
         // 1. Vertical scrolling column
@@ -45,7 +45,7 @@ fn app(_state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
                 .overflow(Overflow::Scroll),
         ),
         text("2. Horizontal Intrinsic Scroll:").style(Style::new().set_text_style(TextStyle {
-            font_size: 16.0,
+            font_size: mtk::style::Length::Px(16.0),
             ..Default::default()
         })),
         // 2. Horizontal scrolling row
@@ -89,7 +89,7 @@ fn item_style() -> Style {
         .bg_color(rgb!(220, 230, 255))
         .corner_radius(6.0)
         .set_text_style(TextStyle {
-            font_size: 16.0,
+            font_size: mtk::style::Length::Px(16.0),
             ..Default::default()
         })
 }
@@ -102,7 +102,7 @@ fn h_item_style() -> Style {
         .bg_color(rgb!(255, 230, 210))
         .corner_radius(6.0)
         .set_text_style(TextStyle {
-            font_size: 16.0,
+            font_size: mtk::style::Length::Px(16.0),
             ..Default::default()
         })
 }

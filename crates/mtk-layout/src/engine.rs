@@ -175,7 +175,7 @@ impl LayoutEngine {
     /// Transforms never change layout; they apply to the node and everything
     /// inside it.
     pub fn set_transform(&mut self, node: NodeId, transform: Option<NodeTransform>) {
-        if !node.is_valid() || self.transforms.get(node).copied() == transform {
+        if !node.is_valid() || self.transforms.get(node) == transform.as_ref() {
             return;
         }
         match transform {
@@ -948,9 +948,7 @@ impl LayoutEngine {
         // axis-aligned boxes around transformed rectangles.
         let world = match self.transforms.get(node) {
             Some(t) => {
-                let ox = comp.x + comp.w * t.origin[0];
-                let oy = comp.y + comp.h * t.origin[1];
-                parent_world.mul(&t.matrix.about(ox, oy))
+                parent_world.mul(&t.local(comp.x, comp.y, comp.w, comp.h, &self.layout_units()))
             }
             None => parent_world,
         };
@@ -1860,6 +1858,54 @@ mod tests {
         Rect::new(0.0, 0.0, 100.0, 100.0)
     }
 
+    /// Translations and origins are lengths against the node's own box, as
+    /// in CSS: `translate(-50%, -50%)` moves a 100 × 40 box by (-50, -20).
+    #[test]
+    fn test_transform_lengths_resolve_against_the_box() {
+        let (mut engine, _, child, _) = transform_fixture();
+        let close =
+            |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-4 && (a.1 - b.1).abs() < 1e-4;
+
+        engine.set_transform(
+            child,
+            Some(
+                NodeTransform::new(Affine::IDENTITY)
+                    .translate(Length::Percent(-0.5), Length::Percent(-0.5)),
+            ),
+        );
+        engine.build_render_list(viewport());
+        let world = engine.world_transform(child);
+        assert!(close(world.apply(0.0, 0.0), (-50.0, -20.0)));
+
+        // Viewport units follow the last layout's viewport (100 × 100).
+        engine.set_transform(
+            child,
+            Some(NodeTransform::new(Affine::IDENTITY).translate(Length::Vw(0.1), Length::ZERO)),
+        );
+        engine.build_render_list(viewport());
+        assert!(close(
+            engine.world_transform(child).apply(0.0, 0.0),
+            (10.0, 0.0)
+        ));
+
+        // A doubling about the bottom-right corner (100%, 100%) keeps that
+        // corner in place; the same origin in pixels does the same.
+        for origin in [
+            [Length::Percent(1.0), Length::Percent(1.0)],
+            [Length::Px(100.0), Length::Px(40.0)],
+        ] {
+            let [x, y] = origin;
+            engine.set_transform(
+                child,
+                Some(NodeTransform::new(Affine::scale(2.0, 2.0)).origin(x, y)),
+            );
+            engine.build_render_list(viewport());
+            let world = engine.world_transform(child);
+            assert!(close(world.apply(100.0, 40.0), (100.0, 40.0)));
+            assert!(close(world.apply(0.0, 0.0), (-100.0, -40.0)));
+        }
+    }
+
     #[test]
     fn test_pick_follows_a_rotated_node() {
         let (mut engine, root, child, _) = transform_fixture();
@@ -1867,10 +1913,9 @@ mod tests {
         // x 30..70, y -30..70.
         engine.set_transform(
             child,
-            Some(NodeTransform {
-                matrix: Affine::rotate(std::f32::consts::FRAC_PI_2),
-                origin: [0.5, 0.5],
-            }),
+            Some(NodeTransform::new(Affine::rotate(
+                std::f32::consts::FRAC_PI_2,
+            ))),
         );
         engine.build_render_list(viewport());
 
@@ -1885,10 +1930,7 @@ mod tests {
         let (mut engine, root, child, grandchild) = transform_fixture();
         engine.set_transform(
             child,
-            Some(NodeTransform {
-                matrix: Affine::scale(2.0, 2.0),
-                origin: [0.0, 0.0],
-            }),
+            Some(NodeTransform::new(Affine::scale(2.0, 2.0)).origin(0.0, 0.0)),
         );
         engine.build_render_list(viewport());
 
@@ -1902,10 +1944,7 @@ mod tests {
     #[test]
     fn test_clearing_a_transform_restores_layout_placement() {
         let (mut engine, root, child, _) = transform_fixture();
-        let t = NodeTransform {
-            matrix: Affine::translate(0.0, 50.0),
-            origin: [0.5, 0.5],
-        };
+        let t = NodeTransform::new(Affine::IDENTITY).translate(0.0, 50.0);
         engine.set_transform(child, Some(t));
         engine.build_render_list(viewport());
         assert_eq!(engine.pick(50.0, 10.0), &[root]);

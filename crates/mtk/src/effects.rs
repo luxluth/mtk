@@ -1,105 +1,159 @@
 use crate::colors::{Background, Color};
+use crate::style::{Length, UnitContext};
 
-macro_rules! corners_component {
-    ($name:ident, $t:ty) => {
-        #[derive(Debug, Default, Clone, Copy, PartialEq)]
-        pub struct $name {
-            pub tl: $t,
-            pub tr: $t,
-            pub bl: $t,
-            pub br: $t,
-        }
-
-        impl $name {
-            /// Creates an instance with the same value applied to all four corners.
-            pub fn all(val: $t) -> Self {
-                Self {
-                    tl: val,
-                    tr: val,
-                    bl: val,
-                    br: val,
-                }
-            }
-
-            /// Creates an instance with the value applied to top corners only.
-            pub fn top(val: $t) -> Self
-            where
-                $t: Default,
-            {
-                Self {
-                    tl: val,
-                    tr: val,
-                    bl: <$t>::default(),
-                    br: <$t>::default(),
-                }
-            }
-
-            /// Creates an instance with the value applied to bottom corners only.
-            pub fn bottom(val: $t) -> Self
-            where
-                $t: Default,
-            {
-                Self {
-                    tl: <$t>::default(),
-                    tr: <$t>::default(),
-                    bl: val,
-                    br: val,
-                }
-            }
-
-            /// Creates an instance with the value applied to left corners only.
-            pub fn left(val: $t) -> Self
-            where
-                $t: Default,
-            {
-                Self {
-                    tl: val,
-                    tr: <$t>::default(),
-                    bl: val,
-                    br: <$t>::default(),
-                }
-            }
-
-            /// Creates an instance with the value applied to right corners only.
-            pub fn right(val: $t) -> Self
-            where
-                $t: Default,
-            {
-                Self {
-                    tl: <$t>::default(),
-                    tr: val,
-                    bl: <$t>::default(),
-                    br: val,
-                }
-            }
-        }
-    };
+/// The radius of each corner. A length can be any unit, or a calc: it is
+/// resolved when the node is painted, a percentage against the box's shorter
+/// side. Corners are circular, so `Length::Percent(0.5)` on all four makes a
+/// pill, or a circle on a square box, whatever its size.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Radius {
+    pub tl: Length,
+    pub tr: Length,
+    pub bl: Length,
+    pub br: Length,
 }
 
-#[derive(Clone, Debug, PartialEq, Copy, Default)]
+/// Corner radii in pixels: a [`Radius`] resolved against a box.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct Corners {
+    pub tl: f32,
+    pub tr: f32,
+    pub bl: f32,
+    pub br: f32,
+}
+
+impl Corners {
+    /// Every corner multiplied by `factor` (to physical pixels, say).
+    pub fn scaled(self, factor: f32) -> Self {
+        Self {
+            tl: self.tl * factor,
+            tr: self.tr * factor,
+            bl: self.bl * factor,
+            br: self.br * factor,
+        }
+    }
+
+    /// Whether every corner is square.
+    pub fn is_zero(&self) -> bool {
+        self.tl == 0.0 && self.tr == 0.0 && self.bl == 0.0 && self.br == 0.0
+    }
+}
+
+impl Radius {
+    /// The same radius on all four corners.
+    pub fn all(val: impl Into<Length>) -> Self {
+        let val = val.into();
+        Self {
+            tl: val.clone(),
+            tr: val.clone(),
+            bl: val.clone(),
+            br: val,
+        }
+    }
+
+    /// The radius on the top corners only.
+    pub fn top(val: impl Into<Length>) -> Self {
+        let val = val.into();
+        Self {
+            tl: val.clone(),
+            tr: val,
+            ..Default::default()
+        }
+    }
+
+    /// The radius on the bottom corners only.
+    pub fn bottom(val: impl Into<Length>) -> Self {
+        let val = val.into();
+        Self {
+            bl: val.clone(),
+            br: val,
+            ..Default::default()
+        }
+    }
+
+    /// The radius on the left corners only.
+    pub fn left(val: impl Into<Length>) -> Self {
+        let val = val.into();
+        Self {
+            tl: val.clone(),
+            bl: val,
+            ..Default::default()
+        }
+    }
+
+    /// The radius on the right corners only.
+    pub fn right(val: impl Into<Length>) -> Self {
+        let val = val.into();
+        Self {
+            tr: val.clone(),
+            br: val,
+            ..Default::default()
+        }
+    }
+
+    /// The radii in pixels for a `w` × `h` box: percentages refer to its
+    /// shorter side. Negative radii count as square corners.
+    pub fn resolve(&self, w: f32, h: f32, units: &UnitContext) -> Corners {
+        let basis = w.min(h).max(0.0);
+        let px = |l: &Length| l.resolve(basis, units).max(0.0);
+        Corners {
+            tl: px(&self.tl),
+            tr: px(&self.tr),
+            bl: px(&self.bl),
+            br: px(&self.br),
+        }
+    }
+
+    /// Whether every corner is square, whatever the box.
+    pub fn is_zero(&self) -> bool {
+        [&self.tl, &self.tr, &self.bl, &self.br]
+            .into_iter()
+            .all(|l| *l == Length::ZERO)
+    }
+}
+
+impl From<Corners> for Radius {
+    fn from(c: Corners) -> Self {
+        Self {
+            tl: Length::Px(c.tl),
+            tr: Length::Px(c.tr),
+            bl: Length::Px(c.bl),
+            br: Length::Px(c.br),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Border {
     pub color: Color,
     pub radius: Radius,
 }
 
-#[derive(Clone, Debug, PartialEq, Copy)]
+/// A shadow cast by (or inside) a box. Its lengths are resolved when the box
+/// is painted: a percentage of the x offset is one of the box's width, of the
+/// y offset one of its height, and of the blur or spread one of its shorter
+/// side, so a shadow can scale with the box, the root font size or the
+/// viewport.
+#[derive(Clone, Debug, PartialEq)]
 pub struct BoxShadow {
     pub color: Color,
+    pub offset: [Length; 2],
+    pub blur_radius: Length,
+    pub spread_radius: Length,
+    pub inset: bool,
+}
+
+/// A [`BoxShadow`]'s lengths resolved against a box, in pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowGeometry {
     pub offset: [f32; 2],
     pub blur_radius: f32,
     pub spread_radius: f32,
-    pub inset: bool,
 }
 
 impl Default for BoxShadow {
     fn default() -> Self {
-        Self {
-            color: Color::transparent,
-            offset: [0.0, 0.0],
-            blur_radius: 0.0,
-            spread_radius: 0.0,
-            inset: false,
-        }
+        Self::none()
     }
 }
 
@@ -108,9 +162,9 @@ impl BoxShadow {
     pub const fn new(color: Color) -> Self {
         Self {
             color,
-            offset: [0.0, 0.0],
-            blur_radius: 0.0,
-            spread_radius: 0.0,
+            offset: [Length::ZERO, Length::ZERO],
+            blur_radius: Length::ZERO,
+            spread_radius: Length::ZERO,
             inset: false,
         }
     }
@@ -122,50 +176,60 @@ impl BoxShadow {
 
     /// Creates an inner (inset) shadow with the specified color.
     pub const fn inset(color: Color) -> Self {
-        Self {
-            inset: true,
-            ..Self::new(color)
-        }
+        let mut shadow = Self::new(color);
+        shadow.inset = true;
+        shadow
     }
 
     /// Sets the color of the box shadow.
-    pub const fn color(mut self, color: Color) -> Self {
+    pub fn color(mut self, color: Color) -> Self {
         self.color = color;
         self
     }
 
-    /// Sets the horizontal and vertical offset displacement `(x, y)` in logical pixels.
-    pub const fn offset(mut self, x: f32, y: f32) -> Self {
-        self.offset = [x, y];
+    /// Sets the offset `(x, y)`: any lengths, a percentage being one of the
+    /// box's width (x) or height (y).
+    pub fn offset(mut self, x: impl Into<Length>, y: impl Into<Length>) -> Self {
+        self.offset = [x.into(), y.into()];
         self
     }
 
-    /// Sets the blur radius in logical pixels.
-    pub const fn blur(mut self, blur: f32) -> Self {
-        self.blur_radius = blur;
+    /// Sets the blur radius: any length, a percentage being one of the box's
+    /// shorter side.
+    pub fn blur(mut self, blur: impl Into<Length>) -> Self {
+        self.blur_radius = blur.into();
         self
     }
 
-    /// Sets the spread radius in logical pixels.
-    pub const fn spread(mut self, spread: f32) -> Self {
-        self.spread_radius = spread;
+    /// Sets the spread radius (negative shrinks the shadow): any length, a
+    /// percentage being one of the box's shorter side.
+    pub fn spread(mut self, spread: impl Into<Length>) -> Self {
+        self.spread_radius = spread.into();
         self
     }
 
     /// Sets whether this shadow is an inner/inset shadow.
-    pub const fn is_inset(mut self, inset: bool) -> Self {
+    pub fn is_inset(mut self, inset: bool) -> Self {
         self.inset = inset;
         self
     }
 
     /// Returns a zero-offset, zero-blur transparent shadow.
     pub const fn none() -> Self {
-        Self {
-            color: Color::transparent,
-            offset: [0.0, 0.0],
-            blur_radius: 0.0,
-            spread_radius: 0.0,
-            inset: false,
+        Self::new(Color::transparent)
+    }
+
+    /// The shadow's lengths in pixels for a `w` × `h` box. A negative blur
+    /// counts as none; a negative spread shrinks the shadow.
+    pub fn resolve(&self, w: f32, h: f32, units: &UnitContext) -> ShadowGeometry {
+        let side = w.min(h).max(0.0);
+        ShadowGeometry {
+            offset: [
+                self.offset[0].resolve(w, units),
+                self.offset[1].resolve(h, units),
+            ],
+            blur_radius: self.blur_radius.resolve(side, units).max(0.0),
+            spread_radius: self.spread_radius.resolve(side, units),
         }
     }
 
@@ -247,19 +311,23 @@ pub enum BackgroundClip {
 /// The parts apply in a fixed order, like CSS's separate `translate`, `rotate`
 /// and `scale` properties: the box is scaled, then skewed, then rotated, then
 /// translated, all about `origin`. Children inherit the result.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Transform {
-    /// Offset in logical pixels.
-    pub translate: [f32; 2],
+    /// The offset along x and y: any length, a percentage of the box's own
+    /// width (x) or height (y), as in CSS. `[-50%, -50%]` centres the box on
+    /// its place.
+    pub translate: [Length; 2],
     /// Clockwise rotation in degrees.
     pub rotate: f32,
     /// Scale along x and y; a negative value mirrors.
     pub scale: [f32; 2],
     /// Skew angles along x and y, in degrees.
     pub skew: [f32; 2],
-    /// The point the transform pivots around, as fractions of the box
-    /// (`[0.5, 0.5]` is the centre, `[0.0, 0.0]` the top-left corner).
-    pub origin: [f32; 2],
+    /// The point the transform pivots around, from the box's top-left
+    /// corner: a percentage is one of the box's width (x) or height (y), so
+    /// `[50%, 50%]` (the default) is the centre, `[0, 0]` the top-left
+    /// corner and `[100%, 100%]` the bottom-right one.
+    pub origin: [Length; 2],
 }
 
 impl Default for Transform {
@@ -270,27 +338,28 @@ impl Default for Transform {
 
 impl Transform {
     pub const IDENTITY: Self = Self {
-        translate: [0.0, 0.0],
+        translate: [Length::ZERO, Length::ZERO],
         rotate: 0.0,
         scale: [1.0, 1.0],
         skew: [0.0, 0.0],
-        origin: [0.5, 0.5],
+        origin: [Length::Percent(0.5), Length::Percent(0.5)],
     };
 
     /// Whether the transform leaves the box where it is (the origin aside).
     pub fn is_identity(&self) -> bool {
-        self.translate == [0.0, 0.0]
+        self.translate[0] == Length::ZERO
+            && self.translate[1] == Length::ZERO
             && self.rotate == 0.0
             && self.scale == [1.0, 1.0]
             && self.skew == [0.0, 0.0]
     }
 
-    /// The transform as a matrix about the layout origin; the engine moves it
-    /// to `origin`.
+    /// Rotation, skew and scale as a matrix about the layout origin; the
+    /// engine moves it to `origin` and adds `translate`, both resolved
+    /// against the box.
     pub fn matrix(&self) -> mtk_layout::Affine {
         use mtk_layout::Affine;
-        Affine::translate(self.translate[0], self.translate[1])
-            .mul(&Affine::rotate(self.rotate.to_radians()))
+        Affine::rotate(self.rotate.to_radians())
             .mul(&Affine::skew(
                 self.skew[0].to_radians(),
                 self.skew[1].to_radians(),
@@ -302,14 +371,15 @@ impl Transform {
     pub fn node_transform(&self) -> Option<mtk_layout::NodeTransform> {
         (!self.is_identity()).then(|| mtk_layout::NodeTransform {
             matrix: self.matrix(),
-            origin: self.origin,
+            translate: self.translate.clone(),
+            origin: self.origin.clone(),
         })
     }
 
     /// Takes the parts of `other` named in `parts`.
     pub fn merge_parts(&mut self, other: &Transform, parts: TransformParts) {
         if parts.contains(TransformParts::TRANSLATE) {
-            self.translate = other.translate;
+            self.translate = other.translate.clone();
         }
         if parts.contains(TransformParts::ROTATE) {
             self.rotate = other.rotate;
@@ -321,7 +391,7 @@ impl Transform {
             self.skew = other.skew;
         }
         if parts.contains(TransformParts::ORIGIN) {
-            self.origin = other.origin;
+            self.origin = other.origin.clone();
         }
     }
 
@@ -330,12 +400,20 @@ impl Transform {
     pub fn interpolate(start: &Self, end: &Self, t: f32) -> Self {
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let lerp2 = |a: [f32; 2], b: [f32; 2]| [lerp(a[0], b[0]), lerp(a[1], b[1])];
+        // Lengths blend as lengths: mixed units go through a calc.
+        let mix = |a: &[Length; 2], b: &[Length; 2]| {
+            use crate::animation::Animatable;
+            [
+                Length::interpolate(&a[0], &b[0], t as f64),
+                Length::interpolate(&a[1], &b[1], t as f64),
+            ]
+        };
         Self {
-            translate: lerp2(start.translate, end.translate),
+            translate: mix(&start.translate, &end.translate),
             rotate: lerp(start.rotate, end.rotate),
             scale: lerp2(start.scale, end.scale),
             skew: lerp2(start.skew, end.skew),
-            origin: lerp2(start.origin, end.origin),
+            origin: mix(&start.origin, &end.origin),
         }
     }
 }
@@ -433,8 +511,8 @@ impl Effects {
         self
     }
 
-    pub fn translate(mut self, x: f32, y: f32) -> Self {
-        self.transform.translate = [x, y];
+    pub fn translate(mut self, x: impl Into<Length>, y: impl Into<Length>) -> Self {
+        self.transform.translate = [x.into(), y.into()];
         self.transform_parts.insert(TransformParts::TRANSLATE);
         self
     }
@@ -445,11 +523,73 @@ impl Effects {
     }
 }
 
-corners_component!(Radius, f32);
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Corner radii are lengths: a percentage of the box's shorter side, so
+    /// 50% makes a pill at any size.
+    #[test]
+    fn test_radius_resolves_against_the_box() {
+        let units = UnitContext {
+            root_font_size: 10.0,
+            ..Default::default()
+        };
+        let pill = Radius::all(Length::Percent(0.5));
+        assert_eq!(
+            pill.resolve(200.0, 40.0, &units),
+            Corners {
+                tl: 20.0,
+                tr: 20.0,
+                bl: 20.0,
+                br: 20.0
+            }
+        );
+        assert_eq!(pill.resolve(30.0, 90.0, &units).tl, 15.0);
+
+        // Units and calcs; a negative radius is a square corner.
+        let r = Radius {
+            tl: Length::Rem(1.5),
+            tr: (Length::Percent(0.25) + Length::Px(2.0)).into(),
+            bl: Length::Px(-4.0),
+            br: Length::ZERO,
+        };
+        let c = r.resolve(100.0, 80.0, &units);
+        assert_eq!((c.tl, c.tr, c.bl, c.br), (15.0, 22.0, 0.0, 0.0));
+        assert_eq!(c.scaled(2.0).tr, 44.0);
+        assert!(Radius::default().is_zero());
+        assert!(!pill.is_zero());
+
+        // From pixels.
+        let from_px: Radius = Corners {
+            tl: 1.0,
+            ..Default::default()
+        }
+        .into();
+        assert_eq!(from_px.tl, Length::Px(1.0));
+    }
+
+    /// Translations blend as lengths: pixels to a percentage goes through a
+    /// calc, exact at both ends.
+    #[test]
+    fn test_transform_translate_blends_across_units() {
+        let start = Transform::IDENTITY;
+        let end = Transform {
+            translate: [Length::Percent(-0.5), Length::Px(10.0)],
+            ..Transform::IDENTITY
+        };
+        let mid = Transform::interpolate(&start, &end, 0.5);
+        let units = UnitContext::default();
+        // Half of -50% of 200, half of 10.
+        assert_eq!(mid.translate[0].resolve(200.0, &units), -50.0);
+        assert_eq!(mid.translate[1].resolve(f32::NAN, &units), 5.0);
+        assert_eq!(Transform::interpolate(&start, &end, 1.0), end);
+
+        // The engine gets the lengths; the matrix keeps rotation alone.
+        let t = end.node_transform().unwrap();
+        assert_eq!(t.translate, end.translate);
+        assert_eq!(t.matrix, mtk_layout::Affine::IDENTITY);
+    }
 
     #[test]
     fn test_box_shadow_builder() {
@@ -460,9 +600,9 @@ mod tests {
             .is_inset(false);
 
         assert_eq!(shadow.color, Color::new(10, 20, 30, 200));
-        assert_eq!(shadow.offset, [4.0, 8.0]);
-        assert_eq!(shadow.blur_radius, 12.0);
-        assert_eq!(shadow.spread_radius, 2.0);
+        assert_eq!(shadow.offset, [Length::Px(4.0), Length::Px(8.0)]);
+        assert_eq!(shadow.blur_radius, Length::Px(12.0));
+        assert_eq!(shadow.spread_radius, Length::Px(2.0));
         assert!(!shadow.inset);
 
         let inset_shadow = BoxShadow::inset(Color::new(0, 0, 0, 100))
@@ -475,17 +615,42 @@ mod tests {
     fn test_box_shadow_presets() {
         let none = BoxShadow::none();
         assert_eq!(none.color, Color::transparent);
-        assert_eq!(none.blur_radius, 0.0);
+        assert_eq!(none.blur_radius, Length::ZERO);
 
         let sm = BoxShadow::sm();
-        assert_eq!(sm.offset, [0.0, 1.0]);
-        assert_eq!(sm.blur_radius, 2.0);
+        assert_eq!(sm.offset, [Length::ZERO, Length::Px(1.0)]);
+        assert_eq!(sm.blur_radius, Length::Px(2.0));
         assert!(!sm.inset);
 
         let xl = BoxShadow::xl();
-        assert_eq!(xl.offset, [0.0, 20.0]);
-        assert_eq!(xl.blur_radius, 25.0);
-        assert_eq!(xl.spread_radius, -5.0);
+        assert_eq!(xl.offset, [Length::ZERO, Length::Px(20.0)]);
+        assert_eq!(xl.blur_radius, Length::Px(25.0));
+        assert_eq!(xl.spread_radius, Length::Px(-5.0));
+    }
+
+    /// A shadow's lengths resolve against the box it is cast by.
+    #[test]
+    fn test_box_shadow_resolves_against_the_box() {
+        let units = UnitContext {
+            viewport_width: 1000.0,
+            viewport_height: 800.0,
+            root_font_size: 10.0,
+        };
+        let shadow = BoxShadow::drop(Color::black)
+            .offset(Length::Percent(0.1), Length::Rem(0.5))
+            .blur(Length::Percent(0.25))
+            .spread(Length::Vw(-0.002));
+        let g = shadow.resolve(200.0, 40.0, &units);
+        assert_eq!(g.offset, [20.0, 5.0]);
+        // A quarter of the shorter side.
+        assert_eq!(g.blur_radius, 10.0);
+        assert_eq!(g.spread_radius, -2.0);
+        // A blur can't be negative; a spread can.
+        let g = BoxShadow::drop(Color::black)
+            .blur(-4.0)
+            .spread(-4.0)
+            .resolve(10.0, 10.0, &units);
+        assert_eq!((g.blur_radius, g.spread_radius), (0.0, -4.0));
     }
 
     #[test]
@@ -493,8 +658,8 @@ mod tests {
         let s1 = BoxShadow::sm();
         let s2 = BoxShadow::md();
         let effects = Effects {
-            box_shadow: s1,
-            additional_shadows: vec![s2],
+            box_shadow: s1.clone(),
+            additional_shadows: vec![s2.clone()],
             ..Default::default()
         };
 

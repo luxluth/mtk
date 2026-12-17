@@ -401,42 +401,41 @@ impl Animatable for LengthEdges {
 
 impl Animatable for Radius {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
-        let t_f = t as f32;
+        // Corner by corner, as lengths: mixed units blend through a calc.
         Radius {
-            tl: start.tl + (end.tl - start.tl) * t_f,
-            tr: start.tr + (end.tr - start.tr) * t_f,
-            bl: start.bl + (end.bl - start.bl) * t_f,
-            br: start.br + (end.br - start.br) * t_f,
+            tl: Length::interpolate(&start.tl, &end.tl, t),
+            tr: Length::interpolate(&start.tr, &end.tr, t),
+            bl: Length::interpolate(&start.bl, &end.bl, t),
+            br: Length::interpolate(&start.br, &end.br, t),
         }
     }
     fn is_finished(&self, target: &Self) -> bool {
-        (self.tl - target.tl).abs() < 1e-4
-            && (self.tr - target.tr).abs() < 1e-4
-            && (self.bl - target.bl).abs() < 1e-4
-            && (self.br - target.br).abs() < 1e-4
+        self.tl.is_finished(&target.tl)
+            && self.tr.is_finished(&target.tr)
+            && self.bl.is_finished(&target.bl)
+            && self.br.is_finished(&target.br)
     }
 }
 
 impl Animatable for BoxShadow {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
-        let t_f = t as f32;
         BoxShadow {
             color: Color::interpolate(&start.color, &end.color, t),
             offset: [
-                start.offset[0] + (end.offset[0] - start.offset[0]) * t_f,
-                start.offset[1] + (end.offset[1] - start.offset[1]) * t_f,
+                Length::interpolate(&start.offset[0], &end.offset[0], t),
+                Length::interpolate(&start.offset[1], &end.offset[1], t),
             ],
-            blur_radius: start.blur_radius + (end.blur_radius - start.blur_radius) * t_f,
-            spread_radius: start.spread_radius + (end.spread_radius - start.spread_radius) * t_f,
+            blur_radius: Length::interpolate(&start.blur_radius, &end.blur_radius, t),
+            spread_radius: Length::interpolate(&start.spread_radius, &end.spread_radius, t),
             inset: if t >= 0.5 { end.inset } else { start.inset },
         }
     }
     fn is_finished(&self, target: &Self) -> bool {
         self.color.is_finished(&target.color)
-            && (self.offset[0] - target.offset[0]).abs() < 1e-4
-            && (self.offset[1] - target.offset[1]).abs() < 1e-4
-            && (self.blur_radius - target.blur_radius).abs() < 1e-4
-            && (self.spread_radius - target.spread_radius).abs() < 1e-4
+            && self.offset[0].is_finished(&target.offset[0])
+            && self.offset[1].is_finished(&target.offset[1])
+            && self.blur_radius.is_finished(&target.blur_radius)
+            && self.spread_radius.is_finished(&target.spread_radius)
             && self.inset == target.inset
     }
 }
@@ -503,11 +502,13 @@ impl Animatable for Effects {
 fn transform_close(a: &crate::effects::Transform, b: &crate::effects::Transform) -> bool {
     let close = |x: f32, y: f32| (x - y).abs() < 1e-4;
     let close2 = |x: [f32; 2], y: [f32; 2]| close(x[0], y[0]) && close(x[1], y[1]);
-    close2(a.translate, b.translate)
+    let done2 =
+        |x: &[Length; 2], y: &[Length; 2]| x[0].is_finished(&y[0]) && x[1].is_finished(&y[1]);
+    done2(&a.translate, &b.translate)
         && close(a.rotate, b.rotate)
         && close2(a.scale, b.scale)
         && close2(a.skew, b.skew)
-        && close2(a.origin, b.origin)
+        && done2(&a.origin, &b.origin)
 }
 
 impl Animatable for ScrollbarStyle {
@@ -552,7 +553,6 @@ impl Animatable for ScrollbarStyle {
 
 impl Animatable for Style {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
-        let t_f = t as f32;
         let mut interpolated = end.clone();
         interpolated.base_effects = Effects::interpolate(&start.base_effects, &end.base_effects, t);
         interpolated.base_constraints.padding = LengthEdges::interpolate(
@@ -590,8 +590,11 @@ impl Animatable for Style {
             &end.base_constraints.column_gap,
             t,
         );
-        interpolated.base_text_style.font_size = start.base_text_style.font_size
-            + (end.base_text_style.font_size - start.base_text_style.font_size) * t_f;
+        interpolated.base_text_style.font_size = Length::interpolate(
+            &start.base_text_style.font_size,
+            &end.base_text_style.font_size,
+            t,
+        );
         interpolated.base_text_style.color =
             Color::interpolate(&start.base_text_style.color, &end.base_text_style.color, t);
         interpolated.scrollbar = match (&start.scrollbar, &end.scrollbar) {
@@ -632,7 +635,10 @@ impl Animatable for Style {
                 .base_constraints
                 .column_gap
                 .is_finished(&target.base_constraints.column_gap)
-            && (self.base_text_style.font_size - target.base_text_style.font_size).abs() < 1e-4
+            && self
+                .base_text_style
+                .font_size
+                .is_finished(&target.base_text_style.font_size)
             && self
                 .base_text_style
                 .color
@@ -900,10 +906,16 @@ mod tests {
 
         let mid = BoxShadow::interpolate(&s1, &s2, 0.5);
         assert_eq!(mid.color, Color::new(50, 50, 50, 150));
-        assert!((mid.offset[0] - 5.0).abs() < 1e-3);
-        assert!((mid.offset[1] - 7.0).abs() < 1e-3);
-        assert!((mid.blur_radius - 9.0).abs() < 1e-3);
-        assert!((mid.spread_radius - 3.0).abs() < 1e-3);
+        assert_eq!(mid.offset, [Length::Px(5.0), Length::Px(7.0)]);
+        assert_eq!(mid.blur_radius, Length::Px(9.0));
+        assert_eq!(mid.spread_radius, Length::Px(3.0));
+
+        // Across units the blend is a calc, exact at either end.
+        let rem = BoxShadow::drop(Color::black).blur(Length::Rem(1.0));
+        let px = BoxShadow::drop(Color::black).blur(4.0);
+        let half = BoxShadow::interpolate(&px, &rem, 0.5);
+        let units = crate::style::UnitContext::default();
+        assert_eq!(half.resolve(10.0, 10.0, &units).blur_radius, 10.0);
         assert!(!mid.inset);
 
         let inset_end = BoxShadow::inset(Color::new(0, 0, 0, 100));

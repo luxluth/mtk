@@ -28,7 +28,7 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
     column((
         text("Multi-Line Text Area Demo:").style(Style::new().width(Size::Fit).set_text_style(
             TextStyle {
-                font_size: 24.0,
+                font_size: mtk::style::Length::Px(24.0),
                 ..Default::default()
             },
         )),
@@ -42,7 +42,7 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
                     .corner_radius(8.0)
                     .bg_color(rgb!(250, 250, 255))
                     .set_text_style(TextStyle {
-                        font_size: 18.0,
+                        font_size: mtk::style::Length::Px(18.0),
                         wrap: true,
                         ..Default::default()
                     }),
@@ -55,7 +55,7 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
                 .bg_color(rgb!(240, 240, 240))
                 .corner_radius(8.0)
                 .set_text_style(TextStyle {
-                    font_size: 16.0,
+                    font_size: mtk::style::Length::Px(16.0),
                     wrap: true,
                     ..Default::default()
                 }),

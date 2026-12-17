@@ -914,6 +914,9 @@ impl Context {
         }
         // Boxes snap to the window's device pixels.
         self.layout.set_scale_factor(self.scale_factor);
+        // Text shapes its font size against the same units as the layout.
+        self.text_context.lock().unwrap().units =
+            self.layout.units(viewport_width, viewport_height);
         let mut layout = std::mem::take(&mut self.layout);
         let mut sizing_func = self.text_sizing_func.take();
         let text_context = self.text_context.clone();

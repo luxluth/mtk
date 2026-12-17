@@ -91,7 +91,7 @@ fn main() {
                         text("●")
                             .style(Style::new().padding(Edges::all(4.0)).set_text_style(
                                 TextStyle {
-                                    font_size: 18.0,
+                                    font_size: mtk::style::Length::Px(18.0),
                                     color: rgb!(16, 185, 129),
                                     ..Default::default()
                                 },
@@ -101,7 +101,7 @@ fn main() {
                             Style::new()
                                 .padding(Edges::all(4.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 22.0,
+                                    font_size: mtk::style::Length::Px(22.0),
                                     color: rgb!(15, 23, 42),
                                     ..Default::default()
                                 }),
@@ -119,7 +119,7 @@ fn main() {
                             Style::new()
                                 .padding(Edges::all(2.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 16.0,
+                                    font_size: mtk::style::Length::Px(16.0),
                                     color: rgb!(30, 41, 59),
                                     ..Default::default()
                                 }),
@@ -127,7 +127,7 @@ fn main() {
                         text("Hover and press the button to observe momentum spring scaling.")
                             .style(Style::new().padding(Edges::all(2.0)).set_text_style(
                                 TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: rgb!(100, 116, 139),
                                     ..Default::default()
                                 },
@@ -135,7 +135,7 @@ fn main() {
                         row((
                             text("⚡ Bouncy Spring Button")
                                 .style(Style::new().apply(bouncy_btn).set_text_style(TextStyle {
-                                    font_size: 14.0,
+                                    font_size: mtk::style::Length::Px(14.0),
                                     color: clr!(white),
                                     vertical_alignment: VerticalAlignment::Center,
                                     ..Default::default()
@@ -148,7 +148,7 @@ fn main() {
                                     .bg_color(rgb!(241, 245, 249))
                                     .border(1.0, rgb!(226, 232, 240))
                                     .set_text_style(TextStyle {
-                                        font_size: 14.0,
+                                        font_size: mtk::style::Length::Px(14.0),
                                         color: rgb!(51, 65, 85),
                                         vertical_alignment: VerticalAlignment::Center,
                                         ..Default::default()
@@ -177,7 +177,7 @@ fn main() {
                             Style::new()
                                 .padding(Edges::all(2.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 16.0,
+                                    font_size: mtk::style::Length::Px(16.0),
                                     color: rgb!(30, 41, 59),
                                     ..Default::default()
                                 }),
@@ -186,7 +186,7 @@ fn main() {
                             Style::new()
                                 .padding(Edges::all(2.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: rgb!(100, 116, 139),
                                     ..Default::default()
                                 }),
@@ -214,7 +214,7 @@ fn main() {
                                 .on_hover(|s| s.scale(1.05))
                                 .on_active(|s| s.scale(0.95))
                                 .set_text_style(TextStyle {
-                                    font_size: 14.0,
+                                    font_size: mtk::style::Length::Px(14.0),
                                     color: if is_active {
                                         clr!(white)
                                     } else {

@@ -123,6 +123,8 @@ impl TextBatch {
 
         {
             let mut text_ctx = context.text_context.lock().unwrap();
+            // What font sizes in relative units resolve against.
+            let units = text_ctx.units;
 
             for (cmd_index, cmd) in context.render_list().enumerate() {
                 if cmd.kind() != RenderCommandKind::Text {
@@ -313,7 +315,7 @@ impl TextBatch {
                         ch = layout.height();
                     }
                     if ch <= 0.0 {
-                        ch = text_style.font_size;
+                        ch = text_style.font_px(&units);
                     }
                     caret_rect = Some([
                         text_x + geom.x0 as f32,
@@ -425,7 +427,7 @@ impl TextBatch {
                     let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
 
                     let selection_obj = Selection::new(start_cursor, end_cursor);
-                    let thickness = (text_style.font_size * 0.08).max(1.5);
+                    let thickness = (text_style.font_px(&units) * 0.08).max(1.5);
                     for rect in selection_obj.geometry(layout) {
                         let u_x = text_x + rect.0.x0 as f32;
                         let u_y = text_y + rect.0.y1 as f32 - (thickness * 0.5);

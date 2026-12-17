@@ -99,7 +99,7 @@ fn filter_button(
                 .bg_color(bg)
                 .corner_radius(6.0)
                 .set_text_style(TextStyle {
-                    font_size: 13.0,
+                    font_size: mtk::style::Length::Px(13.0),
                     color: fg,
                     font_weight: text_property::FontWeight::BOLD,
                     alignment: text_property::Alignment::Center,
@@ -144,7 +144,7 @@ fn todo_item_view(todo: &TodoItem) -> impl View<TodoState, Message = TodoMsg> + 
                     .border(1.5, checkbox_border)
                     .corner_radius(5.0)
                     .set_text_style(TextStyle {
-                        font_size: 12.0,
+                        font_size: mtk::style::Length::Px(12.0),
                         color: clr!(white),
                         font_weight: text_property::FontWeight::BOLD,
                         alignment: text_property::Alignment::Center,
@@ -159,7 +159,7 @@ fn todo_item_view(todo: &TodoItem) -> impl View<TodoState, Message = TodoMsg> + 
                 .flex_grow(1.0)
                 .padding(Edges::symmetric(10.0, 4.0))
                 .set_text_style(TextStyle {
-                    font_size: 14.0,
+                    font_size: mtk::style::Length::Px(14.0),
                     color: text_color,
                     vertical_alignment: mtk::style::VerticalAlignment::Center,
                     wrap: true,
@@ -174,7 +174,7 @@ fn todo_item_view(todo: &TodoItem) -> impl View<TodoState, Message = TodoMsg> + 
                     .align_self(AlignSelf::Center)
                     .padding(Edges::symmetric(8.0, 4.0))
                     .set_text_style(TextStyle {
-                        font_size: 13.0,
+                        font_size: mtk::style::Length::Px(13.0),
                         color: hsl!(215.4, 0.16, 0.50), // High contrast slate icon
                         font_weight: text_property::FontWeight::BOLD,
                         alignment: text_property::Alignment::Center,
@@ -223,7 +223,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
         row((
             text("Tasks").style(Style::new().align_self(AlignSelf::Center).set_text_style(
                 TextStyle {
-                    font_size: 26.0,
+                    font_size: mtk::style::Length::Px(26.0),
                     font_weight: text_property::FontWeight::BOLD,
                     color: hsl!(222.2, 0.84, 0.05), // Slate 950 High Contrast
                     vertical_alignment: mtk::style::VerticalAlignment::Center,
@@ -232,7 +232,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
             )),
             text(count_str).style(Style::new().align_self(AlignSelf::Center).set_text_style(
                 TextStyle {
-                    font_size: 13.0,
+                    font_size: mtk::style::Length::Px(13.0),
                     color: hsl!(215.4, 0.16, 0.40), // Slate 600 Badge
                     vertical_alignment: mtk::style::VerticalAlignment::Center,
                     ..Default::default()
@@ -250,7 +250,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
             input_text()
                 .placeholder("Add a new task...")
                 .text_style(TextStyle {
-                    font_size: 14.0,
+                    font_size: mtk::style::Length::Px(14.0),
                     color: hsl!(222.2, 0.84, 0.05),
                     ..Default::default()
                 })
@@ -273,7 +273,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
                         .bg_color(hsl!(222.2, 0.47, 0.11)) // Slate 900 Primary Fill
                         .corner_radius(8.0)
                         .set_text_style(TextStyle {
-                            font_size: 14.0,
+                            font_size: mtk::style::Length::Px(14.0),
                             color: clr!(white),
                             font_weight: text_property::FontWeight::BOLD,
                             alignment: text_property::Alignment::Center,
@@ -323,7 +323,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
                             Style::new()
                                 .padding(Edges::symmetric(10.0, 6.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: hsl!(0.0, 0.84, 0.55), // High Contrast Red 500
                                     font_weight: text_property::FontWeight::BOLD,
                                     vertical_alignment: mtk::style::VerticalAlignment::Center,

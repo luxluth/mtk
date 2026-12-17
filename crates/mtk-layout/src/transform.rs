@@ -3,6 +3,8 @@
 //! Transforms never affect layout, as in CSS: a node keeps its computed box,
 //! and its transform only changes where that box is drawn and picked.
 
+use crate::length::{Length, UnitContext};
+
 use crate::Rect;
 
 /// A 2D affine transform, mapping `(x, y)` to
@@ -174,12 +176,58 @@ impl Affine {
     }
 }
 
-/// A node's own transform: `matrix` applied about a point of its box given as
-/// fractions of its size (`origin`, `[0.5, 0.5]` for the centre).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A node's own transform: `matrix` applied about `origin`, then moved by
+/// `translate`. Both are lengths resolved against the node's own box when it
+/// is drawn, as in CSS: a percentage of `translate` or `origin` is one of the
+/// box's width (x) or height (y), so `translate: [-50%, -50%]` centres a box
+/// on its position, whatever its size.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NodeTransform {
+    /// Rotation, skew and scale (any affine), about `origin`.
     pub matrix: Affine,
-    pub origin: [f32; 2],
+    /// The offset applied after `matrix`, from the box's place.
+    pub translate: [Length; 2],
+    /// The point `matrix` pivots around, from the box's top-left corner.
+    pub origin: [Length; 2],
+}
+
+impl NodeTransform {
+    /// `matrix` about the box's centre, with no translation.
+    pub fn new(matrix: Affine) -> Self {
+        Self {
+            matrix,
+            translate: [Length::ZERO, Length::ZERO],
+            origin: [Length::Percent(0.5), Length::Percent(0.5)],
+        }
+    }
+
+    /// The same, pivoting around `(x, y)` from the box's top-left corner.
+    pub fn origin(mut self, x: impl Into<Length>, y: impl Into<Length>) -> Self {
+        self.origin = [x.into(), y.into()];
+        self
+    }
+
+    /// The same, moved by `(x, y)`.
+    pub fn translate(mut self, x: impl Into<Length>, y: impl Into<Length>) -> Self {
+        self.translate = [x.into(), y.into()];
+        self
+    }
+
+    /// The transform in layout space, for a box at `(x, y)` sized `w` × `h`.
+    pub fn local(&self, x: f32, y: f32, w: f32, h: f32, units: &UnitContext) -> Affine {
+        let ox = x + self.origin[0].resolve(w, units);
+        let oy = y + self.origin[1].resolve(h, units);
+        let tx = self.translate[0].resolve(w, units);
+        let ty = self.translate[1].resolve(h, units);
+        // Translations commute: moving after the pivoted matrix is the same
+        // as a translation first in the matrix, as `Affine::about` keeps it.
+        let pivoted = self.matrix.about(ox, oy);
+        if tx == 0.0 && ty == 0.0 {
+            pivoted
+        } else {
+            Affine::translate(tx, ty).mul(&pivoted)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ fn counter(count: i32) -> impl View<i32, Message = CounterMsg> {
                 .corner_radius(8.0)
                 .width(Size::Fit)
                 .set_text_style(TextStyle {
-                    font_size: 48.0,
+                    font_size: mtk::style::Length::Px(48.0),
                     alignment: text_property::Alignment::Center,
                     color: clr!(ll_blue),
                     font_family: "Maple Mono NF".into(),
@@ -54,7 +54,7 @@ fn toggle(is_on: bool) -> impl View<bool, Message = ToggleMsg> {
             .corner_radius(8.0)
             .width(Size::Fit)
             .set_text_style(TextStyle {
-                font_size: 24.0,
+                font_size: mtk::style::Length::Px(24.0),
                 alignment: text_property::Alignment::Center,
                 color: if is_on { clr!(white) } else { clr!(black) },
                 font_weight: text_property::FontWeight::BOLD,

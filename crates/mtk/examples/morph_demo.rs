@@ -172,7 +172,7 @@ fn render_details(idx: usize) -> impl View<AppState, Message = AppMsg> + use<> {
                     .set_text_style(TextStyle {
                         color: clr!(white),
                         font_weight: FontWeight::BOLD,
-                        font_size: 13.0,
+                        font_size: mtk::style::Length::Px(13.0),
                         ..Default::default()
                     }),
             ),
@@ -237,7 +237,7 @@ fn render_details(idx: usize) -> impl View<AppState, Message = AppMsg> + use<> {
                 .set_text_style(TextStyle {
                     color: clr!(white),
                     font_weight: FontWeight::MEDIUM,
-                    font_size: 14.0,
+                    font_size: mtk::style::Length::Px(14.0),
                     ..Default::default()
                 }),
         ),))

@@ -290,7 +290,7 @@ where
         let label_node = if let Some(ref text_str) = self.label {
             let l_node = ctx.create_node();
             let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 font_weight: FontWeight::MEDIUM,
                 vertical_alignment: VerticalAlignment::Center,
                 color: rgb!(15, 23, 42),
@@ -375,7 +375,7 @@ where
             && let (Some(l_node), Some(text_str)) = (element.label_node, &self.label)
         {
             let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 font_weight: FontWeight::MEDIUM,
                 vertical_alignment: VerticalAlignment::Center,
                 color: rgb!(15, 23, 42),

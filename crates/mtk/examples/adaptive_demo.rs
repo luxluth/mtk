@@ -36,19 +36,19 @@ fn metric_card(
 ) -> impl mtk::ui::View<AppState, Message = AppMsg> {
     container((
         text(title).style(Style::new().set_text_style(TextStyle {
-            font_size: 13.0,
+            font_size: mtk::style::Length::Px(13.0),
             color: rgb!(100, 116, 139), // Slate 500
             font_weight: FontWeight::MEDIUM,
             ..Default::default()
         })),
         text(value).style(Style::new().set_text_style(TextStyle {
-            font_size: 26.0,
+            font_size: mtk::style::Length::Px(26.0),
             color: rgb!(15, 23, 42), // Slate 900
             font_weight: FontWeight::BOLD,
             ..Default::default()
         })),
         text(change).style(Style::new().set_text_style(TextStyle {
-            font_size: 12.0,
+            font_size: mtk::style::Length::Px(12.0),
             color: accent_color,
             font_weight: FontWeight::BOLD,
             ..Default::default()
@@ -86,7 +86,7 @@ fn main() {
                 // Top Light Header Navigation
                 container((row((
                     text("Analytics Overview").style(Style::new().set_text_style(TextStyle {
-                        font_size: 18.0,
+                        font_size: mtk::style::Length::Px(18.0),
                         color: rgb!(15, 23, 42),
                         font_weight: FontWeight::BOLD,
                         ..Default::default()
@@ -103,7 +103,7 @@ fn main() {
                             .border(1.0, rgb!(203, 213, 225)) // Slate 300
                             .corner_radius(20.0)
                             .set_text_style(TextStyle {
-                                font_size: 12.0,
+                                font_size: mtk::style::Length::Px(12.0),
                                 color: rgb!(30, 41, 59), // Slate 800
                                 font_weight: FontWeight::SEMI_BOLD,
                                 ..Default::default()
@@ -196,7 +196,7 @@ fn main() {
                         .bg_color(clr!(white))
                         .border_top(1.0, rgb!(226, 232, 240))
                         .set_text_style(TextStyle {
-                            font_size: 13.0,
+                            font_size: mtk::style::Length::Px(13.0),
                             color: rgb!(100, 116, 139),
                             ..Default::default()
                         }),

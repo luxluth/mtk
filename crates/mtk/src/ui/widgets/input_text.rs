@@ -94,7 +94,7 @@ impl InputText {
 
         let mut base_text_style = TextStyle {
             vertical_alignment: crate::style::VerticalAlignment::Center,
-            font_size: 14.0,
+            font_size: crate::style::Length::Px(14.0),
             color: rgb!(15, 23, 42),
             wrap: false,
             ..Default::default()

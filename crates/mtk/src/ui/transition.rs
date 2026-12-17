@@ -331,7 +331,7 @@ impl Motion {
         node.update_effects(ctx, |eff| {
             eff.opacity = opacity;
             eff.transform.scale = [scale; 2];
-            eff.transform.translate = translate;
+            eff.transform.translate = translate.map(crate::style::Length::Px);
         });
     }
 

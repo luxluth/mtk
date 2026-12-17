@@ -379,7 +379,7 @@ mod tests {
 
         let text_style = node.get_text_userdata::<TextStyle>(&ctx).unwrap();
         assert_eq!(text_style.color, rgb!(51, 65, 85));
-        assert_eq!(text_style.font_size, 14.0);
+        assert_eq!(text_style.font_size, crate::style::Length::Px(14.0));
 
         let effects = node.get_effects(&ctx).unwrap();
         assert_eq!(effects.background_color(), rgb!(241, 245, 249));

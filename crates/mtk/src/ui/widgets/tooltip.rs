@@ -177,7 +177,7 @@ impl<V> Tooltip<V> {
                     .offset(0.0, 2.0),
             )
             .set_text_style(TextStyle {
-                font_size: 11.0,
+                font_size: crate::style::Length::Px(11.0),
                 font_weight: FontWeight::MEDIUM,
                 color: clr!(white),
                 wrap: false,
@@ -673,7 +673,10 @@ mod tests {
 
         // Overridden properties
         assert_eq!(resolved.base_effects.background_color(), rgb!(255, 0, 0));
-        assert_eq!(resolved.base_effects.border.radius.tl, 8.0);
+        assert_eq!(
+            resolved.base_effects.border.radius.tl,
+            crate::style::Length::Px(8.0)
+        );
 
         // Preserved defaults
         assert_eq!(
@@ -686,7 +689,10 @@ mod tests {
         );
         assert_eq!(resolved.base_constraints.z_index, 3000);
         assert_eq!(resolved.base_text_style.color, clr!(white));
-        assert_eq!(resolved.base_text_style.font_size, 11.0);
+        assert_eq!(
+            resolved.base_text_style.font_size,
+            crate::style::Length::Px(11.0)
+        );
     }
 
     #[test]

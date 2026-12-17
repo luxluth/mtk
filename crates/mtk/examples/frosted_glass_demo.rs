@@ -116,7 +116,7 @@ fn main() {
                     column((
                         text("Blur Showcase").style(
                             Style::new().set_text_style(TextStyle {
-                                font_size: 22.0,
+                                font_size: mtk::style::Length::Px(22.0),
                                 color: rgb!(15, 23, 42),
                                 font_weight: FontWeight::BOLD,
                                 ..Default::default()
@@ -124,7 +124,7 @@ fn main() {
                         ),
                         text("High-performance compute texture pyramid downsampling & screen-space vibrancy").style(
                             Style::new().set_text_style(TextStyle {
-                                font_size: 13.0,
+                                font_size: mtk::style::Length::Px(13.0),
                                 color: rgb!(100, 116, 139),
                                 ..Default::default()
                             }),
@@ -137,7 +137,7 @@ fn main() {
                             Style::new()
                                 .apply(if is_light { active_button_style } else { button_style })
                                 .set_text_style(TextStyle {
-                                    font_size: 12.0,
+                                    font_size: mtk::style::Length::Px(12.0),
                                     color: if is_light { clr!(white) } else { rgb!(51, 65, 85) },
                                     font_weight: FontWeight::SEMI_BOLD,
                                     ..Default::default()
@@ -148,7 +148,7 @@ fn main() {
                             Style::new()
                                 .apply(if is_dark { active_button_style } else { button_style })
                                 .set_text_style(TextStyle {
-                                    font_size: 12.0,
+                                    font_size: mtk::style::Length::Px(12.0),
                                     color: if is_dark { clr!(white) } else { rgb!(51, 65, 85) },
                                     font_weight: FontWeight::SEMI_BOLD,
                                     ..Default::default()
@@ -159,7 +159,7 @@ fn main() {
                             Style::new()
                                 .apply(if is_teal { active_button_style } else { button_style })
                                 .set_text_style(TextStyle {
-                                    font_size: 12.0,
+                                    font_size: mtk::style::Length::Px(12.0),
                                     color: if is_teal { clr!(white) } else { rgb!(51, 65, 85) },
                                     font_weight: FontWeight::SEMI_BOLD,
                                     ..Default::default()
@@ -186,7 +186,7 @@ fn main() {
                                 .corner_radius(4.0)
                                 .bg_color(rgba!(255, 255, 255, 80))
                                 .set_text_style(TextStyle {
-                                    font_size: 11.0,
+                                    font_size: mtk::style::Length::Px(11.0),
                                     color: clr!(white),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -196,7 +196,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 20.0,
+                                    font_size: mtk::style::Length::Px(20.0),
                                     color: clr!(white),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -206,7 +206,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 12.5,
+                                    font_size: mtk::style::Length::Px(12.5),
                                     color: rgba!(255, 255, 255, 230),
                                     wrap: true,
                                     ..Default::default()
@@ -232,7 +232,7 @@ fn main() {
                                 .corner_radius(4.0)
                                 .bg_color(rgba!(255, 255, 255, 80))
                                 .set_text_style(TextStyle {
-                                    font_size: 11.0,
+                                    font_size: mtk::style::Length::Px(11.0),
                                     color: clr!(white),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -242,7 +242,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 20.0,
+                                    font_size: mtk::style::Length::Px(20.0),
                                     color: clr!(white),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -252,7 +252,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 12.5,
+                                    font_size: mtk::style::Length::Px(12.5),
                                     color: rgba!(255, 255, 255, 230),
                                     wrap: true,
                                     ..Default::default()
@@ -278,7 +278,7 @@ fn main() {
                                 .corner_radius(4.0)
                                 .bg_color(rgba!(255, 255, 255, 80))
                                 .set_text_style(TextStyle {
-                                    font_size: 11.0,
+                                    font_size: mtk::style::Length::Px(11.0),
                                     color: clr!(white),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -288,7 +288,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 20.0,
+                                    font_size: mtk::style::Length::Px(20.0),
                                     color: clr!(white),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -298,7 +298,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 12.5,
+                                    font_size: mtk::style::Length::Px(12.5),
                                     color: rgba!(255, 255, 255, 230),
                                     wrap: true,
                                     ..Default::default()
@@ -336,7 +336,7 @@ fn main() {
                                         .corner_radius(6.0)
                                         .bg_color(if is_dark { rgba!(255, 255, 255, 40) } else { rgba!(79, 70, 229, 30) })
                                         .set_text_style(TextStyle {
-                                            font_size: 14.0,
+                                            font_size: mtk::style::Length::Px(14.0),
                                             color: if is_dark { rgb!(255, 255, 255) } else { rgb!(79, 70, 229) },
                                             font_weight: FontWeight::BOLD,
                                             vertical_alignment: VerticalAlignment::Center,
@@ -345,7 +345,7 @@ fn main() {
                                 ),
                                 text("Frosted Acrylic Glass Inspector").style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 16.0,
+                                        font_size: mtk::style::Length::Px(16.0),
                                         color: title_text_color,
                                         font_weight: FontWeight::BOLD,
                                         ..Default::default()
@@ -362,7 +362,7 @@ fn main() {
                                     .bg_color(if state.vibrancy > 0.0 { rgba!(16, 185, 129, 40) } else { rgba!(100, 116, 139, 30) })
                                     .border(1.0, if state.vibrancy > 0.0 { rgba!(16, 185, 129, 80) } else { rgba!(100, 116, 139, 60) })
                                     .set_text_style(TextStyle {
-                                        font_size: 11.5,
+                                        font_size: mtk::style::Length::Px(11.5),
                                         color: if state.vibrancy > 0.0 { rgb!(5, 150, 105) } else { rgb!(100, 116, 139) },
                                         font_weight: FontWeight::SEMI_BOLD,
                                         ..Default::default()
@@ -385,7 +385,7 @@ fn main() {
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: body_text_color,
                                     wrap: true,
                                     ..Default::default()
@@ -397,14 +397,14 @@ fn main() {
                             // Vibrancy Stepper
                             row((
                                 text("Blur Vibrancy:").style(Style::new().set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: title_text_color,
                                     font_weight: FontWeight::SEMI_BOLD,
                                     vertical_alignment: VerticalAlignment::Center,
                                     ..Default::default()
                                 })),
                                 text(" - ").style(Style::new().apply(button_style).set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: rgb!(15, 23, 42),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -430,7 +430,7 @@ fn main() {
                                             rgba!(203, 213, 225, 220)
                                         })
                                         .set_text_style(TextStyle {
-                                            font_size: 13.0,
+                                            font_size: mtk::style::Length::Px(13.0),
                                             color: if is_dark || is_teal {
                                                 clr!(white)
                                             } else {
@@ -443,7 +443,7 @@ fn main() {
                                         }),
                                 ),
                                 text(" + ").style(Style::new().apply(button_style).set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: rgb!(15, 23, 42),
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
@@ -455,21 +455,21 @@ fn main() {
                             // Move Controls
                             row((
                                 text("Shift Panel:").style(Style::new().set_text_style(TextStyle {
-                                    font_size: 13.0,
+                                    font_size: mtk::style::Length::Px(13.0),
                                     color: title_text_color,
                                     font_weight: FontWeight::SEMI_BOLD,
                                     vertical_alignment: VerticalAlignment::Center,
                                     ..Default::default()
                                 })),
                                 text("◀ Left").style(Style::new().apply(button_style).set_text_style(TextStyle {
-                                    font_size: 12.0,
+                                    font_size: mtk::style::Length::Px(12.0),
                                     color: rgb!(15, 23, 42),
                                     font_weight: FontWeight::SEMI_BOLD,
                                     ..Default::default()
                                 }))
                                 .on_event(EventKind::Click, |_| Some(Message::MoveLeft)),
                                 text("Right ▶").style(Style::new().apply(button_style).set_text_style(TextStyle {
-                                    font_size: 12.0,
+                                    font_size: mtk::style::Length::Px(12.0),
                                     color: rgb!(15, 23, 42),
                                     font_weight: FontWeight::SEMI_BOLD,
                                     ..Default::default()

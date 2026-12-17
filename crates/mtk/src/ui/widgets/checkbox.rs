@@ -248,7 +248,7 @@ where
             .justify_content(JustifyContent::Center)
             .align_items(AlignItems::Center)
             .set_text_style(TextStyle {
-                font_size: 13.0,
+                font_size: crate::style::Length::Px(13.0),
                 font_weight: FontWeight::BOLD,
                 alignment: Alignment::Center,
                 vertical_alignment: VerticalAlignment::Center,
@@ -262,7 +262,7 @@ where
             ctx,
             if self.checked { "✓" } else { "" },
             TextStyle {
-                font_size: 13.0,
+                font_size: crate::style::Length::Px(13.0),
                 font_weight: FontWeight::BOLD,
                 alignment: Alignment::Center,
                 vertical_alignment: VerticalAlignment::Center,
@@ -277,7 +277,7 @@ where
         let label_node = if let Some(ref text_label) = self.label {
             let lbl = ctx.create_node();
             let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 vertical_alignment: VerticalAlignment::Center,
                 color: rgb!(15, 23, 42),
                 wrap: false,
@@ -358,7 +358,7 @@ where
                 ctx,
                 if self.checked { "✓" } else { "" },
                 TextStyle {
-                    font_size: 13.0,
+                    font_size: crate::style::Length::Px(13.0),
                     font_weight: FontWeight::BOLD,
                     alignment: Alignment::Center,
                     vertical_alignment: VerticalAlignment::Center,
@@ -381,7 +381,7 @@ where
             && let (Some(lbl_node), Some(new_label)) = (element.label_node, &self.label)
         {
             let mut text_style = self.style.label_style.clone().unwrap_or_else(|| TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 vertical_alignment: VerticalAlignment::Center,
                 color: rgb!(15, 23, 42),
                 wrap: false,

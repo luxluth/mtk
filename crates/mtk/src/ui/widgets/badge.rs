@@ -94,7 +94,7 @@ impl<State, Msg> View<State> for Badge<Msg> {
             ctx,
             &self.text,
             TextStyle {
-                font_size: 11.0,
+                font_size: crate::style::Length::Px(11.0),
                 font_weight: FontWeight::SEMI_BOLD,
                 color: self.text_color,
                 wrap: false,
@@ -119,7 +119,7 @@ impl<State, Msg> View<State> for Badge<Msg> {
                 ctx,
                 &self.text,
                 TextStyle {
-                    font_size: 11.0,
+                    font_size: crate::style::Length::Px(11.0),
                     font_weight: FontWeight::SEMI_BOLD,
                     color: self.text_color,
                     wrap: false,
@@ -240,7 +240,7 @@ where
             ctx,
             &self.label,
             TextStyle {
-                font_size: 13.0,
+                font_size: crate::style::Length::Px(13.0),
                 font_weight: FontWeight::MEDIUM,
                 color: self.text_color,
                 wrap: false,
@@ -286,7 +286,7 @@ where
                 ctx,
                 &self.label,
                 TextStyle {
-                    font_size: 13.0,
+                    font_size: crate::style::Length::Px(13.0),
                     font_weight: FontWeight::MEDIUM,
                     color: self.text_color,
                     wrap: false,

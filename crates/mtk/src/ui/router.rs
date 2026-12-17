@@ -294,7 +294,8 @@ where
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
                     eff.transform.scale = [1.0; 2];
-                    eff.transform.translate = [0.0; 2];
+                    eff.transform.translate =
+                        [crate::style::Length::ZERO, crate::style::Length::ZERO];
                 });
             }
         }
@@ -377,7 +378,8 @@ where
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
                     eff.transform.scale = [1.0; 2];
-                    eff.transform.translate = [0.0; 2];
+                    eff.transform.translate =
+                        [crate::style::Length::ZERO, crate::style::Length::ZERO];
                 });
             } else {
                 ctx.request_frame();
@@ -498,7 +500,13 @@ mod tests {
             panic!("Expected Absolute positioning");
         }
         let eff = el.current_node.get_effects(&ctx).unwrap();
-        assert_eq!(eff.transform.translate, [1000.0, 0.0]);
+        assert_eq!(
+            eff.transform.translate,
+            [
+                crate::style::Length::Px(1000.0),
+                crate::style::Length::Px(0.0)
+            ]
+        );
 
         ctx.compute_layout(1000.0, 500.0);
         let new_comp = el.current_node.get_computed(&ctx).unwrap();
@@ -546,7 +554,13 @@ mod tests {
         assert!(!ctx.layout.is_dirty(el.current_node.0));
         assert!(!ctx.layout.is_dirty(out_node.0));
         let eff = el.current_node.get_effects(&ctx).unwrap();
-        assert_eq!(eff.transform.translate, [500.0, 0.0]);
+        assert_eq!(
+            eff.transform.translate,
+            [
+                crate::style::Length::Px(500.0),
+                crate::style::Length::Px(0.0)
+            ]
+        );
     }
 
     #[test]
@@ -575,7 +589,13 @@ mod tests {
         // At progress 0 the incoming page slides in from the right: it is
         // translated a full width.
         let new_eff = el.current_node.get_effects(&ctx).unwrap();
-        assert_eq!(new_eff.transform.translate, [1000.0, 0.0]);
+        assert_eq!(
+            new_eff.transform.translate,
+            [
+                crate::style::Length::Px(1000.0),
+                crate::style::Length::Px(0.0)
+            ]
+        );
 
         // Outgoing view is fading out, remaining stationary at top=0, left=0
         let (out_node, _) = el.outgoing.as_ref().unwrap();
@@ -587,7 +607,10 @@ mod tests {
             panic!("Expected Absolute positioning for outgoing fade");
         }
         let out_eff = out_node.get_effects(&ctx).unwrap();
-        assert_eq!(out_eff.transform.translate, [0.0, 0.0]);
+        assert_eq!(
+            out_eff.transform.translate,
+            [crate::style::Length::Px(0.0), crate::style::Length::Px(0.0)]
+        );
     }
 
     #[test]
@@ -1060,19 +1083,28 @@ mod tests {
 
         // Inner elements have their background and box shadow suppressed to prevent clipped corner triangles
         assert_eq!(s_inner_eff.background_color().a, 0);
-        assert_eq!(s_inner_eff.box_shadow.blur_radius, 0.0);
+        assert_eq!(
+            s_inner_eff.box_shadow.blur_radius,
+            crate::style::Length::Px(0.0)
+        );
         assert_eq!(t_inner_eff.background_color().a, 0);
-        assert_eq!(t_inner_eff.box_shadow.blur_radius, 0.0);
+        assert_eq!(
+            t_inner_eff.box_shadow.blur_radius,
+            crate::style::Length::Px(0.0)
+        );
 
         // Shuttle is the active shell rendering the interpolated effects
-        assert!(shuttle_eff.box_shadow.blur_radius > 0.0);
+        assert!(shuttle_eff.box_shadow.blur_radius.as_px().unwrap() > 0.0);
         assert!(shuttle_eff.background_color().a > 0);
 
         // Simulate an intermediate rebuild (e.g. mouse movement or state change) mid-flight
         View::<()>::rebuild(&r2, &r2, &mut ctx, &mut el);
         let t_eff_after_rebuild = ctx.effects.get(&target_node).cloned().unwrap_or_default();
         assert_eq!(t_eff_after_rebuild.background_color().a, 0);
-        assert_eq!(t_eff_after_rebuild.box_shadow.blur_radius, 0.0);
+        assert_eq!(
+            t_eff_after_rebuild.box_shadow.blur_radius,
+            crate::style::Length::Px(0.0)
+        );
 
         // End of transition: elapsed 1000ms
         el.anim_start = std::time::Instant::now() - std::time::Duration::from_millis(1000);
@@ -1086,8 +1118,11 @@ mod tests {
 
         let settled_eff = ctx.effects.get(&target_node).cloned().unwrap_or_default();
         assert_eq!(settled_eff.background_color(), crate::rgb!(67, 56, 202));
-        assert_eq!(settled_eff.box_shadow.blur_radius, 28.0);
-        assert_eq!(settled_eff.border.radius.tl, 26.0);
+        assert_eq!(
+            settled_eff.box_shadow.blur_radius,
+            crate::style::Length::Px(28.0)
+        );
+        assert_eq!(settled_eff.border.radius.tl, crate::style::Length::Px(26.0));
 
         // Target node must be restored back inside its parent in the active view
         assert_eq!(target_node.parent(&ctx), Some(el.current_node));

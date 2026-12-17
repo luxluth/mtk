@@ -184,15 +184,15 @@ impl Node {
 
     /// Set effects on a node.
     pub fn set_effects(&self, ctxt: &mut Context, effects: Effects) {
-        let transform = effects.transform;
+        let transform = effects.transform.clone();
         ctxt.effects.insert(*self, effects);
         ctxt.dirty_effects.insert(*self);
-        self.sync_transform(ctxt, transform);
+        self.sync_transform(ctxt, &transform);
     }
 
     /// Hands a changed transform to the layout engine, which draws and picks
     /// the node (and its subtree) with it.
-    fn sync_transform(&self, ctxt: &mut Context, transform: crate::effects::Transform) {
+    fn sync_transform(&self, ctxt: &mut Context, transform: &crate::effects::Transform) {
         ctxt.layout
             .set_transform(self.0, transform.node_transform());
     }
@@ -208,20 +208,20 @@ impl Node {
         F: FnOnce(&mut Effects),
     {
         let (before, after) = if let Some(effects) = ctxt.effects.get_mut(self) {
-            let before = effects.transform;
+            let before = effects.transform.clone();
             update_fn(effects);
             ctxt.dirty_effects.insert(*self);
-            (before, effects.transform)
+            (before, effects.transform.clone())
         } else {
             let mut effects = Effects::default();
             update_fn(&mut effects);
-            let after = effects.transform;
+            let after = effects.transform.clone();
             ctxt.effects.insert(*self, effects);
             ctxt.dirty_effects.insert(*self);
             (crate::effects::Transform::IDENTITY, after)
         };
         if before != after {
-            self.sync_transform(ctxt, after);
+            self.sync_transform(ctxt, &after);
         }
     }
 

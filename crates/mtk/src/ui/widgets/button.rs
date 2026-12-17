@@ -80,7 +80,7 @@ impl<Msg: Clone> Button<Msg> {
                 .on_hover(|s| s.bg_color(rgb!(226, 232, 240)))
                 .set_text_style(TextStyle {
                     color: rgb!(51, 65, 85),
-                    font_size: 14.0,
+                    font_size: crate::style::Length::Px(14.0),
                     font_weight: FontWeight::MEDIUM,
                     ..Default::default()
                 }),
@@ -97,7 +97,7 @@ impl<Msg: Clone> Button<Msg> {
                 .on_hover(|s| s.bg_color(rgb!(220, 38, 38)))
                 .set_text_style(TextStyle {
                     color: rgb!(255, 255, 255),
-                    font_size: 14.0,
+                    font_size: crate::style::Length::Px(14.0),
                     font_weight: FontWeight::SEMI_BOLD,
                     ..Default::default()
                 }),
@@ -123,7 +123,7 @@ impl<State, Msg: Clone> View<State> for Button<Msg> {
         }
 
         let default_text_style = TextStyle {
-            font_size: 14.0,
+            font_size: crate::style::Length::Px(14.0),
             font_weight: FontWeight::SEMI_BOLD,
             alignment: Alignment::Center,
             vertical_alignment: VerticalAlignment::Center,
@@ -187,7 +187,7 @@ impl<State, Msg: Clone> View<State> for Button<Msg> {
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         if self.disabled != prev.disabled || self.custom_style != prev.custom_style {
             let default_text_style = TextStyle {
-                font_size: 14.0,
+                font_size: crate::style::Length::Px(14.0),
                 font_weight: FontWeight::SEMI_BOLD,
                 alignment: Alignment::Center,
                 vertical_alignment: VerticalAlignment::Center,

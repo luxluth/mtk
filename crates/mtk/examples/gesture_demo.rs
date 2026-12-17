@@ -72,7 +72,7 @@ fn badge_pill(s: Style, bg: Color, fg: Color) -> Style {
         .corner_radius(999.0)
         .padding(Edges::symmetric(10.0, 4.0))
         .set_text_style(TextStyle {
-            font_size: 11.0,
+            font_size: mtk::style::Length::Px(11.0),
             color: fg,
             ..Default::default()
         })
@@ -84,7 +84,7 @@ fn desc_text(label: &str) -> impl View<State, Message = Message> {
             .width(Size::Fill)
             .text_wrap(true)
             .set_text_style(TextStyle {
-                font_size: 12.0,
+                font_size: mtk::style::Length::Px(12.0),
                 color: rgb!(100, 116, 139),
                 wrap: true,
                 ..Default::default()
@@ -113,7 +113,7 @@ fn keycap(label: &str, is_active: bool) -> impl View<State, Message = Message> {
                 BoxShadow::none()
             })
             .set_text_style(TextStyle {
-                font_size: 12.0,
+                font_size: mtk::style::Length::Px(12.0),
                 color: fg,
                 ..Default::default()
             }),
@@ -338,14 +338,14 @@ fn main() {
                         row((
                             text("●").style(
                                 Style::new().set_text_style(TextStyle {
-                                    font_size: 16.0,
+                                    font_size: mtk::style::Length::Px(16.0),
                                     color: rgb!(16, 185, 129),
                                     ..Default::default()
                                 }),
                             ),
                             text("MTK Interaction & Gesture Primitives").style(
                                 Style::new().set_text_style(TextStyle {
-                                    font_size: 20.0,
+                                    font_size: mtk::style::Length::Px(20.0),
                                     color: rgb!(15, 23, 42),
                                     font_weight: parley::style::FontWeight::BOLD,
                                     ..Default::default()
@@ -384,7 +384,7 @@ fn main() {
                         row((
                             text("1. MODULAR DSP NODE").style(
                                 Style::new().set_text_style(TextStyle {
-                                    font_size: 14.0,
+                                    font_size: mtk::style::Length::Px(14.0),
                                     color: rgb!(30, 41, 59),
                                     font_weight: parley::style::FontWeight::SEMI_BOLD,
                                     ..Default::default()
@@ -413,7 +413,7 @@ fn main() {
                                 row((
                                     text("⚡ RES-FILTER").style(
                                         Style::new().set_text_style(TextStyle {
-                                            font_size: 13.0,
+                                            font_size: mtk::style::Length::Px(13.0),
                                             color: rgb!(15, 23, 42),
                                             font_weight: parley::style::FontWeight::BOLD,
                                             ..Default::default()
@@ -421,7 +421,7 @@ fn main() {
                                     ),
                                     text("● AUDIO OUT").style(
                                         Style::new().set_text_style(TextStyle {
-                                            font_size: 10.0,
+                                            font_size: mtk::style::Length::Px(10.0),
                                             color: rgb!(22, 163, 74),
                                             ..Default::default()
                                         }),
@@ -432,7 +432,7 @@ fn main() {
                                 text(format!("Offset: ({:.0}, {:.0}) px", state.node_pos.0, state.node_pos.1))
                                     .style(
                                         Style::new().set_text_style(TextStyle {
-                                            font_size: 11.0,
+                                            font_size: mtk::style::Length::Px(11.0),
                                             color: rgb!(71, 85, 105),
                                             ..Default::default()
                                         }),
@@ -498,7 +498,7 @@ fn main() {
                         row((
                             text("2. INFINITE ROTARY DIAL").style(
                                 Style::new().set_text_style(TextStyle {
-                                    font_size: 14.0,
+                                    font_size: mtk::style::Length::Px(14.0),
                                     color: rgb!(30, 41, 59),
                                     font_weight: parley::style::FontWeight::SEMI_BOLD,
                                     ..Default::default()
@@ -526,7 +526,7 @@ fn main() {
                             column((
                                 text(knob_needle).style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 32.0,
+                                        font_size: mtk::style::Length::Px(32.0),
                                         color: if state.dial_dragging {
                                             rgb!(217, 119, 6)
                                         } else {
@@ -572,7 +572,7 @@ fn main() {
                             column((
                                 text(format!("CUTOFF: {:.0} Hz", cutoff_hz)).style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 16.0,
+                                        font_size: mtk::style::Length::Px(16.0),
                                         color: rgb!(180, 83, 9),
                                         font_weight: parley::style::FontWeight::BOLD,
                                         ..Default::default()
@@ -580,21 +580,21 @@ fn main() {
                                 ),
                                 text(format!("Rotation: {:.1}°", angle_deg)).style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 12.0,
+                                        font_size: mtk::style::Length::Px(12.0),
                                         color: rgb!(71, 85, 105),
                                         ..Default::default()
                                     }),
                                 ),
                                 text(&led_meter).style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: rgb!(217, 119, 6),
                                         ..Default::default()
                                     }),
                                 ),
                                 text("Drag horizontally to scrub").style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 11.0,
+                                        font_size: mtk::style::Length::Px(11.0),
                                         color: rgb!(148, 163, 184),
                                         ..Default::default()
                                     }),
@@ -631,7 +631,7 @@ fn main() {
                         row((
                             text("3. KINETIC MOMENTUM ARENA").style(
                                 Style::new().set_text_style(TextStyle {
-                                    font_size: 14.0,
+                                    font_size: mtk::style::Length::Px(14.0),
                                     color: rgb!(30, 41, 59),
                                     font_weight: parley::style::FontWeight::SEMI_BOLD,
                                     ..Default::default()
@@ -653,7 +653,7 @@ fn main() {
                             column((
                                 text("●").style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 16.0,
+                                        font_size: mtk::style::Length::Px(16.0),
                                         color: rgb!(255, 255, 255),
                                         ..Default::default()
                                     }),
@@ -682,7 +682,7 @@ fn main() {
                             row((
                                 text(format!("Velocity: {:.0} px/s", speed)).style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 11.0,
+                                        font_size: mtk::style::Length::Px(11.0),
                                         color: rgb!(71, 85, 105),
                                         font_weight: parley::style::FontWeight::SEMI_BOLD,
                                         ..Default::default()
@@ -690,7 +690,7 @@ fn main() {
                                 ),
                                 text(format!("Vx: {:.0}, Vy: {:.0}", state.puck_vel.0, state.puck_vel.1)).style(
                                     Style::new().set_text_style(TextStyle {
-                                        font_size: 11.0,
+                                        font_size: mtk::style::Length::Px(11.0),
                                         color: rgb!(100, 116, 139),
                                         ..Default::default()
                                     }),
@@ -725,7 +725,7 @@ fn main() {
                         row((
                             text("4. KEYBOARD COMMAND DECK").style(
                                 Style::new().set_text_style(TextStyle {
-                                    font_size: 14.0,
+                                    font_size: mtk::style::Length::Px(14.0),
                                     color: rgb!(30, 41, 59),
                                     font_weight: parley::style::FontWeight::SEMI_BOLD,
                                     ..Default::default()

@@ -29,7 +29,7 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
     column((
         text("Enter your username:").style(Style::new().width(Size::Fit).set_text_style(
             TextStyle {
-                font_size: 24.0,
+                font_size: mtk::style::Length::Px(24.0),
                 ..Default::default()
             },
         )),
@@ -64,7 +64,7 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
                 .width(Size::Fit)
                 .padding(Edges::all(20.0))
                 .set_text_style(TextStyle {
-                    font_size: 24.0,
+                    font_size: mtk::style::Length::Px(24.0),
                     wrap: true,
                     ..Default::default()
                 }),

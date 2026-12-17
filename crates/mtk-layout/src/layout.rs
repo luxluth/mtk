@@ -365,6 +365,14 @@ where
     }
 }
 
+impl LayoutEngine {
+    /// The units of the last layout (viewport and root font size): what
+    /// lengths resolved after layout, such as transforms, refer to.
+    pub(crate) fn layout_units(&self) -> UnitContext {
+        self.taffy.units.unwrap_or_default()
+    }
+}
+
 /// Evaluates a calc handle from a taffy style. Out of line and cold: taffy
 /// inlines its length resolution everywhere, and each site should carry a
 /// call, not the evaluator, since most layouts have no calc at all.
@@ -834,6 +842,17 @@ impl LayoutEngine {
                 clear_up(engine, state, node);
             }
         };
+        // A text's size can depend on the units too (a font size in `rem` or
+        // `vw`), which its style does not show: measure every text again,
+        // past both its own cache and taffy's.
+        if state.units.is_some_and(|u| u != units) {
+            for text in self.texts.values_mut() {
+                text.cache = None;
+            }
+            for i in 0..self.texts.len() {
+                clear_up(self, &mut state, self.texts.dense()[i]);
+            }
+        }
         if tree_changed || state.units != Some(units) {
             // Every node gets a style and a cache: room for all of them at
             // once, rather than regrowing (and copying) along the way.

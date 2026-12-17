@@ -41,7 +41,10 @@ pub enum VerticalAlignment {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
-    pub font_size: f32,
+    /// The font size: any length, resolved when the text is shaped (see
+    /// [`TextStyle::font_px`]). `rem`, viewport units and calcs make fluid
+    /// type: `Length::Vw(0.02).clamp(Length::Rem(1.0), Length::Rem(2.0))`.
+    pub font_size: Length,
     pub line_height: LineHeight,
     pub color: Color,
     pub font_family: Cow<'static, str>,
@@ -61,7 +64,7 @@ pub struct TextStyle {
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
-            font_size: 16.0,
+            font_size: Length::Px(16.0),
             line_height: LineHeight::Auto,
             color: clr!(black),
             font_family: Cow::Borrowed("system-ui"),
@@ -137,11 +140,14 @@ impl Effects {
         if other.border.color != Color::transparent {
             self.border.color = other.border.color;
         }
-        if other.border.radius != crate::effects::Radius::all(0.0) {
-            self.border.radius = other.border.radius;
+        if !other.border.radius.is_zero() {
+            self.border.radius = other.border.radius.clone();
         }
-        if other.box_shadow != BoxShadow::default() {
-            self.box_shadow = other.box_shadow;
+        // Against a static: a default shadow would be built and dropped on
+        // every merge.
+        static NO_SHADOW: BoxShadow = BoxShadow::none();
+        if other.box_shadow != NO_SHADOW {
+            self.box_shadow = other.box_shadow.clone();
         }
         if !other.additional_shadows.is_empty() {
             self.additional_shadows = other.additional_shadows.clone();
@@ -166,13 +172,19 @@ impl TextStyle {
         Self::default()
     }
 
-    pub fn font_size(mut self, size: f32) -> Self {
-        self.font_size = size;
+    pub fn font_size(mut self, size: impl Into<Length>) -> Self {
+        self.font_size = size.into();
         self
     }
 
-    pub fn size(self, size: f32) -> Self {
+    pub fn size(self, size: impl Into<Length>) -> Self {
         self.font_size(size)
+    }
+
+    /// The font size in pixels for `units`. A percentage is one of the root
+    /// font size (no size is inherited from a parent, so there is no `em`).
+    pub fn font_px(&self, units: &UnitContext) -> f32 {
+        self.font_size.resolve(units.root_font_size, units).max(0.0)
     }
 
     pub fn line_height(mut self, line_height: LineHeight) -> Self {
@@ -267,8 +279,8 @@ impl TextStyle {
 
     /// Merges non-default typography styling from `other` into `self`.
     pub fn merge(&mut self, other: &TextStyle) {
-        if (other.font_size - 16.0).abs() > 1e-4 {
-            self.font_size = other.font_size;
+        if other.font_size != Length::Px(16.0) {
+            self.font_size = other.font_size.clone();
         }
         if other.line_height != LineHeight::Auto {
             self.line_height = other.line_height;
@@ -375,8 +387,10 @@ impl ScrollbarStyle {
         if other.track_color.is_some() {
             self.track_color = other.track_color;
         }
-        if other.radius != Radius::all(2.0) {
-            self.radius = other.radius;
+        static DEFAULT_RADIUS: std::sync::LazyLock<Radius> =
+            std::sync::LazyLock::new(|| Radius::all(2.0));
+        if other.radius != *DEFAULT_RADIUS {
+            self.radius = other.radius.clone();
         }
         if (other.min_thumb_len - 20.0).abs() > 1e-4 {
             self.min_thumb_len = other.min_thumb_len;
@@ -564,10 +578,16 @@ impl Style {
         if !other.base_constraints.is_default() {
             self.base_constraints.merge(&other.base_constraints);
         }
-        if other.base_effects != Effects::default() {
+        // Compared against statics: building (and dropping) the defaults on
+        // every merge costs more than the comparison.
+        static DEFAULT_EFFECTS: std::sync::LazyLock<Effects> =
+            std::sync::LazyLock::new(Effects::default);
+        static DEFAULT_TEXT: std::sync::LazyLock<TextStyle> =
+            std::sync::LazyLock::new(TextStyle::default);
+        if other.base_effects != *DEFAULT_EFFECTS {
             self.base_effects.merge(&other.base_effects);
         }
-        if other.base_text_style != TextStyle::default() {
+        if other.base_text_style != *DEFAULT_TEXT {
             self.base_text_style.merge(&other.base_text_style);
         }
 
@@ -998,21 +1018,26 @@ impl Style {
         self
     }
 
-    pub fn corner_radius(mut self, radius: f32) -> Self {
+    /// The radius of every corner: any length, resolved when painted, a
+    /// percentage against the box's shorter side (`Length::Percent(0.5)`
+    /// makes a pill).
+    pub fn corner_radius(mut self, radius: impl Into<Length>) -> Self {
         self.base_effects.border.radius = Radius::all(radius);
         self.flags.insert(StyleFlags::BORDER_RADIUS);
         self
     }
 
-    pub fn corner_radius_top(mut self, radius: f32) -> Self {
-        self.base_effects.border.radius.tl = radius;
+    pub fn corner_radius_top(mut self, radius: impl Into<Length>) -> Self {
+        let radius = radius.into();
+        self.base_effects.border.radius.tl = radius.clone();
         self.base_effects.border.radius.tr = radius;
         self.flags.insert(StyleFlags::BORDER_RADIUS);
         self
     }
 
-    pub fn corner_radius_bottom(mut self, radius: f32) -> Self {
-        self.base_effects.border.radius.bl = radius;
+    pub fn corner_radius_bottom(mut self, radius: impl Into<Length>) -> Self {
+        let radius = radius.into();
+        self.base_effects.border.radius.bl = radius.clone();
         self.base_effects.border.radius.br = radius;
         self.flags.insert(StyleFlags::BORDER_RADIUS);
         self
@@ -1344,8 +1369,12 @@ impl Style {
         self.transform_part(TransformParts::ROTATE, |t| t.rotate = degrees)
     }
 
-    /// Moves the view by `(x, y)` logical pixels without changing layout.
-    pub fn translate(self, x: f32, y: f32) -> Self {
+    /// Moves the view by `(x, y)` without changing layout. Any length: a
+    /// percentage is one of the view's own width (x) or height (y), as in
+    /// CSS, so `translate(Length::Percent(-0.5), Length::Percent(-0.5))`
+    /// centres it on its place.
+    pub fn translate(self, x: impl Into<Length>, y: impl Into<Length>) -> Self {
+        let (x, y) = (x.into(), y.into());
         self.transform_part(TransformParts::TRANSLATE, |t| t.translate = [x, y])
     }
 
@@ -1354,9 +1383,12 @@ impl Style {
         self.transform_part(TransformParts::SKEW, |t| t.skew = [x, y])
     }
 
-    /// Sets the point transforms pivot around, as fractions of the box:
-    /// `(0.5, 0.5)` (the default) is the centre, `(0.0, 0.0)` the top-left.
-    pub fn transform_origin(self, x: f32, y: f32) -> Self {
+    /// Sets the point transforms pivot around, from the view's top-left
+    /// corner. Any length: a percentage is one of the view's width (x) or
+    /// height (y), so `(Length::Percent(0.5), Length::Percent(0.5))` (the
+    /// default) is the centre and `(0.0, 0.0)` the top-left corner.
+    pub fn transform_origin(self, x: impl Into<Length>, y: impl Into<Length>) -> Self {
+        let (x, y) = (x.into(), y.into());
         self.transform_part(TransformParts::ORIGIN, |t| t.origin = [x, y])
     }
 
@@ -1409,8 +1441,10 @@ impl Style {
         self
     }
 
-    pub fn font_size(mut self, size: f32) -> Self {
-        self.base_text_style.font_size = size;
+    /// The font size: any length, resolved when the text is shaped. A
+    /// percentage is one of the root font size.
+    pub fn font_size(mut self, size: impl Into<Length>) -> Self {
+        self.base_text_style.font_size = size.into();
         self.flags.insert(StyleFlags::FONT_SIZE);
         self
     }
@@ -2180,13 +2214,15 @@ pub(crate) mod tests {
     fn test_style_box_shadows() {
         let s1 = BoxShadow::sm();
         let s2 = BoxShadow::md();
-        let style = Style::new().box_shadow(s1).add_box_shadow(s2);
+        let style = Style::new()
+            .box_shadow(s1.clone())
+            .add_box_shadow(s2.clone());
 
         assert_eq!(style.base_effects.box_shadow, s1);
-        assert_eq!(style.base_effects.additional_shadows, vec![s2]);
+        assert_eq!(style.base_effects.additional_shadows, vec![s2.clone()]);
 
         let s3 = BoxShadow::lg();
-        let style2 = Style::new().box_shadows([s1, s2, s3]);
+        let style2 = Style::new().box_shadows([s1.clone(), s2.clone(), s3.clone()]);
         assert_eq!(style2.base_effects.box_shadow, s1);
         assert_eq!(style2.base_effects.additional_shadows, vec![s2, s3]);
     }
@@ -2206,7 +2242,7 @@ pub(crate) mod tests {
         let base = Style::new().font_size(24.0);
         let override_style = Style::new().font_size(16.0);
         let merged = base.merge(override_style);
-        assert_eq!(merged.base_text_style.font_size, 16.0);
+        assert_eq!(merged.base_text_style.font_size, Length::Px(16.0));
 
         // Explicit padding 0.0 override (previously ignored if checking default edges)
         let base = Style::new().padding(Edges::all(20.0));
@@ -2435,7 +2471,7 @@ pub(crate) mod tests {
         let hovered = style.clone().merge(style.hover().unwrap().clone());
         let t = hovered.base_effects.transform;
         assert_eq!(t.rotate, 15.0);
-        assert_eq!(t.translate, [4.0, 0.0]);
+        assert_eq!(t.translate, [Length::Px(4.0), Length::ZERO]);
         assert_eq!(t.scale, [1.1, 1.1]);
 
         // Style mixins merge the same way.
@@ -2472,5 +2508,67 @@ pub(crate) mod tests {
             .apply_to_node(&mut ctx, node);
         ctx.build_render_list(Rect::new(0.0, 0.0, 400.0, 400.0));
         assert!(ctx.layout.world_transform(node.0).is_identity());
+    }
+
+    /// Font sizes are lengths: `rem`, viewport units and calcs resolve
+    /// against the layout's units, and text in viewport units is measured
+    /// again when the window resizes.
+    #[test]
+    fn test_font_size_follows_the_units() {
+        let units = UnitContext {
+            viewport_width: 1000.0,
+            viewport_height: 500.0,
+            root_font_size: 10.0,
+        };
+        let fluid =
+            TextStyle::new().font_size(Length::Vw(0.02).clamp(Length::Rem(1.0), Length::Px(32.0)));
+        assert_eq!(fluid.font_px(&units), 20.0);
+        let narrow = UnitContext {
+            viewport_width: 300.0,
+            ..units
+        };
+        assert_eq!(fluid.font_px(&narrow), 10.0);
+        // A percentage is one of the root font size.
+        assert_eq!(
+            TextStyle::new()
+                .font_size(Length::Percent(1.5))
+                .font_px(&units),
+            15.0
+        );
+        assert_eq!(
+            TextStyle::new().font_size(Length::Px(-3.0)).font_px(&units),
+            0.0
+        );
+
+        // Through layout: a line as tall as its font size.
+        let mut ctx = crate::Context::new();
+        ctx.set_text_sizing_func(|ctx, _node, _text, userdata, _w, _h| {
+            let style = userdata
+                .and_then(|u| u.downcast_ref::<TextStyle>())
+                .cloned()
+                .unwrap_or_default();
+            let px = style.font_px(&ctx.units());
+            crate::text::TextComputedOutput {
+                computed_width: px * 4.0,
+                computed_height: px,
+                baseline_offset: px,
+            }
+        });
+        let root = ctx.create_node();
+        let label = ctx.create_node();
+        label.set_text_with_userdata(
+            &mut ctx,
+            "text",
+            TextStyle::new().font_size(Length::Vw(0.02)),
+        );
+        root.append(&mut ctx, label);
+        ctx.root_attach(root);
+
+        ctx.compute_layout(1000.0, 500.0);
+        assert_eq!(label.get_computed(&ctx).unwrap().h, 20.0);
+        // Resized: the cached measurement is for the old viewport.
+        ctx.compute_layout(500.0, 500.0);
+        assert_eq!(label.get_computed(&ctx).unwrap().h, 10.0);
+        assert_eq!(ctx.text_context.lock().unwrap().units.viewport_width, 500.0);
     }
 }

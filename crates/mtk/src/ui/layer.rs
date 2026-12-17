@@ -152,7 +152,10 @@ fn slide_frame(ctx: &mut Context, wrapper: Node, progress: f32, from: [f32; 2]) 
     let rest = 1.0 - progress;
     wrapper.update_effects(ctx, |eff| {
         eff.opacity = progress.clamp(0.0, 1.0);
-        eff.transform.translate = [from[0] * rest, from[1] * rest];
+        eff.transform.translate = [
+            crate::style::Length::Px(from[0] * rest),
+            crate::style::Length::Px(from[1] * rest),
+        ];
     });
 }
 

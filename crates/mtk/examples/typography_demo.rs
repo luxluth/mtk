@@ -124,7 +124,7 @@ fn main() {
                             .corner_radius(8.0)
                             .bg_color(rgb!(79, 70, 229))
                             .set_text_style(TextStyle {
-                                font_size: 20.0,
+                                font_size: mtk::style::Length::Px(20.0),
                                 color: clr!(white),
                                 font_weight: FontWeight::BOLD,
                                 ..Default::default()
@@ -132,7 +132,7 @@ fn main() {
                     ),
                     text("MTK Typography").style(
                         Style::new().padding(Edges::all(4.0)).set_text_style(TextStyle {
-                            font_size: 22.0,
+                            font_size: mtk::style::Length::Px(22.0),
                             color: rgb!(15, 23, 42),
                             font_weight: FontWeight::BOLD,
                             ..Default::default()
@@ -152,14 +152,14 @@ fn main() {
                         // Font Size Controls
                         row((
                             text("Size:").style(Style::new().padding(Edges::all(4.0)).set_text_style(TextStyle {
-                                font_size: 14.0,
+                                font_size: mtk::style::Length::Px(14.0),
                                 color: rgb!(71, 85, 105),
                                 font_weight: FontWeight::SEMI_BOLD,
                                 vertical_alignment: VerticalAlignment::Center,
                                 ..Default::default()
                             })),
                             text(" - ").style(Style::new().apply(button_style).set_text_style(TextStyle {
-                                font_size: 14.0,
+                                font_size: mtk::style::Length::Px(14.0),
                                 color: rgb!(30, 41, 59),
                                 font_weight: FontWeight::BOLD,
                                 ..Default::default()
@@ -173,7 +173,7 @@ fn main() {
                                     .bg_color(rgb!(241, 245, 249))
                                     .border(1.0, rgb!(226, 232, 240))
                                     .set_text_style(TextStyle {
-                                        font_size: 14.0,
+                                        font_size: mtk::style::Length::Px(14.0),
                                         color: rgb!(15, 23, 42),
                                         font_weight: FontWeight::SEMI_BOLD,
                                         vertical_alignment: VerticalAlignment::Center,
@@ -182,7 +182,7 @@ fn main() {
                                     }),
                             ),
                             text(" + ").style(Style::new().apply(button_style).set_text_style(TextStyle {
-                                font_size: 14.0,
+                                font_size: mtk::style::Length::Px(14.0),
                                 color: rgb!(30, 41, 59),
                                 font_weight: FontWeight::BOLD,
                                 ..Default::default()
@@ -197,7 +197,7 @@ fn main() {
                                 Style::new()
                                     .apply(if is_normal { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if is_normal { clr!(white) } else { rgb!(51, 65, 85) },
                                         font_weight: FontWeight::NORMAL,
                                         ..Default::default()
@@ -208,7 +208,7 @@ fn main() {
                                 Style::new()
                                     .apply(if is_semi { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if is_semi { clr!(white) } else { rgb!(51, 65, 85) },
                                         font_weight: FontWeight::SEMI_BOLD,
                                         ..Default::default()
@@ -219,7 +219,7 @@ fn main() {
                                 Style::new()
                                     .apply(if is_bold { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if is_bold { clr!(white) } else { rgb!(51, 65, 85) },
                                         font_weight: FontWeight::BOLD,
                                         ..Default::default()
@@ -235,7 +235,7 @@ fn main() {
                                 Style::new()
                                     .apply(if state.is_italic { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if state.is_italic { clr!(white) } else { rgb!(51, 65, 85) },
                                         font_style: FontStyle::Italic,
                                         ..Default::default()
@@ -246,7 +246,7 @@ fn main() {
                                 Style::new()
                                     .apply(if state.is_strikethrough { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if state.is_strikethrough { clr!(white) } else { rgb!(51, 65, 85) },
                                         strikethrough: true,
                                         ..Default::default()
@@ -257,7 +257,7 @@ fn main() {
                                 Style::new()
                                     .apply(if state.is_underline { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if state.is_underline { clr!(white) } else { rgb!(51, 65, 85) },
                                         underline: true,
                                         ..Default::default()
@@ -273,7 +273,7 @@ fn main() {
                                 Style::new()
                                     .apply(if state.alignment == Alignment::Start { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if state.alignment == Alignment::Start { clr!(white) } else { rgb!(51, 65, 85) },
                                         ..Default::default()
                                     }),
@@ -283,7 +283,7 @@ fn main() {
                                 Style::new()
                                     .apply(if state.alignment == Alignment::Center { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if state.alignment == Alignment::Center { clr!(white) } else { rgb!(51, 65, 85) },
                                         ..Default::default()
                                     }),
@@ -293,7 +293,7 @@ fn main() {
                                 Style::new()
                                     .apply(if state.alignment == Alignment::End { active_button_style } else { button_style })
                                     .set_text_style(TextStyle {
-                                        font_size: 13.0,
+                                        font_size: mtk::style::Length::Px(13.0),
                                         color: if state.alignment == Alignment::End { clr!(white) } else { rgb!(51, 65, 85) },
                                         ..Default::default()
                                     }),
@@ -321,7 +321,7 @@ fn main() {
                 column((
                     text("Interactive Typography Preview").style(
                         Style::new().padding(Edges::all(2.0)).set_text_style(TextStyle {
-                            font_size: 13.0,
+                            font_size: mtk::style::Length::Px(13.0),
                             color: rgb!(100, 116, 139),
                             font_weight: FontWeight::SEMI_BOLD,
                             ..Default::default()
@@ -332,7 +332,7 @@ fn main() {
                             .width(Size::percent(1.0))
                             .padding(Edges::all(4.0))
                             .set_text_style(TextStyle {
-                                font_size: state.font_size,
+                                font_size: mtk::style::Length::Px(state.font_size),
                                 color: rgb!(15, 23, 42),
                                 font_weight: state.weight,
                                 font_style: if state.is_italic { FontStyle::Italic } else { FontStyle::Normal },
@@ -348,7 +348,7 @@ fn main() {
                             .width(Size::percent(1.0))
                             .padding(Edges::all(2.0))
                             .set_text_style(TextStyle {
-                                font_size: (state.font_size * 0.75).max(12.0),
+                                font_size: mtk::style::Length::Px((state.font_size * 0.75).max(12.0)),
                                 color: rgb!(79, 70, 229),
                                 font_weight: state.weight,
                                 font_style: if state.is_italic { FontStyle::Italic } else { FontStyle::Normal },
@@ -362,7 +362,7 @@ fn main() {
                             .width(Size::percent(1.0))
                             .padding(Edges::all(2.0))
                             .set_text_style(TextStyle {
-                                font_size: (state.font_size * 0.85).max(13.0),
+                                font_size: mtk::style::Length::Px((state.font_size * 0.85).max(13.0)),
                                 color: rgb!(13, 148, 136),
                                 font_weight: state.weight,
                                 font_style: if state.is_italic { FontStyle::Italic } else { FontStyle::Normal },
@@ -385,7 +385,7 @@ fn main() {
                 column((
                     text("Paragraph Flow and Multilingual CJK Support").style(
                         Style::new().padding(Edges::all(2.0)).set_text_style(TextStyle {
-                            font_size: 14.0,
+                            font_size: mtk::style::Length::Px(14.0),
                             color: rgb!(30, 41, 59),
                             font_weight: FontWeight::BOLD,
                             ..Default::default()
@@ -401,7 +401,7 @@ fn main() {
                         Style::new()
                             .width(Size::px(680.0))
                             .set_text_style(TextStyle {
-                                font_size: 14.0,
+                                font_size: mtk::style::Length::Px(14.0),
                                 line_height: LineHeight::Relative(1.5),
                                 color: rgb!(51, 65, 85),
                                 wrap: true,
@@ -416,7 +416,7 @@ fn main() {
                         Style::new()
                             .width(Size::px(680.0))
                             .set_text_style(TextStyle {
-                                font_size: 14.0,
+                                font_size: mtk::style::Length::Px(14.0),
                                 line_height: LineHeight::Relative(1.6),
                                 color: rgb!(71, 85, 105),
                                 wrap: true,

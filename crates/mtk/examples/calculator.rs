@@ -70,7 +70,7 @@ fn calc_btn(
                 .justify_content(JustifyContent::Center)
                 .align_items(AlignItems::Center)
                 .set_text_style(TextStyle {
-                    font_size: 24.0,
+                    font_size: mtk::style::Length::Px(24.0),
                     alignment: Alignment::Center,
                     font_weight: text_property::FontWeight::BOLD,
                     font_family: "IosevkaTerm NF".into(),
@@ -225,7 +225,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
                     .padding(Edges::all(20.0))
                     .width(Size::percent(1.0))
                     .set_text_style(TextStyle {
-                        font_size: 48.0,
+                        font_size: mtk::style::Length::Px(48.0),
                         alignment: Alignment::End,
                         font_family: "IosevkaTerm NF".into(),
                         color: state.theme.fg(),

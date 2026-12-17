@@ -239,7 +239,7 @@ fn main() {
                 row((
                     text("⚡ MTK Cybernetic Gyroid").style(
                         Style::new().padding(Edges::all(4.0)).set_text_style(TextStyle {
-                            font_size: 24.0,
+                            font_size: mtk::style::Length::Px(24.0),
                             color: clr!(white),
                             ..Default::default()
                         }),
@@ -250,7 +250,7 @@ fn main() {
                             .bg_color(rgba!(60, 80, 160, 180))
                             .corner_radius(8.0)
                             .set_text_style(TextStyle {
-                                font_size: 11.0,
+                                font_size: mtk::style::Length::Px(11.0),
                                 color: rgba!(180, 220, 255, 255),
                                 ..Default::default()
                             }),
@@ -265,7 +265,7 @@ fn main() {
                 text("Interactive 3D raymarched volumetric distance field with Fresnel rim bloom and specular lighting.")
                     .style(
                         Style::new().padding(Edges::symmetric(0.0, 6.0)).set_text_style(TextStyle {
-                            font_size: 13.0,
+                            font_size: mtk::style::Length::Px(13.0),
                             color: rgba!(160, 175, 210, 220),
                             ..Default::default()
                         }),
@@ -294,7 +294,7 @@ fn main() {
                 // Footer instructions
                 text("✨ Drag cursor across the canvas to orbit the 3D scene in real-time").style(
                     Style::new().padding(Edges::symmetric(0.0, 8.0)).set_text_style(TextStyle {
-                        font_size: 12.0,
+                        font_size: mtk::style::Length::Px(12.0),
                         color: rgba!(130, 150, 190, 180),
                         ..Default::default()
                     }),

@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use crate::animation::Curve;
 use crate::colors::Color;
 use crate::debugger::SourceLocation;
-use crate::effects::{BoxShadow, Radius};
+use crate::effects::{BoxShadow, Corners, Radius};
 use crate::image::{ObjectFit, SvgData};
 use crate::style::{AlignItems, Edges, FlexDirection, JustifyContent, Overflow, Size, Style};
 use crate::ui::event::EventResult;
@@ -531,7 +531,7 @@ impl<V> CsdFrame<V> {
         let (radius, border_edges, shadow) = if is_max_or_fullscreen || tiled.is_all() {
             (Radius::all(0.0), Edges::all(0.0), BoxShadow::default())
         } else if !tiled.is_empty() {
-            let r = Radius {
+            let r: Radius = Corners {
                 tl: if tiled.contains(TiledEdges::TOP) || tiled.contains(TiledEdges::LEFT) {
                     0.0
                 } else {
@@ -552,7 +552,8 @@ impl<V> CsdFrame<V> {
                 } else {
                     base_radius
                 },
-            };
+            }
+            .into();
             let b = Edges {
                 top: if tiled.contains(TiledEdges::TOP) {
                     0.0
@@ -589,7 +590,7 @@ impl<V> CsdFrame<V> {
         let base_style = Style::new()
             .width(Size::percent(1.0))
             .height(Size::percent(1.0))
-            .corner_radius_precise(radius)
+            .corner_radius_precise(radius.clone())
             .border_edges(border_edges, border_color)
             .bg_color(rgb!(15, 23, 42))
             .box_shadow(shadow)

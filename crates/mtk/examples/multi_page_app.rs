@@ -98,7 +98,7 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
                     .set_text_style(TextStyle {
                         color: clr!(white),
                         font_weight: FontWeight::BOLD,
-                        font_size: 14.0,
+                        font_size: mtk::style::Length::Px(14.0),
                         ..Default::default()
                     })
             } else {
@@ -110,7 +110,7 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
                     .set_text_style(TextStyle {
                         color: rgb!(51, 65, 85),
                         font_weight: FontWeight::MEDIUM,
-                        font_size: 14.0,
+                        font_size: mtk::style::Length::Px(14.0),
                         ..Default::default()
                     })
             });
@@ -128,7 +128,7 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
                     .set_text_style(TextStyle {
                         color: rgb!(15, 23, 42),
                         font_weight: FontWeight::SEMI_BOLD,
-                        font_size: 14.0,
+                        font_size: mtk::style::Length::Px(14.0),
                         ..Default::default()
                     }),
             ),
@@ -148,7 +148,7 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
                 .border(1.0, rgb!(226, 232, 240))
                 .corner_radius(16.0)
                 .set_text_style(TextStyle {
-                    font_size: 13.0,
+                    font_size: mtk::style::Length::Px(13.0),
                     font_weight: FontWeight::MEDIUM,
                     color: rgb!(100, 116, 139),
                     ..Default::default()
@@ -162,7 +162,7 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
     column((
         history_hint,
         text(format!("Page #{num}")).style(Style::new().set_text_style(TextStyle {
-            font_size: 48.0,
+            font_size: mtk::style::Length::Px(48.0),
             font_weight: FontWeight::BOLD,
             color: accent,
             ..Default::default()

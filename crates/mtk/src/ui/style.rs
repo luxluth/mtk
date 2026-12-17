@@ -310,9 +310,7 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
                 || a.base_constraints.column_gap != b.base_constraints.column_gap
         }
         TransitionProperty::TextColor => a.base_text_style.color != b.base_text_style.color,
-        TransitionProperty::FontSize => {
-            (a.base_text_style.font_size - b.base_text_style.font_size).abs() > 1e-4
-        }
+        TransitionProperty::FontSize => a.base_text_style.font_size != b.base_text_style.font_size,
         TransitionProperty::Scrollbar => a.scrollbar != b.scrollbar,
         TransitionProperty::BackgroundClip => {
             a.base_effects.background_clip != b.base_effects.background_clip
@@ -731,7 +729,7 @@ mod tests {
             row((
                 text::<_, ()>("Frosted Acrylic Glass Inspector").style(
                     Style::new().set_text_style(TextStyle {
-                        font_size: 16.0,
+                        font_size: crate::style::Length::Px(16.0),
                         color: rgb!(15, 23, 42),
                         font_weight: FontWeight::BOLD,
                         ..Default::default()
@@ -741,7 +739,7 @@ mod tests {
                     Style::new()
                         .padding(Edges::symmetric(10.0, 4.0))
                         .set_text_style(TextStyle {
-                            font_size: 11.5,
+                            font_size: crate::style::Length::Px(11.5),
                             color: rgb!(5, 150, 105),
                             ..Default::default()
                         }),

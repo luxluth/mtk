@@ -2823,19 +2823,19 @@ mod tests {
         ) -> impl crate::ui::View<(f32, f32), Message = (f32, f32)> {
             container((
                 text::<_, (f32, f32)>(title).style(Style::new().set_text_style(TextStyle {
-                    font_size: 13.0,
+                    font_size: crate::style::Length::Px(13.0),
                     color: rgb!(100, 116, 139),
                     font_weight: FontWeight::MEDIUM,
                     ..Default::default()
                 })),
                 text::<_, (f32, f32)>(value).style(Style::new().set_text_style(TextStyle {
-                    font_size: 26.0,
+                    font_size: crate::style::Length::Px(26.0),
                     color: rgb!(15, 23, 42),
                     font_weight: FontWeight::BOLD,
                     ..Default::default()
                 })),
                 text::<_, (f32, f32)>(change).style(Style::new().set_text_style(TextStyle {
-                    font_size: 12.0,
+                    font_size: crate::style::Length::Px(12.0),
                     color: accent_color,
                     font_weight: FontWeight::BOLD,
                     ..Default::default()
