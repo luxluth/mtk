@@ -274,6 +274,33 @@ impl Drop for Length {
 }
 
 impl Length {
+    /// The smaller of `self` and `other`, like CSS `min()`.
+    ///
+    /// ```rust
+    /// use mtk_layout::types::{Length, UnitContext};
+    ///
+    /// // min(50%, 300px): half the width, up to 300 px.
+    /// let w = Length::Percent(0.5).min(Length::Px(300.0));
+    /// let units = UnitContext::default();
+    /// assert_eq!(w.resolve(400.0, &units), 200.0);
+    /// assert_eq!(w.resolve(1000.0, &units), 300.0);
+    /// ```
+    pub fn min(self, other: impl Into<Length>) -> LengthArithmetic {
+        LengthArithmetic::extremum(&self, &other.into(), CalcOp::Min)
+    }
+
+    /// The larger of `self` and `other`, like CSS `max()`.
+    pub fn max(self, other: impl Into<Length>) -> LengthArithmetic {
+        LengthArithmetic::extremum(&self, &other.into(), CalcOp::Max)
+    }
+
+    /// `self`, kept between `min` and `max`, like CSS
+    /// `clamp(min, self, max)`: `max(min, min(self, max))`, so `min` wins
+    /// when the bounds cross.
+    pub fn clamp(self, min: impl Into<Length>, max: impl Into<Length>) -> LengthArithmetic {
+        min.into().max(self.min(max))
+    }
+
     /// Takes one more strong count on the calc program.
     #[cold]
     #[inline(never)]
@@ -515,6 +542,10 @@ pub enum CalcOp {
     Div,
     /// Negates the top of the stack.
     Neg,
+    /// Pops `b`, then `a`, pushes the smaller, like CSS `min(a, b)`.
+    Min,
+    /// Pops `b`, then `a`, pushes the larger, like CSS `max(a, b)`.
+    Max,
 }
 
 /// The program behind a [`LengthArithmetic`]: its ops in postfix order and
@@ -571,7 +602,9 @@ impl CalcProgram {
                         CalcOp::Add => a + b,
                         CalcOp::Sub => a - b,
                         CalcOp::Mul => a * b,
-                        _ => a / b,
+                        CalcOp::Div => a / b,
+                        CalcOp::Min => a.min(b),
+                        _ => a.max(b),
                     };
                     continue;
                 }
@@ -585,7 +618,8 @@ impl CalcProgram {
 
 /// An arithmetic expression over lengths, like CSS `calc()`: what adding,
 /// subtracting, scaling (`* f32`, `/ f32`) and negating [`Length`]s gives,
-/// and what a calc `Length` holds.
+/// along with [`min`](Length::min), [`max`](Length::max) and
+/// [`clamp`](Length::clamp), and what a calc `Length` holds.
 ///
 /// It is a flat program for a stack machine, in postfix order: no tree, and
 /// one linear pass to evaluate, at layout time against the real reference
@@ -616,7 +650,12 @@ impl LengthArithmetic {
         let mut max = 0;
         for op in &ops {
             match op {
-                CalcOp::Add | CalcOp::Sub | CalcOp::Mul | CalcOp::Div => depth -= 1,
+                CalcOp::Add
+                | CalcOp::Sub
+                | CalcOp::Mul
+                | CalcOp::Div
+                | CalcOp::Min
+                | CalcOp::Max => depth -= 1,
                 CalcOp::Neg => {}
                 _ => depth += 1,
             }
@@ -643,6 +682,42 @@ impl LengthArithmetic {
     /// (see [`Length::resolve`]).
     pub fn resolve(&self, basis: f32, units: &UnitContext) -> f32 {
         self.0.eval(basis, units)
+    }
+
+    /// The smaller of `self` and `other`, like CSS `min()`.
+    pub fn min(self, other: impl Into<Length>) -> Self {
+        Length::from(self).min(other)
+    }
+
+    /// The larger of `self` and `other`, like CSS `max()`.
+    pub fn max(self, other: impl Into<Length>) -> Self {
+        Length::from(self).max(other)
+    }
+
+    /// `self`, kept between `min` and `max`, like CSS
+    /// `clamp(min, self, max)`: `max(min, min(self, max))`, so `min` wins
+    /// when the bounds cross.
+    pub fn clamp(self, min: impl Into<Length>, max: impl Into<Length>) -> Self {
+        Length::from(self).clamp(min, max)
+    }
+
+    /// `min` or `max` of two lengths. Two plain lengths of the same unit fold
+    /// to one: the result stays a plain length, with no program to run.
+    fn extremum(a: &Length, b: &Length, op: CalcOp) -> Self {
+        if a.tag() == b.tag() {
+            let y = b.value();
+            let folded = a.map_value(|x| {
+                if op == CalcOp::Min {
+                    x.min(y)
+                } else {
+                    x.max(y)
+                }
+            });
+            if let Some(l) = folded {
+                return Self::from(l);
+            }
+        }
+        Self::binary(a, b, op)
     }
 
     /// `self`'s ops, then `more`, then `tail`.

@@ -2259,6 +2259,37 @@ mod tests {
         );
         assert_eq!(nested.resolve(400.0, &units), -185.0);
 
+        // min(), max() and clamp(), as in CSS.
+        let capped = Length::Percent(0.5).min(Length::Px(300.0));
+        assert_eq!(
+            capped.ops(),
+            [CalcOp::Percent(0.5), CalcOp::Px(300.0), CalcOp::Min]
+        );
+        assert_eq!(capped.resolve(400.0, &units), 200.0);
+        assert_eq!(capped.resolve(1000.0, &units), 300.0);
+        let floor = (Length::Percent(1.0) - Length::Rem(4.0)).max(Length::Px(100.0));
+        assert_eq!(floor.resolve(1000.0, &units), 960.0);
+        assert_eq!(floor.resolve(120.0, &units), 100.0);
+        // clamp(1rem, 2vw, 32px): 2vw of 1000 is 20, within [10, 32].
+        let fluid = Length::Vw(0.02).clamp(Length::Rem(1.0), Length::Px(32.0));
+        assert_eq!(fluid.resolve(f32::NAN, &units), 20.0);
+        let tiny = UnitContext {
+            viewport_width: 100.0,
+            ..units
+        };
+        assert_eq!(fluid.resolve(f32::NAN, &tiny), 10.0);
+        // Crossed bounds: the minimum wins, as in CSS.
+        let crossed = Length::Px(50.0).clamp(Length::Px(40.0), Length::Px(30.0));
+        assert_eq!(Length::from(crossed), Length::Px(40.0));
+        // Two lengths of one unit fold to a plain length, with no program.
+        let folded = Length::from(Length::Px(10.0).max(Length::Px(20.0)));
+        assert_eq!(folded, Length::Px(20.0));
+        assert!(folded.calc().is_none());
+        // Extrema nest in arithmetic like any other length.
+        let sum = Length::Px(10.0) + Length::Percent(0.1).max(Length::Px(5.0));
+        assert_eq!(sum.resolve(100.0, &units), 20.0);
+        assert_eq!(sum.resolve(10.0, &units), 15.0);
+
         // Viewport units, and a percentage of an unknown basis as zero.
         let mixed = Length::Vw(0.1) + Length::Vmin(0.1) + Length::Vmax(0.1) + Length::Vh(0.1);
         assert_eq!(mixed.resolve(f32::NAN, &units), 100.0 + 50.0 + 100.0 + 50.0);
