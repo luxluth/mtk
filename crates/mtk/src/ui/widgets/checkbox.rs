@@ -240,8 +240,8 @@ where
         };
 
         Style::new()
-            .width(Size::Fixed(20))
-            .height(Size::Fixed(20))
+            .width(Size::px(20.0))
+            .height(Size::px(20.0))
             .corner_radius(4.0)
             .border(1.5, box_border)
             .bg_color(box_bg)

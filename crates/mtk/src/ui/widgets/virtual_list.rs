@@ -132,7 +132,7 @@ fn scroll_container(c: &mut crate::style::Constraints, scrollbar_visible: bool) 
     c.overflow = Overflow::Scroll;
     c.scrollbar_visible = scrollbar_visible;
     if c.flex_grow > 0.0 && c.flex_basis == Size::Fit {
-        c.flex_basis = Size::Fixed(0);
+        c.flex_basis = Size::px(0.0);
     }
 }
 
@@ -151,8 +151,8 @@ where
             ctx.set_node_source(container_node, loc);
         }
         container_node.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Percent(1.0);
+            c.width = Size::percent(1.0);
+            c.height = Size::percent(1.0);
             c.overflow = Overflow::Scroll;
             c.scrollbar_visible = self.scrollbar_visible;
         });
@@ -179,8 +179,8 @@ where
         let total_h = (self.count as f32 * self.item_height).round() as u32;
         let content_node = ctx.create_node();
         content_node.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(total_h);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(total_h as f32);
             c.min_height = (total_h as f32).into();
             c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
@@ -191,8 +191,8 @@ where
 
         let top_spacer = ctx.create_node();
         top_spacer.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(0);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(0.0);
             c.min_height = 0.0.into();
             c.max_height = 0.0.into();
             c.flex_shrink = 0.0;
@@ -202,8 +202,8 @@ where
 
         let bottom_spacer = ctx.create_node();
         bottom_spacer.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(total_h);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(total_h as f32);
             c.min_height = (total_h as f32).into();
             c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
@@ -288,7 +288,7 @@ where
 
         let total_h = (self.count as f32 * self.item_height).round() as u32;
         element.content_node.update_constraints(ctx, |c| {
-            c.height = Size::Fixed(total_h);
+            c.height = Size::px(total_h as f32);
             c.min_height = (total_h as f32).into();
             c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
@@ -464,8 +464,8 @@ impl<T, F, V> VirtualList<T, F, V> {
         let bottom_spacer_h = ((self.count.saturating_sub(end_idx)) as f32 * item_h).round() as u32;
 
         element.top_spacer.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(top_spacer_h);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(top_spacer_h as f32);
             c.min_height = (top_spacer_h as f32).into();
             c.max_height = (top_spacer_h as f32).into();
             c.flex_shrink = 0.0;
@@ -473,8 +473,8 @@ impl<T, F, V> VirtualList<T, F, V> {
         });
 
         element.bottom_spacer.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(bottom_spacer_h);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(bottom_spacer_h as f32);
             c.min_height = (bottom_spacer_h as f32).into();
             c.max_height = (bottom_spacer_h as f32).into();
             c.flex_shrink = 0.0;
@@ -483,8 +483,8 @@ impl<T, F, V> VirtualList<T, F, V> {
 
         let total_h = (self.count as f32 * item_h).round() as u32;
         element.content_node.update_constraints(ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(total_h);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(total_h as f32);
             c.min_height = (total_h as f32).into();
             c.max_height = (total_h as f32).into();
             c.flex_shrink = 0.0;
@@ -541,7 +541,7 @@ mod tests {
         let items: Vec<String> = (0..10_000).map(|i| format!("Row {i}")).collect();
 
         let widget = virtual_list(items, 30.0, |_idx, item| {
-            text::<_, ()>(item.clone()).style(Style::new().height(Size::Fixed(30)))
+            text::<_, ()>(item.clone()).style(Style::new().height(Size::px(30.0)))
         });
 
         let mut element = View::<()>::build(&widget, &mut ctx);
@@ -576,14 +576,14 @@ mod tests {
     fn test_virtual_list_1m_layout_and_render_list() {
         let mut ctx = Context::new();
         let header = crate::ui::widgets::text::<&str, ()>("Header")
-            .style(Style::new().height(Size::Fixed(50)));
+            .style(Style::new().height(Size::px(50.0)));
         let vlist = virtual_list_count(1_000_000, 36.0, |idx| {
             crate::ui::widgets::text::<String, ()>(format!("Row {idx}"))
-                .style(Style::new().height(Size::Fixed(36)))
+                .style(Style::new().height(Size::px(36.0)))
         })
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_height(0.0),
@@ -591,8 +591,8 @@ mod tests {
 
         let root_view = crate::ui::widgets::column((header, vlist)).style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0)),
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0)),
         );
 
         let mut element = View::<()>::build(&root_view, &mut ctx);
@@ -640,7 +640,7 @@ mod tests {
 
         // 1. start_offset_index(50) with item_height = 30.0 -> pixel offset 1500.0
         let widget = virtual_list(items.clone(), 30.0, |_idx, item| {
-            text::<_, ()>(item.clone()).style(Style::new().height(Size::Fixed(30)))
+            text::<_, ()>(item.clone()).style(Style::new().height(Size::px(30.0)))
         })
         .start_offset_index(50);
 
@@ -663,7 +663,7 @@ mod tests {
 
         // 50% scroll offset on 1000 items (total height 30,000px)
         let widget = virtual_list(items, 30.0, |_idx, item| {
-            text::<_, ()>(item.clone()).style(Style::new().height(Size::Fixed(30)))
+            text::<_, ()>(item.clone()).style(Style::new().height(Size::px(30.0)))
         })
         .scroll_offset(ScrollOffset::percent(0.5));
 

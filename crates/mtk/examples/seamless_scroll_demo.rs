@@ -36,8 +36,8 @@ fn app(_state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Fixed(400))
-                .height(Size::Fixed(180))
+                .width(Size::px(400.0))
+                .height(Size::px(180.0))
                 .gap(10.0)
                 .padding(Edges::all(10.0))
                 .bg_color(rgb!(245, 245, 250))
@@ -61,8 +61,8 @@ fn app(_state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Fixed(400))
-                .height(Size::Fixed(80))
+                .width(Size::px(400.0))
+                .height(Size::px(80.0))
                 .gap(10.0)
                 .padding(Edges::all(10.0))
                 .bg_color(rgb!(250, 245, 240))
@@ -75,16 +75,16 @@ fn app(_state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
             .gap(16.0)
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::Center)
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .bg_color(clr!(white)),
     )
 }
 
 fn item_style() -> Style {
     Style::new()
-        .width(Size::Percent(1.0))
-        .height(Size::Fixed(40))
+        .width(Size::percent(1.0))
+        .height(Size::px(40.0))
         .padding(Edges::all(8.0))
         .bg_color(rgb!(220, 230, 255))
         .corner_radius(6.0)
@@ -96,8 +96,8 @@ fn item_style() -> Style {
 
 fn h_item_style() -> Style {
     Style::new()
-        .width(Size::Fixed(110))
-        .height(Size::Percent(1.0))
+        .width(Size::px(110.0))
+        .height(Size::percent(1.0))
         .padding(Edges::all(8.0))
         .bg_color(rgb!(255, 230, 210))
         .corner_radius(6.0)

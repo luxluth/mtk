@@ -50,8 +50,8 @@ fn main() {
             // .no_scrollbar()
             .style(
                 Style::new()
-                    .width(Size::Percent(1.))
-                    .height(Size::Percent(1.))
+                    .width(Size::percent(1.))
+                    .height(Size::percent(1.))
                     .bg_color(clr!(white)),
             )
     });

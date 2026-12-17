@@ -2,18 +2,9 @@ use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 
 use super::sparse_set::NodeId;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Size {
-    /// The element's size is a fraction of its parent's size
-    Percent(f32),
-    /// The element has a hardcoded size
-    Fixed(u32),
-    /// The element consumes all remaining available space inside the parent
-    /// after other siblings are measured
-    Fill,
-    /// The element shrinks to tightly wrap its internal contents or children
-    Fit,
-}
+pub use super::length::{
+    CalcOp, CalcProgram, Length, LengthArithmetic, LengthKind, Size, SizeKind, UnitContext,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Edges {
@@ -81,70 +72,14 @@ impl Edges {
     }
 }
 
-/// A length: logical pixels, a fraction of a reference size, or `auto`.
-///
-/// What a percentage refers to follows CSS: padding, border and margin take a
-/// fraction of the containing block's width (on all four sides), gaps of the
-/// container's own inner size along their axis, min/max sizes and absolute
-/// offsets of the containing block's size along theirs. `Auto` means
-/// something for margins (take the free space), absolute offsets (unset) and
-/// max sizes (no limit); for padding, border, gaps and min sizes it counts as
-/// zero.
-///
-/// A bare number converts into pixels, so `10.0` works wherever a `Length`
-/// is expected.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Length {
-    /// Logical pixels.
-    Px(f32),
-    /// A fraction (0.0 to 1.0) of the reference size.
-    Percent(f32),
-    /// Depends on the property, see [`Length`].
-    Auto,
-}
-
-impl Length {
-    /// Zero pixels.
-    pub const ZERO: Length = Length::Px(0.0);
-
-    /// Resolves to pixels against `basis`, the size a percentage refers to.
-    /// `Auto`, and a percentage of an unknown (non-finite) basis, give zero.
-    pub fn resolve(self, basis: f32) -> f32 {
-        match self {
-            Length::Px(px) => px,
-            Length::Percent(p) if basis.is_finite() => basis * p,
-            Length::Percent(_) | Length::Auto => 0.0,
-        }
-    }
-
-    /// The pixel value, for code that runs before layout, when there is no
-    /// size for a percentage to refer to: percentages and `Auto` give zero.
-    pub fn px(self) -> f32 {
-        match self {
-            Length::Px(px) => px,
-            Length::Percent(_) | Length::Auto => 0.0,
-        }
-    }
-
-    pub fn is_auto(self) -> bool {
-        self == Length::Auto
-    }
-}
-
-impl Default for Length {
-    fn default() -> Self {
-        Length::ZERO
-    }
-}
-
-impl From<f32> for Length {
-    fn from(px: f32) -> Self {
-        Length::Px(px)
+impl From<LengthArithmetic> for LengthEdges {
+    fn from(c: LengthArithmetic) -> Self {
+        Self::all(Length::from(c))
     }
 }
 
 /// Four [`Length`]s, one per side: padding, border and margin.
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct LengthEdges {
     pub top: Length,
     pub bottom: Length,
@@ -164,16 +99,16 @@ impl LengthEdges {
     pub fn all(v: impl Into<Length>) -> Self {
         let v = v.into();
         Self {
-            top: v,
-            bottom: v,
-            left: v,
+            top: v.clone(),
+            bottom: v.clone(),
+            left: v.clone(),
             right: v,
         }
     }
     pub fn lr(v: impl Into<Length>) -> Self {
         let v = v.into();
         Self {
-            left: v,
+            left: v.clone(),
             right: v,
             ..Self::ZERO
         }
@@ -181,7 +116,7 @@ impl LengthEdges {
     pub fn tb(v: impl Into<Length>) -> Self {
         let v = v.into();
         Self {
-            top: v,
+            top: v.clone(),
             bottom: v,
             ..Self::ZERO
         }
@@ -189,9 +124,9 @@ impl LengthEdges {
     pub fn symmetric(horizontal: impl Into<Length>, vertical: impl Into<Length>) -> Self {
         let (h, v) = (horizontal.into(), vertical.into());
         Self {
-            top: v,
+            top: v.clone(),
             bottom: v,
-            left: h,
+            left: h.clone(),
             right: h,
         }
     }
@@ -214,22 +149,12 @@ impl LengthEdges {
     }
 
     /// Resolves every side against `basis` (see [`Length::resolve`]).
-    pub fn resolve(self, basis: f32) -> Edges {
+    pub fn resolve(&self, basis: f32, units: &UnitContext) -> Edges {
         Edges {
-            top: self.top.resolve(basis),
-            bottom: self.bottom.resolve(basis),
-            left: self.left.resolve(basis),
-            right: self.right.resolve(basis),
-        }
-    }
-
-    /// The pixel values, for code that runs before layout (see [`Length::px`]).
-    pub fn px(self) -> Edges {
-        Edges {
-            top: self.top.px(),
-            bottom: self.bottom.px(),
-            left: self.left.px(),
-            right: self.right.px(),
+            top: self.top.resolve(basis, units),
+            bottom: self.bottom.resolve(basis, units),
+            left: self.left.resolve(basis, units),
+            right: self.right.resolve(basis, units),
         }
     }
 }
@@ -517,7 +442,7 @@ pub enum Overflow {
     Auto,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PositionStrategy {
     Inflow,
     /// Placed against the parent's padding box. A side left `Auto` is unset.
@@ -584,7 +509,7 @@ impl PositionStrategy {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Constraints {
     pub width: Size,
     pub height: Size,
@@ -651,48 +576,66 @@ pub enum PointerEvents {
     None,
 }
 
+impl Constraints {
+    /// The default constraints, as a constant.
+    pub const DEFAULT: Constraints = Constraints {
+        width: Size::Fit,
+        height: Size::Fit,
+        min_width: Length::ZERO,
+        max_width: Length::Auto,
+        min_height: Length::ZERO,
+        max_height: Length::Auto,
+        aspect_ratio: 0.0,
+
+        layout_mode: LayoutMode::Flex,
+        positioning: PositionStrategy::Inflow,
+        flex_direction: FlexDirection::Column,
+        flex_wrap: FlexWrap::NoWrap,
+        justify_content: JustifyContent::Start,
+        justify_items: AlignItems::Start,
+        justify_self: AlignSelf::Auto,
+        align_items: AlignItems::Start,
+        align_self: AlignSelf::Auto,
+        row_gap: Length::ZERO,
+        column_gap: Length::ZERO,
+
+        grid_auto_flow: GridAutoFlow::Row,
+        grid_column: GridPlacement {
+            start: None,
+            span: 1,
+        },
+        grid_row: GridPlacement {
+            start: None,
+            span: 1,
+        },
+
+        flex_grow: 0.0,
+        flex_shrink: 0.0,
+        flex_basis: Size::Fit,
+
+        padding: LengthEdges::ZERO,
+        border: LengthEdges::ZERO,
+        margin: LengthEdges::ZERO,
+
+        overflow: Overflow::Visible,
+        unclipped: false,
+        scroll: Vector2 { x: 0.0, y: 0.0 },
+        scrollbar_visible: true,
+        z_index: 0,
+        pointer_events: PointerEvents::Inherit,
+    };
+
+    /// Whether these are the default constraints. Compares against a
+    /// static, so it builds nothing.
+    pub fn is_default(&self) -> bool {
+        static DEFAULT: Constraints = Constraints::DEFAULT;
+        *self == DEFAULT
+    }
+}
+
 impl Default for Constraints {
     fn default() -> Self {
-        Self {
-            width: Size::Fit,
-            height: Size::Fit,
-            min_width: Length::ZERO,
-            max_width: Length::Auto,
-            min_height: Length::ZERO,
-            max_height: Length::Auto,
-            aspect_ratio: 0.0,
-
-            layout_mode: LayoutMode::Flex,
-            positioning: PositionStrategy::Inflow,
-            flex_direction: FlexDirection::Column,
-            flex_wrap: FlexWrap::NoWrap,
-            justify_content: JustifyContent::Start,
-            justify_items: AlignItems::Start,
-            justify_self: AlignSelf::Auto,
-            align_items: AlignItems::Start,
-            align_self: AlignSelf::Auto,
-            row_gap: Length::ZERO,
-            column_gap: Length::ZERO,
-
-            grid_auto_flow: GridAutoFlow::Row,
-            grid_column: GridPlacement::default(),
-            grid_row: GridPlacement::default(),
-
-            flex_grow: 0.0,
-            flex_shrink: 0.0,
-            flex_basis: Size::Fit,
-
-            padding: LengthEdges::ZERO,
-            border: LengthEdges::ZERO,
-            margin: LengthEdges::ZERO,
-
-            overflow: Overflow::Visible,
-            unclipped: false,
-            scroll: Vector2 { x: 0.0, y: 0.0 },
-            scrollbar_visible: true,
-            z_index: 0,
-            pointer_events: PointerEvents::Inherit,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -700,7 +643,7 @@ impl Constraints {
     /// Sets both `row_gap` and `column_gap` to `gap`.
     pub fn with_gap(mut self, gap: impl Into<Length>) -> Self {
         let gap = gap.into();
-        self.row_gap = gap;
+        self.row_gap = gap.clone();
         self.column_gap = gap;
         self
     }
@@ -708,7 +651,7 @@ impl Constraints {
     /// Sets both `row_gap` and `column_gap` to `gap` in place.
     pub fn set_gap(&mut self, gap: impl Into<Length>) {
         let gap = gap.into();
-        self.row_gap = gap;
+        self.row_gap = gap.clone();
         self.column_gap = gap;
     }
 
@@ -739,23 +682,30 @@ impl Constraints {
 
     /// Merges non-default properties from `other` into `self`.
     pub fn merge(&mut self, other: &Constraints) {
-        if other.width != Size::Fit {
-            self.width = other.width;
+        // Compared against statics, not constants: a constant of a type with
+        // a destructor is a temporary, built and dropped at every comparison.
+        static FIT: Size = Size::Fit;
+        static ZERO: Length = Length::ZERO;
+        static AUTO: Length = Length::Auto;
+        static ZERO_EDGES: LengthEdges = LengthEdges::ZERO;
+        static INFLOW: PositionStrategy = PositionStrategy::Inflow;
+        if other.width != FIT {
+            self.width = other.width.clone();
         }
-        if other.height != Size::Fit {
-            self.height = other.height;
+        if other.height != FIT {
+            self.height = other.height.clone();
         }
-        if other.min_width != Length::ZERO {
-            self.min_width = other.min_width;
+        if other.min_width != ZERO {
+            self.min_width = other.min_width.clone();
         }
-        if other.max_width != Length::Auto {
-            self.max_width = other.max_width;
+        if other.max_width != AUTO {
+            self.max_width = other.max_width.clone();
         }
-        if other.min_height != Length::ZERO {
-            self.min_height = other.min_height;
+        if other.min_height != ZERO {
+            self.min_height = other.min_height.clone();
         }
-        if other.max_height != Length::Auto {
-            self.max_height = other.max_height;
+        if other.max_height != AUTO {
+            self.max_height = other.max_height.clone();
         }
         if other.aspect_ratio != 0.0 {
             self.aspect_ratio = other.aspect_ratio;
@@ -763,8 +713,8 @@ impl Constraints {
         if other.layout_mode != LayoutMode::Flex {
             self.layout_mode = other.layout_mode;
         }
-        if other.positioning != PositionStrategy::Inflow {
-            self.positioning = other.positioning;
+        if other.positioning != INFLOW {
+            self.positioning = other.positioning.clone();
         }
         if other.flex_direction != FlexDirection::Column {
             self.flex_direction = other.flex_direction;
@@ -787,11 +737,11 @@ impl Constraints {
         if other.align_self != AlignSelf::Auto {
             self.align_self = other.align_self;
         }
-        if other.row_gap != Length::ZERO {
-            self.row_gap = other.row_gap;
+        if other.row_gap != ZERO {
+            self.row_gap = other.row_gap.clone();
         }
-        if other.column_gap != Length::ZERO {
-            self.column_gap = other.column_gap;
+        if other.column_gap != ZERO {
+            self.column_gap = other.column_gap.clone();
         }
         if other.grid_auto_flow != GridAutoFlow::Row {
             self.grid_auto_flow = other.grid_auto_flow;
@@ -808,17 +758,17 @@ impl Constraints {
         if other.flex_shrink != 0.0 {
             self.flex_shrink = other.flex_shrink;
         }
-        if other.flex_basis != Size::Fit {
-            self.flex_basis = other.flex_basis;
+        if other.flex_basis != FIT {
+            self.flex_basis = other.flex_basis.clone();
         }
-        if other.padding != LengthEdges::ZERO {
-            self.padding = other.padding;
+        if other.padding != ZERO_EDGES {
+            self.padding = other.padding.clone();
         }
-        if other.border != LengthEdges::ZERO {
-            self.border = other.border;
+        if other.border != ZERO_EDGES {
+            self.border = other.border.clone();
         }
-        if other.margin != LengthEdges::ZERO {
-            self.margin = other.margin;
+        if other.margin != ZERO_EDGES {
+            self.margin = other.margin.clone();
         }
         if other.overflow != Overflow::Visible {
             self.overflow = other.overflow;

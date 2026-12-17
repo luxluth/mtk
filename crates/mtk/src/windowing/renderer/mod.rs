@@ -1220,7 +1220,8 @@ fn rounded_clip_radii(
     let mut resolved = [false; 4];
     let mut current = Some(clip_node);
     while let Some(node) = current {
-        let cons = node.get_constraints(context);
+        // Borrowed, not cloned: this runs for every clipped command.
+        let cons = context.layout.get_constraints(node.0);
         if cons.is_some_and(|c| {
             matches!(
                 c.overflow,
@@ -2444,8 +2445,8 @@ mod tests {
         use crate::style::{Overflow, PositionStrategy};
         let track = ctx.create_node();
         track_style
-            .width(Size::Fixed(300))
-            .height(Size::Fixed(14))
+            .width(Size::px(300.0))
+            .height(Size::px(14.0))
             .corner_radius(7.)
             .overflow(Overflow::Hidden)
             .bg_color(crate::Color::new(128, 128, 128, 255))
@@ -2453,8 +2454,8 @@ mod tests {
         let fill = ctx.create_node();
         crate::Style::new()
             .position(PositionStrategy::absolute().top(0.).left(0.))
-            .width(Size::Fixed(296))
-            .height(Size::Fixed(14))
+            .width(Size::px(296.0))
+            .height(Size::px(14.0))
             .bg_color(crate::Color::new(255, 255, 255, 255))
             .apply_to_node(ctx, fill);
         track.append(ctx, fill);
@@ -2509,8 +2510,8 @@ mod tests {
         ctx.scale_factor = 2.0;
         let outer = ctx.create_node();
         crate::Style::new()
-            .width(Size::Fixed(400))
-            .height(Size::Fixed(10))
+            .width(Size::px(400.0))
+            .height(Size::px(10.0))
             .overflow(Overflow::Hidden)
             .apply_to_node(&mut ctx, outer);
         let track = progress_track(&mut ctx, crate::Style::new());
@@ -2548,20 +2549,20 @@ mod tests {
         let mut ctx = Context::new();
         let outer = ctx.create_node();
         outer.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(400);
-            c.height = Size::Fixed(300);
+            c.width = Size::px(400.0);
+            c.height = Size::px(300.0);
             c.padding = crate::style::Edges::all(30.0).into();
         });
         let mid = ctx.create_node();
         mid.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(120);
+            c.width = Size::px(200.0);
+            c.height = Size::px(120.0);
             c.padding = crate::style::Edges::all(12.0).into();
         });
         let label = ctx.create_node();
         label.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(80);
-            c.height = Size::Fixed(20);
+            c.width = Size::px(80.0);
+            c.height = Size::px(20.0);
         });
         outer.append(&mut ctx, mid);
         mid.append(&mut ctx, label);
@@ -2595,13 +2596,13 @@ mod tests {
         ctx.scale_factor = 2.0;
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(400);
-            c.height = Size::Fixed(300);
+            c.width = Size::px(400.0);
+            c.height = Size::px(300.0);
         });
         let card = ctx.create_node();
         card.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(100);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(100.0);
+            c.height = Size::px(50.0);
         });
         card.update_effects(&mut ctx, |e| {
             e.background = crate::Color::red.into();
@@ -2629,8 +2630,8 @@ mod tests {
         let mut ctx = Context::new();
         let node = ctx.create_node();
         node.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(50);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(50.0);
+            c.height = Size::px(50.0);
         });
         node.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
         ctx.root_attach(node);
@@ -2644,8 +2645,8 @@ mod tests {
         let mut ctx = Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(800);
-            c.height = Size::Fixed(600);
+            c.width = Size::px(800.0);
+            c.height = Size::px(600.0);
         });
         // Nothing to draw: no background, border colour without width,
         // border width with a transparent colour, a transparent shadow.
@@ -2681,8 +2682,8 @@ mod tests {
             shadowed,
         ] {
             n.update_constraints(&mut ctx, |c| {
-                c.width = Size::Fixed(50);
-                c.height = Size::Fixed(50);
+                c.width = Size::px(50.0);
+                c.height = Size::px(50.0);
             });
             root.append(&mut ctx, n);
         }
@@ -2697,15 +2698,15 @@ mod tests {
 
         let parent = ctx.create_node();
         parent.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(100);
-            c.height = Size::Fixed(100);
+            c.width = Size::px(100.0);
+            c.height = Size::px(100.0);
         });
         parent.update_effects(&mut ctx, |e| e.transform.scale = [0.5, 0.5]);
 
         let child = ctx.create_node();
         child.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(20);
-            c.height = Size::Fixed(20);
+            c.width = Size::px(20.0);
+            c.height = Size::px(20.0);
         });
         child.update_effects(&mut ctx, |e| e.transform.scale = [0.8, 0.8]);
 
@@ -2729,8 +2730,8 @@ mod tests {
 
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(800);
-            c.height = Size::Fixed(600);
+            c.width = Size::px(800.0);
+            c.height = Size::px(600.0);
             c.flex_direction = crate::FlexDirection::Column;
         });
         root.update_effects(&mut ctx, |e| e.background = crate::Color::white.into());
@@ -2738,8 +2739,8 @@ mod tests {
         for i in 0..10 {
             let child = ctx.create_node();
             child.update_constraints(&mut ctx, |c| {
-                c.width = Size::Fixed(100);
-                c.height = Size::Fixed(40);
+                c.width = Size::px(100.0);
+                c.height = Size::px(40.0);
             });
             child.update_effects(&mut ctx, |e| {
                 e.background = if i % 2 == 0 {
@@ -2800,8 +2801,8 @@ mod tests {
 
         let scroll_container = ctx.create_node();
         scroll_container.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(300);
-            c.height = Size::Fixed(200);
+            c.width = Size::px(300.0);
+            c.height = Size::px(200.0);
             c.overflow = crate::Overflow::Scroll;
         });
         scroll_container.update_effects(&mut ctx, |e| e.background = crate::Color::red.into());
@@ -2809,8 +2810,8 @@ mod tests {
         for _ in 0..5 {
             let item = ctx.create_node();
             item.update_constraints(&mut ctx, |c| {
-                c.width = Size::Fixed(100);
-                c.height = Size::Fixed(50);
+                c.width = Size::px(100.0);
+                c.height = Size::px(50.0);
             });
             item.update_effects(&mut ctx, |e| e.background = crate::Color::blue.into());
             scroll_container.append(&mut ctx, item);
@@ -2869,15 +2870,15 @@ mod tests {
 
         let scroll_container = ctx.create_node();
         scroll_container.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(300);
-            c.height = Size::Fixed(200);
+            c.width = Size::px(300.0);
+            c.height = Size::px(200.0);
             c.overflow = crate::Overflow::Scroll;
         });
 
         let text_node = ctx.create_node();
         text_node.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(150);
-            c.height = Size::Fixed(30);
+            c.width = Size::px(150.0);
+            c.height = Size::px(30.0);
         });
         text_node.set_text(&mut ctx, "Hello Scroll");
         scroll_container.append(&mut ctx, text_node);
@@ -2958,8 +2959,8 @@ mod tests {
         let mut ctx = Context::new();
         let text_node = ctx.create_node();
         text_node.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(150);
-            c.height = Size::Fixed(30);
+            c.width = Size::px(150.0);
+            c.height = Size::px(30.0);
         });
         text_node.set_text(&mut ctx, "Underline Test");
         ctx.root_attach(text_node);
@@ -3031,8 +3032,8 @@ mod tests {
 
         let container = ctx.create_node();
         container.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(100);
+            c.width = Size::px(200.0);
+            c.height = Size::px(100.0);
             c.border = crate::style::LengthEdges::all(2.0);
             c.overflow = crate::Overflow::Scroll;
         });
@@ -3040,8 +3041,8 @@ mod tests {
 
         let text_node = ctx.create_node();
         text_node.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(100);
-            c.height = Size::Fixed(20);
+            c.width = Size::px(100.0);
+            c.height = Size::px(20.0);
         });
         text_node.set_text(&mut ctx, "Scaled Text");
         container.append(&mut ctx, text_node);
@@ -3130,8 +3131,8 @@ mod tests {
         node.set_constraints(
             &mut ctx,
             crate::style::Constraints {
-                width: crate::style::Size::Fixed(200),
-                height: crate::style::Size::Fixed(100),
+                width: crate::style::Size::px(200.0),
+                height: crate::style::Size::px(100.0),
                 ..Default::default()
             },
         );
@@ -3202,8 +3203,8 @@ mod tests {
         btn.set_constraints(
             &mut ctx,
             crate::style::Constraints {
-                width: crate::style::Size::Fixed(120),
-                height: crate::style::Size::Fixed(40),
+                width: crate::style::Size::px(120.0),
+                height: crate::style::Size::px(40.0),
                 ..Default::default()
             },
         );
@@ -3254,8 +3255,8 @@ mod tests {
         card.set_constraints(
             &mut ctx,
             crate::style::Constraints {
-                width: crate::style::Size::Fixed(200),
-                height: crate::style::Size::Fixed(50),
+                width: crate::style::Size::px(200.0),
+                height: crate::style::Size::px(50.0),
                 ..Default::default()
             },
         );
@@ -3336,14 +3337,14 @@ mod tests {
         let blue = Color::new(0, 0, 255, 255);
 
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(100))
+            .width(Size::px(100.0))
+            .height(Size::px(100.0))
             .bg_gradient(LinearGradient::vertical(red, blue))
             .apply_to_node(&mut ctx, linear_node);
 
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(100))
+            .width(Size::px(100.0))
+            .height(Size::px(100.0))
             .bg_gradient(RadialGradient::circle(red, blue))
             .apply_to_node(&mut ctx, radial_node);
 
@@ -3416,8 +3417,8 @@ mod tests {
         root.append(&mut ctx, text_box_node);
 
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(100))
+            .width(Size::px(100.0))
+            .height(Size::px(100.0))
             .padding(Edges::all(8.0))
             .border(2.0, Color::new(255, 255, 255, 128))
             .bg_color(Color::new(255, 0, 0, 255))
@@ -3425,8 +3426,8 @@ mod tests {
             .apply_to_node(&mut ctx, border_box_node);
 
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(100))
+            .width(Size::px(100.0))
+            .height(Size::px(100.0))
             .padding(Edges::all(8.0))
             .border(2.0, Color::new(255, 255, 255, 128))
             .bg_color(Color::new(0, 255, 0, 255))
@@ -3434,8 +3435,8 @@ mod tests {
             .apply_to_node(&mut ctx, padding_box_node);
 
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(100))
+            .width(Size::px(100.0))
+            .height(Size::px(100.0))
             .padding(Edges::symmetric(12.0, 16.0))
             .border(4.0, Color::new(255, 255, 255, 128))
             .bg_color(Color::new(0, 0, 255, 255))
@@ -3443,8 +3444,8 @@ mod tests {
             .apply_to_node(&mut ctx, content_box_node);
 
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(100))
+            .width(Size::px(100.0))
+            .height(Size::px(100.0))
             .bg_gradient(crate::colors::LinearGradient::horizontal(
                 Color::new(30, 144, 255, 255),
                 Color::new(0, 128, 0, 255),

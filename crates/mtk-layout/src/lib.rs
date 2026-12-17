@@ -1,5 +1,6 @@
 pub mod engine;
 mod layout;
+pub mod length;
 pub mod quadtree;
 pub mod sparse_set;
 pub mod transform;
@@ -15,7 +16,7 @@ pub use transform::{Affine, NodeTransform};
 pub use types::{
     AbsoluteBuilder, AlignItems, AlignSelf, CachedTextMeasurement, Computed, Constraints, Edges,
     FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax,
-    Hierarchy, IntoPositionStrategy, JustifyContent, LayoutMode, Length, LengthEdges, Overflow,
-    PointerEvents, PositionStrategy, Rect, RenderCommand, RenderCommandKind, Size, TextMetrics,
-    TextNode, Vector2,
+    Hierarchy, IntoPositionStrategy, JustifyContent, LayoutMode, Length, LengthArithmetic,
+    LengthEdges, LengthKind, Overflow, PointerEvents, PositionStrategy, Rect, RenderCommand,
+    RenderCommandKind, Size, SizeKind, TextMetrics, TextNode, UnitContext, Vector2,
 };

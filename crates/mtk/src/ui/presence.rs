@@ -511,8 +511,8 @@ mod tests {
             .duration_ms(200.0);
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = crate::style::Size::Fixed(400);
-            c.height = crate::style::Size::Fixed(100);
+            c.width = crate::style::Size::px(400.0);
+            c.height = crate::style::Size::px(100.0);
         });
         ctx.root_attach(root);
         let mut el = View::<()>::build(&hidden, &mut ctx);
@@ -575,7 +575,7 @@ mod tests {
         let styled_text = text::<_, ()>("Fill Item").style(
             Style::new()
                 .width(Size::Fill)
-                .height(Size::Fixed(40))
+                .height(Size::px(40.0))
                 .flex_grow(2.0),
         );
         let p = presence(true, styled_text);
@@ -585,7 +585,7 @@ mod tests {
         // Verify the node returned is the child node directly with its own constraints preserved
         let cons = node.get_constraints(&ctx).unwrap();
         assert_eq!(cons.width, Size::Fill);
-        assert_eq!(cons.height, Size::Fixed(40));
+        assert_eq!(cons.height, Size::px(40.0));
         assert_eq!(cons.flex_grow, 2.0);
     }
 

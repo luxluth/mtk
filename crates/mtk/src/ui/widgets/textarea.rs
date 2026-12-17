@@ -31,7 +31,7 @@ pub struct TextArea {
 /// # #[derive(Clone, Debug)] enum AppMsg { UpdateBio(String) }
 /// # fn _doc() -> impl View<AppState, Message = AppMsg> {
 /// adapt(
-///     text_area().style(Style::new().width(Size::Fixed(400)).height(Size::Fixed(200))),
+///     text_area().style(Style::new().width(Size::px(400.0)).height(Size::px(200.0))),
 ///     AppState::bio,
 ///     AppMsg::UpdateBio,
 /// )

@@ -64,8 +64,8 @@ fn swatch(
     })),))
     .style(
         at_rest
-            .width(Size::Fixed(72))
-            .height(Size::Fixed(72))
+            .width(Size::px(72.0))
+            .height(Size::px(72.0))
             .padding(Edges::all(10.0))
             .bg_color(ACCENT)
             .corner_radius(14.0)
@@ -83,7 +83,7 @@ fn tile(
         row((shape,)).style(
             Style::new()
                 .width(Size::Fill)
-                .height(Size::Fixed(150))
+                .height(Size::px(150.0))
                 .justify_content(JustifyContent::Center)
                 .align_items(AlignItems::Center),
         ),
@@ -92,7 +92,7 @@ fn tile(
     ))
     .style(
         Style::new()
-            .width(Size::Fixed(200))
+            .width(Size::px(200.0))
             .padding(Edges::all(16.0))
             .gap(4.0)
             .bg_color(CARD)
@@ -143,8 +143,8 @@ fn view(state: &State) -> impl View<State, Message = Msg> + use<> {
     let dial = row((label("Turn me", 15.0, INK),))
         .style(
             Style::new()
-                .width(Size::Fixed(120))
-                .height(Size::Fixed(120))
+                .width(Size::px(120.0))
+                .height(Size::px(120.0))
                 .justify_content(JustifyContent::Center)
                 .align_items(AlignItems::Center)
                 .bg_color(ACCENT_SOFT)
@@ -158,8 +158,8 @@ fn view(state: &State) -> impl View<State, Message = Msg> + use<> {
     let spinner = row((label("✦", 28.0, Color::white),))
         .style(
             Style::new()
-                .width(Size::Fixed(64))
-                .height(Size::Fixed(64))
+                .width(Size::px(64.0))
+                .height(Size::px(64.0))
                 .justify_content(JustifyContent::Center)
                 .align_items(AlignItems::Center)
                 .bg_color(INK)

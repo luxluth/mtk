@@ -140,7 +140,7 @@ fn cell_txt(
     weight: FontWeight,
 ) -> impl mtk::ui::View<AppState, Message = AppMsg> {
     text(label.into()).style(
-        Style::new().width(Size::Fixed(width)).set_text_style(
+        Style::new().width(Size::px(width as f32)).set_text_style(
             TextStyle::new()
                 .color(color)
                 .font_size(size)
@@ -255,7 +255,7 @@ fn main() {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
                     .justify_content(JustifyContent::SpaceBetween)
                     .align_items(AlignItems::Center),
             ),
@@ -266,8 +266,8 @@ fn main() {
                         .placeholder("Filter by Service, Level, or Message content...")
                         .style(
                             Style::new()
-                                .width(Size::Fixed(360))
-                                .height(Size::Fixed(32))
+                                .width(Size::px(360.0))
+                                .height(Size::px(32.0))
                                 .padding(Edges::symmetric(10.0, 0.0))
                                 .bg_color(clr!(0xFFFFFFFF))
                                 .corner_radius(6.0)
@@ -289,14 +289,14 @@ fn main() {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
                     .gap(16.0)
                     .align_items(AlignItems::Center),
             ),
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .padding(Edges::all(16.0))
                 .gap(12.0)
                 .bg_color(clr!(0xF8FAFCFF))
@@ -314,8 +314,8 @@ fn main() {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Fixed(36))
+                .width(Size::percent(1.0))
+                .height(Size::px(36.0))
                 .padding(Edges::symmetric(16.0, 0.0))
                 .align_items(AlignItems::Center)
                 .bg_color(clr!(0xF1F5F9FF))
@@ -363,7 +363,7 @@ fn main() {
                 ),
                 badge(item.level).style(
                     Style::new()
-                        .width(Size::Fixed(64))
+                        .width(Size::px(64.0))
                         .bg_color(level_bg)
                         .corner_radius(4.0)
                         .set_text_style(
@@ -391,8 +391,8 @@ fn main() {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
-                    .height(Size::Fixed(36))
+                    .width(Size::percent(1.0))
+                    .height(Size::px(36.0))
                     .min_height(36.0)
                     .max_height(36.0)
                     .flex_shrink(0.0)
@@ -406,7 +406,7 @@ fn main() {
         })
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_height(0.0)
@@ -415,8 +415,8 @@ fn main() {
 
         column((header_bar, table_header, vlist)).style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .bg_color(clr!(0xFFFFFFFF)),
         )
     });

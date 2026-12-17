@@ -77,7 +77,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .padding(Edges::all(18.0))
                 .bg_color(clr!(white))
                 .border(1.0, rgb!(226, 232, 240))
@@ -187,8 +187,8 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                             .fit(state.current_fit)
                             .style(
                                 Style::new()
-                                    .width(Size::Fixed(200))
-                                    .height(Size::Fixed(80))
+                                    .width(Size::px(200.0))
+                                    .height(Size::px(80.0))
                                     .corner_radius(8.0)
                                     .border(1.0, rgb!(203, 213, 225)),
                             ),
@@ -207,8 +207,8 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
             .axis(ScrollAxis::Vertical)
             .style(
                 Style::new()
-                    .width(Size::Fixed(320))
-                    .height(Size::Percent(1.0))
+                    .width(Size::px(320.0))
+                    .height(Size::percent(1.0))
                     .bg_color(clr!(white))
                     .border(1.0, rgb!(226, 232, 240))
                     .corner_radius(12.0),
@@ -217,8 +217,8 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                 container((
                     column((svg(state.tiger_svg.clone()).fit(state.current_fit).style(
                         Style::new()
-                            .width(Size::Fixed(effective_w))
-                            .height(Size::Fixed(effective_h))
+                            .width(Size::px(effective_w as f32))
+                            .height(Size::px(effective_h as f32))
                             .corner_radius(16.0)
                             .border(1.5, rgb!(59, 130, 246))
                             .box_shadow(
@@ -236,8 +236,8 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Percent(1.0))
-                        .height(Size::Percent(1.0))
+                        .width(Size::percent(1.0))
+                        .height(Size::percent(1.0))
                         .align_items(AlignItems::Center)
                         .justify_content(JustifyContent::Center)
                         .padding(Edges::all(32.0)),
@@ -247,7 +247,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
             .style(
                 Style::new()
                     .flex_grow(1.0)
-                    .height(Size::Percent(1.0))
+                    .height(Size::percent(1.0))
                     .bg_color(clr!(white))
                     .corner_radius(12.0)
                     .border(1.0, rgb!(226, 232, 240)),
@@ -255,7 +255,7 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .flex_grow(1.0)
                 .padding(Edges::all(16.0))
                 .gap(16.0),
@@ -263,8 +263,8 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .bg_color(rgb!(241, 245, 249)),
     )
 }

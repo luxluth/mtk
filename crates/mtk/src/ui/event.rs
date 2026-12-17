@@ -2348,8 +2348,8 @@ mod tests {
         let node = ctx.create_node();
 
         node.update_constraints(&mut ctx, |c| {
-            c.width = crate::style::Size::Fixed(200);
-            c.height = crate::style::Size::Fixed(100);
+            c.width = crate::style::Size::px(200.0);
+            c.height = crate::style::Size::px(100.0);
             c.scroll.y = 50.0;
             c.scroll.x = 25.0;
         });

@@ -89,8 +89,8 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
         let anim_start = Instant::now();
 
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Fixed(self.height as u32))
+            .width(Size::percent(1.0))
+            .height(Size::px(self.height))
             .corner_radius(self.height / 2.0)
             .bg_color(self.track_color)
             .overflow(Overflow::Hidden)
@@ -103,8 +103,8 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
                 bottom: crate::style::Length::Px(0.0),
                 right: crate::style::Length::Auto,
             })
-            .width(Size::Percent(self.progress))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(self.progress))
+            .height(Size::percent(1.0))
             .corner_radius(self.height / 2.0)
             .bg_color(self.fill_color)
             .apply_to_node(ctx, fill_node);
@@ -121,7 +121,7 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         if (self.progress - prev.progress).abs() > 1e-4 {
             element.fill_node.update_constraints(ctx, |c| {
-                c.width = Size::Percent(self.progress);
+                c.width = Size::percent(self.progress);
             });
             ctx.request_frame();
         }
@@ -176,7 +176,7 @@ impl<State, Msg> View<State> for ProgressBar<Msg> {
                     bottom: crate::style::Length::Px(0.0),
                     right: crate::style::Length::Auto,
                 };
-                c.width = Size::Fixed(bar_w as u32);
+                c.width = Size::px(bar_w);
             });
             ctx.request_frame();
             return (EventResult::Handled, None);

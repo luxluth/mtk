@@ -26,8 +26,8 @@ fn main() {
                     .fit(ObjectFit::Contain)
                     .style(
                         Style::new()
-                            .width(Size::Fixed(400))
-                            .height(Size::Fixed(400))
+                            .width(Size::px(400.0))
+                            .height(Size::px(400.0))
                             .corner_radius(12.0)
                             .border(1.0, rgb!(226, 232, 240))
                             .box_shadow(
@@ -51,8 +51,8 @@ fn main() {
             .style(Style::new().align_items(AlignItems::Center).gap(16.0)),))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
-                    .height(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
+                    .height(Size::percent(1.0))
                     .bg_color(clr!(white))
                     .align_items(AlignItems::Center)
                     .justify_content(JustifyContent::Center),

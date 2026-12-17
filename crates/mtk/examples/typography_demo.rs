@@ -167,7 +167,7 @@ fn main() {
                             .on_event(EventKind::Click, |_| Some(Message::DecreaseSize)),
                             text(current_size_label).style(
                                 Style::new()
-                                    .width(Size::Fixed(64))
+                                    .width(Size::px(64.0))
                                     .padding(Edges::symmetric(8.0, 6.0))
                                     .corner_radius(6.0)
                                     .bg_color(rgb!(241, 245, 249))
@@ -314,7 +314,7 @@ fn main() {
                 .style(
                     Style::new()
                         .apply(scroll_card_panel)
-                        .width(Size::Fixed(720))
+                        .width(Size::px(720.0))
                 ),
 
                 // Interactive Preview Sandbox
@@ -329,7 +329,7 @@ fn main() {
                     ),
                     text("The quick brown fox jumps over the lazy dog.").style(
                         Style::new()
-                            .width(Size::Percent(1.0))
+                            .width(Size::percent(1.0))
                             .padding(Edges::all(4.0))
                             .set_text_style(TextStyle {
                                 font_size: state.font_size,
@@ -345,7 +345,7 @@ fn main() {
                     ),
                     text("0123456789 — Special Characters: !@#$%^&*()_+{}[]:;\"'<>?,./~`").style(
                         Style::new()
-                            .width(Size::Percent(1.0))
+                            .width(Size::percent(1.0))
                             .padding(Edges::all(2.0))
                             .set_text_style(TextStyle {
                                 font_size: (state.font_size * 0.75).max(12.0),
@@ -359,7 +359,7 @@ fn main() {
                     ),
                     text("千里之行，始于足下 — 敏捷的棕色狐狸跃过懒狗。").style(
                         Style::new()
-                            .width(Size::Percent(1.0))
+                            .width(Size::percent(1.0))
                             .padding(Edges::all(2.0))
                             .set_text_style(TextStyle {
                                 font_size: (state.font_size * 0.85).max(13.0),
@@ -377,7 +377,7 @@ fn main() {
                 .style(
                     Style::new()
                         .apply(card_panel)
-                        .width(Size::Fixed(720))
+                        .width(Size::px(720.0))
                         .gap(8.0),
                 ),
 
@@ -399,7 +399,7 @@ fn main() {
                     )
                     .style(
                         Style::new()
-                            .width(Size::Fixed(680))
+                            .width(Size::px(680.0))
                             .set_text_style(TextStyle {
                                 font_size: 14.0,
                                 line_height: LineHeight::Relative(1.5),
@@ -414,7 +414,7 @@ fn main() {
                     )
                     .style(
                         Style::new()
-                            .width(Size::Fixed(680))
+                            .width(Size::px(680.0))
                             .set_text_style(TextStyle {
                                 font_size: 14.0,
                                 line_height: LineHeight::Relative(1.6),
@@ -427,7 +427,7 @@ fn main() {
                 .style(
                     Style::new()
                         .apply(card_panel)
-                        .width(Size::Fixed(720))
+                        .width(Size::px(720.0))
                         .gap(8.0),
                 ),
             ))

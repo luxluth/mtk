@@ -383,8 +383,8 @@ fn hold_place(ctx: &mut Context, node: Node, w: f32, h: f32) -> Node {
     let own = node.get_constraints(ctx).unwrap_or_default();
     let ph = ctx.create_node();
     ph.update_constraints(ctx, |c| {
-        c.width = Size::Fixed(w.round().max(1.0) as u32);
-        c.height = Size::Fixed(h.round().max(1.0) as u32);
+        c.width = Size::px(w.round().max(1.0));
+        c.height = Size::px(h.round().max(1.0));
         c.flex_grow = 0.0;
         c.flex_shrink = 0.0;
         c.positioning = own.positioning;
@@ -470,8 +470,8 @@ pub fn apply_morph_step(
                         right: crate::style::Length::Auto,
                         bottom: crate::style::Length::Auto,
                     };
-                    c.width = Size::Fixed(s_rect.w.round().max(1.0) as u32);
-                    c.height = Size::Fixed(s_rect.h.round().max(1.0) as u32);
+                    c.width = Size::px(s_rect.w.round().max(1.0));
+                    c.height = Size::px(s_rect.h.round().max(1.0));
                     c.overflow = Overflow::Visible;
                     c.z_index = flight.transition.shuttle_z_index();
                 });
@@ -486,8 +486,8 @@ pub fn apply_morph_step(
                         right: crate::style::Length::Px(0.0),
                         bottom: crate::style::Length::Px(0.0),
                     };
-                    c.width = Size::Percent(1.0);
-                    c.height = Size::Percent(1.0);
+                    c.width = Size::percent(1.0);
+                    c.height = Size::percent(1.0);
                     c.justify_content = JustifyContent::Center;
                     c.align_items = AlignItems::Center;
                 });
@@ -501,8 +501,8 @@ pub fn apply_morph_step(
                         right: crate::style::Length::Px(0.0),
                         bottom: crate::style::Length::Px(0.0),
                     };
-                    c.width = Size::Percent(1.0);
-                    c.height = Size::Percent(1.0);
+                    c.width = Size::percent(1.0);
+                    c.height = Size::percent(1.0);
                     c.justify_content = JustifyContent::Center;
                     c.align_items = AlignItems::Center;
                 });
@@ -562,8 +562,8 @@ pub fn apply_morph_step(
                     right: crate::style::Length::Auto,
                     bottom: crate::style::Length::Auto,
                 };
-                c.width = Size::Fixed(curr_w.round().max(1.0) as u32);
-                c.height = Size::Fixed(curr_h.round().max(1.0) as u32);
+                c.width = Size::px(curr_w.round().max(1.0));
+                c.height = Size::px(curr_h.round().max(1.0));
             });
 
             if flight.transition.morph_effects
@@ -1134,18 +1134,14 @@ mod tests {
             presence(
                 true,
                 text::<_, ()>("Compact")
-                    .style(Style::new().width(Size::Fixed(100)).height(Size::Fixed(50)))
+                    .style(Style::new().width(Size::px(100.0)).height(Size::px(50.0)))
                     .morph("card"),
             )
             .duration_ms(200.0),
             presence(
                 false,
                 text::<_, ()>("Expanded")
-                    .style(
-                        Style::new()
-                            .width(Size::Fixed(300))
-                            .height(Size::Fixed(150)),
-                    )
+                    .style(Style::new().width(Size::px(300.0)).height(Size::px(150.0)))
                     .morph("card"),
             )
             .duration_ms(200.0),
@@ -1164,18 +1160,14 @@ mod tests {
             presence(
                 false,
                 text::<_, ()>("Compact")
-                    .style(Style::new().width(Size::Fixed(100)).height(Size::Fixed(50)))
+                    .style(Style::new().width(Size::px(100.0)).height(Size::px(50.0)))
                     .morph("card"),
             )
             .duration_ms(200.0),
             presence(
                 true,
                 text::<_, ()>("Expanded")
-                    .style(
-                        Style::new()
-                            .width(Size::Fixed(300))
-                            .height(Size::Fixed(150)),
-                    )
+                    .style(Style::new().width(Size::px(300.0)).height(Size::px(150.0)))
                     .morph("card"),
             )
             .duration_ms(200.0),

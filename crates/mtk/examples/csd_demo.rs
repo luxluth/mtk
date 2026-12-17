@@ -63,8 +63,8 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Fixed(44))
+            .width(Size::percent(1.0))
+            .height(Size::px(44.0))
             .padding(Edges::symmetric(14.0, 0.0))
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::SpaceBetween)
@@ -126,14 +126,14 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         Style::new()
             .padding(Edges::all(24.0))
             .gap(16.0)
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .flex_grow(1.0),
     );
 
     let app_layout = column((header, body)).style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0)),
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0)),
     );
 
     // 3. Wrap everything in a composable CSD Frame styled with shadows, borders, and rounded corners

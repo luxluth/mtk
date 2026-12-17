@@ -135,7 +135,7 @@ where
         let menu_node = ctx.create_node();
 
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .min_width(220.0)
             .apply_to_node(ctx, container_node);
 
@@ -170,8 +170,8 @@ where
 
         Style::new()
             .flex_direction(FlexDirection::Row)
-            .width(Size::Percent(1.0))
-            .height(Size::Fixed(38))
+            .width(Size::percent(1.0))
+            .height(Size::px(38.0))
             .padding(Edges::symmetric(12.0, 8.0))
             .justify_content(JustifyContent::SpaceBetween)
             .align_items(AlignItems::Center)
@@ -196,7 +196,7 @@ where
                 bottom: crate::style::Length::Auto,
                 right: crate::style::Length::Px(0.0),
             })
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .padding(Edges::all(4.0))
             .gap(2.0)
             .background(self.background.clone())
@@ -247,7 +247,7 @@ where
             );
 
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .padding(Edges::symmetric(10.0, 7.0))
                 .corner_radius(4.0)
                 .bg_color(if is_sel { sel_bg } else { clr!(transparent) })

@@ -177,8 +177,8 @@ fn render_page(num: usize, state: &AppState) -> impl View<AppState, Message = Ap
                 bottom: mtk::style::Length::Px(0.0),
                 right: mtk::style::Length::Px(0.0),
             })
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .bg_color(bg_color)
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::Center)

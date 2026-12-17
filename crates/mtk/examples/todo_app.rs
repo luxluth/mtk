@@ -138,8 +138,8 @@ fn todo_item_view(todo: &TodoItem) -> impl View<TodoState, Message = TodoMsg> + 
         text(check_icon)
             .style(
                 Style::new()
-                    .width(Size::Fixed(20))
-                    .height(Size::Fixed(20))
+                    .width(Size::px(20.0))
+                    .height(Size::px(20.0))
                     .bg_color(checkbox_bg)
                     .border(1.5, checkbox_border)
                     .corner_radius(5.0)
@@ -186,7 +186,7 @@ fn todo_item_view(todo: &TodoItem) -> impl View<TodoState, Message = TodoMsg> + 
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .align_items(AlignItems::Center)
             .bg_color(clr!(white))
             .corner_radius(8.0)
@@ -241,7 +241,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .align_items(AlignItems::Center)
                 .gap(12.0),
         ),
@@ -257,7 +257,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
                 .style(
                     Style::new()
                         .flex_grow(1.0)
-                        .height(Size::Fixed(42))
+                        .height(Size::px(42.0))
                         .padding(Edges::all(12.0))
                         .bg_color(clr!(white))
                         .border(1.5, hsl!(214.3, 0.32, 0.85)) // High Contrast Border
@@ -268,8 +268,8 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
             text("Add Task")
                 .style(
                     Style::new()
-                        .width(Size::Percent(0.22))
-                        .height(Size::Fixed(42))
+                        .width(Size::percent(0.22))
+                        .height(Size::px(42.0))
                         .bg_color(hsl!(222.2, 0.47, 0.11)) // Slate 900 Primary Fill
                         .corner_radius(8.0)
                         .set_text_style(TextStyle {
@@ -285,7 +285,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .gap(10.0)
                 .align_items(AlignItems::Center),
         ),
@@ -293,14 +293,14 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
         scroll_view(
             column(filtered_items).style(
                 Style::new()
-                    .width(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
                     .padding(Edges::all(8.0))
                     .gap(6.0),
             ),
         )
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .flex_grow(1.0)
                 .bg_color(hsl!(220.0, 0.14, 0.96)) // Distinct Inset Slate 100 Background
                 .border(1.5, hsl!(214.3, 0.32, 0.85)) // High Contrast Delimitation Border
@@ -338,7 +338,7 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .align_items(AlignItems::Center)
                 .padding(Edges::symmetric(10.0, 8.0))
                 .border(1.0, hsl!(214.3, 0.32, 0.88))
@@ -348,8 +348,8 @@ fn app(state: &TodoState) -> impl View<TodoState, Message = TodoMsg> + use<> {
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .padding(Edges::all(24.0))
             .gap(16.0)
             .bg_color(clr!(white))

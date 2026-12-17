@@ -109,6 +109,14 @@ impl<T> SparseSet<T> {
         }
     }
 
+    /// Makes room for `count` entries in all, so that inserting up to that
+    /// many moves nothing.
+    pub fn reserve_total(&mut self, count: usize) {
+        let more = count.saturating_sub(self.dense.len());
+        self.dense.reserve(more);
+        self.values.reserve(more);
+    }
+
     #[inline]
     pub fn insert(&mut self, id: NodeId, value: T) {
         let idx = id.index as usize;

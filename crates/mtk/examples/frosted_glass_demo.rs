@@ -171,7 +171,7 @@ fn main() {
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Percent(1.0))
+                        .width(Size::percent(1.0))
                         .align_items(AlignItems::Center)
                         .justify_content(JustifyContent::SpaceBetween),
                 ),
@@ -194,7 +194,7 @@ fn main() {
                         ),
                         text("Sunset Ember").style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 20.0,
                                     color: clr!(white),
@@ -204,7 +204,7 @@ fn main() {
                         ),
                         text("High-frequency contrast artwork layer designed to evaluate real-time Gaussian bokeh dispersion.").style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 12.5,
                                     color: rgba!(255, 255, 255, 230),
@@ -215,8 +215,8 @@ fn main() {
                     ))
                     .style(
                         Style::new()
-                            .width(Size::Fixed(270))
-                            .height(Size::Fixed(260))
+                            .width(Size::px(270.0))
+                            .height(Size::px(260.0))
                             .padding(Edges::all(20.0))
                             .gap(10.0)
                             .corner_radius(20.0)
@@ -240,7 +240,7 @@ fn main() {
                         ),
                         text("Deep Indigo").style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 20.0,
                                     color: clr!(white),
@@ -250,7 +250,7 @@ fn main() {
                         ),
                         text("Dual Kawase 5-pass compute downsample and tent upsample executing in single frame encoder.").style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 12.5,
                                     color: rgba!(255, 255, 255, 230),
@@ -261,8 +261,8 @@ fn main() {
                     ))
                     .style(
                         Style::new()
-                            .width(Size::Fixed(270))
-                            .height(Size::Fixed(260))
+                            .width(Size::px(270.0))
+                            .height(Size::px(260.0))
                             .padding(Edges::all(20.0))
                             .gap(10.0)
                             .corner_radius(20.0)
@@ -286,7 +286,7 @@ fn main() {
                         ),
                         text("Emerald Jade").style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 20.0,
                                     color: clr!(white),
@@ -296,7 +296,7 @@ fn main() {
                         ),
                         text("Texture pyramid storage binding blurs across 1/2, 1/4, 1/8 resolutions smoothly.").style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 12.5,
                                     color: rgba!(255, 255, 255, 230),
@@ -307,8 +307,8 @@ fn main() {
                     ))
                     .style(
                         Style::new()
-                            .width(Size::Fixed(270))
-                            .height(Size::Fixed(260))
+                            .width(Size::px(270.0))
+                            .height(Size::px(260.0))
                             .padding(Edges::all(20.0))
                             .gap(10.0)
                             .corner_radius(20.0)
@@ -318,7 +318,7 @@ fn main() {
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Percent(1.0))
+                        .width(Size::percent(1.0))
                         .gap(20.0)
                         .align_items(AlignItems::Center)
                         .justify_content(JustifyContent::Center),
@@ -371,7 +371,7 @@ fn main() {
                         ))
                         .style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .align_items(AlignItems::Center)
                                 .justify_content(JustifyContent::SpaceBetween),
                         ),
@@ -383,7 +383,7 @@ fn main() {
                         )
                         .style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
                                     font_size: 13.0,
                                     color: body_text_color,
@@ -412,7 +412,7 @@ fn main() {
                                 .on_event(EventKind::Click, |s: &State| Some(Message::SetVibrancy(s.vibrancy - 0.15))),
                                 text(format!("{:.0}%", state.vibrancy * 100.0)).style(
                                     Style::new()
-                                        .width(Size::Fixed(52))
+                                        .width(Size::px(52.0))
                                         .padding(Edges::symmetric(6.0, 4.0))
                                         .corner_radius(6.0)
                                         .bg_color(if is_dark {
@@ -480,14 +480,14 @@ fn main() {
                         ))
                         .style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .align_items(AlignItems::Center)
                                 .justify_content(JustifyContent::SpaceBetween),
                         ),
                     ))
                     .style(
                         Style::new()
-                            .width(Size::Fixed(720))
+                            .width(Size::px(720.0))
                             .padding(Edges::all(22.0))
                             .gap(14.0)
                             .corner_radius(18.0)
@@ -499,7 +499,7 @@ fn main() {
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Percent(1.0))
+                        .width(Size::percent(1.0))
                         .padding(mtk::style::Edges {
                             left: (40.0 + state.panel_offset_x).max(0.0),
                             right: (40.0 - state.panel_offset_x).max(0.0),

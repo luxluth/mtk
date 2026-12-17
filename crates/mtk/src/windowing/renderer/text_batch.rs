@@ -770,8 +770,8 @@ mod tests {
         ctx.scale_factor = 1.25;
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(400);
-            c.height = Size::Fixed(300);
+            c.width = Size::px(400.0);
+            c.height = Size::px(300.0);
         });
         let card = ctx.create_node();
         root.append(&mut ctx, card);
@@ -812,8 +812,8 @@ mod tests {
         ctx.scale_factor = 1.25;
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(400);
-            c.height = Size::Fixed(300);
+            c.width = Size::px(400.0);
+            c.height = Size::px(300.0);
         });
         let card = ctx.create_node();
         root.append(&mut ctx, card);

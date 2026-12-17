@@ -22,8 +22,8 @@ fn test_grid_fixed_and_fr_tracks_with_gaps() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(420),
-            height: Size::Fixed(210),
+            width: Size::px(420.0),
+            height: Size::px(210.0),
             layout_mode: LayoutMode::Grid,
             column_gap: Length::Px(10.0),
             row_gap: Length::Px(10.0),
@@ -74,7 +74,7 @@ fn test_grid_span_and_explicit_placement_auto_flow() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(300),
+            width: Size::px(300.0),
             height: Size::Fit,
             layout_mode: LayoutMode::Grid,
             justify_items: AlignItems::Stretch,
@@ -131,7 +131,7 @@ fn test_grid_wrapped_text_expands_auto_row_and_fit_container() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(200),
+            width: Size::px(200.0),
             height: Size::Fit,
             layout_mode: LayoutMode::Grid,
             ..Default::default()
@@ -161,8 +161,8 @@ fn test_grid_wrapped_text_expands_auto_row_and_fit_container() {
     engine.set_constraints(
         side,
         Constraints {
-            width: Size::Fixed(50),
-            height: Size::Fixed(20),
+            width: Size::px(50.0),
+            height: Size::px(20.0),
             align_self: AlignSelf::Center,
             justify_self: AlignSelf::End,
             ..Default::default()
@@ -213,7 +213,7 @@ fn test_grid_column_auto_flow() {
         root,
         Constraints {
             width: Size::Fit,
-            height: Size::Fixed(100),
+            height: Size::px(100.0),
             layout_mode: LayoutMode::Grid,
             grid_auto_flow: GridAutoFlow::Column,
             ..Default::default()
@@ -257,8 +257,8 @@ fn implicit_grid_root(
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(400),
-            height: Size::Fixed(200),
+            width: Size::px(400.0),
+            height: Size::px(200.0),
             layout_mode: LayoutMode::Grid,
             grid_auto_flow: flow,
             justify_items: AlignItems::Stretch,
@@ -390,7 +390,7 @@ fn track_root(
         root,
         Constraints {
             width,
-            height: Size::Fixed(100),
+            height: Size::px(100.0),
             layout_mode: LayoutMode::Grid,
             column_gap: column_gap.into(),
             ..Default::default()
@@ -418,8 +418,8 @@ fn sized_child(
         engine,
         root,
         Constraints {
-            width: Size::Fixed(width),
-            height: Size::Fixed(10),
+            width: Size::px(width as f32),
+            height: Size::px(10.0),
             grid_column,
             grid_row,
             ..Default::default()
@@ -432,7 +432,7 @@ fn test_grid_minmax_fr_freezes_at_minimum() {
     let mut engine = LayoutEngine::new();
     let root = track_root(
         &mut engine,
-        Size::Fixed(200),
+        Size::px(200.0),
         vec![
             GridTrack::minmax(150.0, crate::GridTrackMax::Fr(1.0)),
             GridTrack::Fr(1.0),
@@ -467,7 +467,7 @@ fn test_grid_minmax_fixed_caps_and_floors_content() {
     let track = GridTrack::minmax(50.0, crate::GridTrackMax::Fixed(120.0));
     let root = track_root(
         &mut engine,
-        Size::Fixed(400),
+        Size::px(400.0),
         vec![track, GridTrack::Fixed(30.0), track, GridTrack::Fixed(30.0)],
         0.0,
     );
@@ -594,7 +594,7 @@ fn test_grid_auto_row_fits_fill_item_content() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(600),
+            width: Size::px(600.0),
             height: Size::Fit,
             layout_mode: LayoutMode::Grid,
             column_gap: Length::Px(10.0),
@@ -625,8 +625,8 @@ fn test_grid_auto_row_fits_fill_item_content() {
         engine.set_constraints(
             child,
             Constraints {
-                width: Size::Fixed(35),
-                height: Size::Fixed(35),
+                width: Size::px(35.0),
+                height: Size::px(35.0),
                 ..Default::default()
             },
         );
@@ -650,8 +650,8 @@ fn test_grid_auto_rows_stretch_in_definite_container() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(600),
-            height: Size::Fixed(50),
+            width: Size::px(600.0),
+            height: Size::px(50.0),
             layout_mode: LayoutMode::Grid,
             column_gap: Length::Px(10.0),
             align_items: AlignItems::Stretch,
@@ -690,8 +690,8 @@ fn test_grid_auto_columns_fit_fill_item_content() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(600),
-            height: Size::Fixed(100),
+            width: Size::px(600.0),
+            height: Size::px(100.0),
             layout_mode: LayoutMode::Grid,
             ..Default::default()
         },
@@ -720,8 +720,8 @@ fn test_grid_auto_columns_fit_fill_item_content() {
         engine.set_constraints(
             child,
             Constraints {
-                width: Size::Fixed(w),
-                height: Size::Fixed(20),
+                width: Size::px(w as f32),
+                height: Size::px(20.0),
                 ..Default::default()
             },
         );
@@ -746,7 +746,7 @@ fn test_grid_fill_item_stretches_and_resolves_child_percent() {
     engine.set_constraints(
         root,
         Constraints {
-            width: Size::Fixed(632),
+            width: Size::px(632.0),
             layout_mode: LayoutMode::Grid,
             column_gap: Length::Px(16.0),
             ..Default::default()
@@ -772,8 +772,8 @@ fn test_grid_fill_item_stretches_and_resolves_child_percent() {
     engine.set_constraints(
         frame,
         Constraints {
-            width: Size::Percent(1.0),
-            height: Size::Fixed(170),
+            width: Size::percent(1.0),
+            height: Size::px(170.0),
             ..Default::default()
         },
     );

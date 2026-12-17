@@ -80,8 +80,8 @@ impl<State, Child: View<State>> View<State> for SafeArea<Child> {
         };
 
         let mut style = Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .padding(padding);
 
         if let Some(bg) = &self.background {

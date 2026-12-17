@@ -150,7 +150,7 @@ impl Node {
 
     /// Get constraints currently set on a node.
     pub fn get_constraints(&self, ctxt: &Context) -> Option<Constraints> {
-        ctxt.layout.get_constraints(self.0).copied()
+        ctxt.layout.get_constraints(self.0).cloned()
     }
 
     /// Fetch, modify, and apply constraints in one go. Useful for making small adjustments.
@@ -158,14 +158,22 @@ impl Node {
     where
         F: FnOnce(&mut Constraints),
     {
-        let existing = self.get_constraints(ctxt);
-        let old_constraints = existing.unwrap_or_default();
-        let mut new_constraints = old_constraints;
-
-        update_fn(&mut new_constraints);
-        if existing.is_none() || old_constraints != new_constraints {
-            self.set_constraints(ctxt, new_constraints);
-        }
+        let new_constraints = match ctxt.layout.get_constraints(self.0) {
+            Some(old) => {
+                let mut new = old.clone();
+                update_fn(&mut new);
+                if new == *old {
+                    return;
+                }
+                new
+            }
+            None => {
+                let mut new = Constraints::default();
+                update_fn(&mut new);
+                new
+            }
+        };
+        self.set_constraints(ctxt, new_constraints);
     }
 
     /// Builder method to add constraints or overwrite the current existing constraints on a node.

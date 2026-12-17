@@ -24,8 +24,8 @@ fn app_view(_state: &AppState) -> impl View<AppState, Message = ()> {
                     text(format!("({},{})", i, j)).style(
                         Style::new()
                             .update_constraints(|c| {
-                                c.width = Size::Fixed(40);
-                                c.height = Size::Fixed(20);
+                                c.width = Size::px(40.0);
+                                c.height = Size::px(20.0);
                                 c.padding = Edges::all(2.0).into();
                             })
                             // Create a checkerboard pattern just for fun
@@ -40,8 +40,8 @@ fn app_view(_state: &AppState) -> impl View<AppState, Message = ()> {
 
             // Wrap the 100 items in a Row container
             row(row_items).style(Style::new().update_constraints(|c| {
-                c.width = Size::Percent(1.0);
-                c.height = Size::Fixed(20);
+                c.width = Size::percent(1.0);
+                c.height = Size::px(20.0);
                 c.flex_direction = FlexDirection::Row;
             }))
         })
@@ -49,8 +49,8 @@ fn app_view(_state: &AppState) -> impl View<AppState, Message = ()> {
 
     // Wrap the 100 Rows in a Column container
     column(grid_rows).style(Style::new().update_constraints(|c| {
-        c.width = Size::Percent(1.0);
-        c.height = Size::Percent(1.0);
+        c.width = Size::percent(1.0);
+        c.height = Size::percent(1.0);
         c.flex_direction = FlexDirection::Column;
     }))
 }

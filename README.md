@@ -61,8 +61,8 @@ fn main() {
                 Style::new()
                     .bg_color(clr!(white))
                     .padding(Edges::all(10.))
-                    .width(Size::Percent(1.))
-                    .height(Size::Percent(1.)),
+                    .width(Size::percent(1.))
+                    .height(Size::percent(1.)),
             )
         },
     );

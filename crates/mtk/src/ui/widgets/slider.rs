@@ -116,23 +116,23 @@ where
         let pct = self.calculate_pct();
 
         Style::new()
-            .width(self.width.unwrap_or(Size::Fixed(160)))
-            .height(Size::Fixed(24))
+            .width(self.width.clone().unwrap_or(Size::px(160.0)))
+            .height(Size::px(24.0))
             .justify_content(JustifyContent::Center)
             .align_items(AlignItems::Center)
             .apply_to_node(ctx, container_node);
 
         Style::new()
             .flex_direction(FlexDirection::Row)
-            .width(Size::Percent(1.0))
-            .height(Size::Fixed(6))
+            .width(Size::percent(1.0))
+            .height(Size::px(6.0))
             .corner_radius(3.0)
             .bg_color(rgb!(226, 232, 240))
             .apply_to_node(ctx, track_node);
 
         Style::new()
-            .width(Size::Percent(pct))
-            .height(Size::Fixed(6))
+            .width(Size::percent(pct))
+            .height(Size::px(6.0))
             .corner_radius(3.0)
             .bg_color(if self.disabled {
                 rgb!(148, 163, 184)
@@ -180,7 +180,7 @@ where
         {
             let pct = self.calculate_pct();
             element.fill_node.update_constraints(ctx, |c| {
-                c.width = Size::Percent(pct);
+                c.width = Size::percent(pct);
             });
 
             ctx.set_accessible(

@@ -3,9 +3,19 @@ use super::sparse_set::{NodeId, SparseSet};
 use super::transform::{Affine, NodeTransform};
 use super::types::{
     CachedTextMeasurement, Computed, Constraints, GridTemplate, Hierarchy, LayoutMode, Overflow,
-    Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode,
+    Rect, RenderCommand, RenderCommandKind, Size, TextMetrics, TextNode, UnitContext, Vector2,
 };
 use crate::PointerEvents;
+
+/// What painting reads from a node's constraints.
+#[derive(Clone, Copy)]
+struct PaintConstraints {
+    layout_mode: LayoutMode,
+    overflow: Overflow,
+    scrollbar_visible: bool,
+    unclipped: bool,
+    z_index: i32,
+}
 
 pub struct LayoutEngine {
     pub hierarchies: SparseSet<Hierarchy>,
@@ -35,6 +45,8 @@ pub struct LayoutEngine {
     pub scratch_children: Vec<NodeId>,
     pub quadtree: Quadtree,
     pub(crate) taffy: super::layout::TaffyState,
+    /// Pixels in one `rem` (default 16). Set with [`LayoutEngine::set_root_font_size`].
+    root_font_size: f32,
 }
 
 impl Default for LayoutEngine {
@@ -70,6 +82,7 @@ impl LayoutEngine {
             scratch_children: Vec::new(),
             quadtree: Quadtree::new(),
             taffy: Default::default(),
+            root_font_size: 16.0,
         }
     }
 
@@ -582,6 +595,26 @@ impl LayoutEngine {
         }
     }
 
+    /// Sets the pixels in one `rem` (default 16). Lengths in `rem` follow at
+    /// the next layout.
+    pub fn set_root_font_size(&mut self, px: f32) {
+        self.root_font_size = px;
+    }
+
+    /// Pixels in one `rem`.
+    pub fn root_font_size(&self) -> f32 {
+        self.root_font_size
+    }
+
+    /// What viewport and `rem` lengths refer to, for a viewport of this size.
+    pub fn units(&self, viewport_width: f32, viewport_height: f32) -> UnitContext {
+        UnitContext {
+            viewport_width,
+            viewport_height,
+            root_font_size: self.root_font_size,
+        }
+    }
+
     pub fn compute_layout<F>(
         &mut self,
         viewport_width: f32,
@@ -592,6 +625,15 @@ impl LayoutEngine {
     {
         if self.root.is_none() {
             return;
+        }
+
+        // Viewport and `rem` lengths change with the units, dirty or not.
+        let units = self.units(viewport_width, viewport_height);
+        if self.dirties.is_empty()
+            && self.taffy.units_changed(&units)
+            && let Some(root) = self.root
+        {
+            self.set_dirty(root);
         }
 
         if self.dirties.is_empty() {
@@ -653,12 +695,7 @@ impl LayoutEngine {
         }
 
         // PASS 2-5: sizing and positioning, through taffy
-        self.taffy_layout(
-            (viewport_width, viewport_height),
-            changed,
-            tree_changed,
-            &mut measure_text,
-        );
+        self.taffy_layout(units, changed, tree_changed, &mut measure_text);
 
         // PASS 5.5: Content Bounds Calculation (Bottom-Up)
         self.content_bounds(&mut measure_text);
@@ -683,17 +720,20 @@ impl LayoutEngine {
             let Some(comp) = self.computed.get(node).copied() else {
                 continue;
             };
-            let cons_opt = self.constraints.get(node).cloned();
+            // Read, not cloned: `self` changes below.
+            let (scroll, style_sets_height) = self
+                .constraints
+                .get(node)
+                .map_or((Vector2::from(0.0), false), |c| {
+                    (c.scroll, c.height.is_definite())
+                });
 
             let mut max_w = comp.w;
             let mut max_h = comp.h;
 
-            let scroll_x = cons_opt
-                .as_ref()
-                .map_or(0.0, |c| if c.scroll.x < 0.0 { 0.0 } else { c.scroll.x });
-            let scroll_y = cons_opt
-                .as_ref()
-                .map_or(0.0, |c| if c.scroll.y < 0.0 { 0.0 } else { c.scroll.y });
+            // A negative offset is a percentage-encoded one: none here.
+            let scroll_x = if scroll.x < 0.0 { 0.0 } else { scroll.x };
+            let scroll_y = if scroll.y < 0.0 { 0.0 } else { scroll.y };
 
             if self.texts.has(node) {
                 let off_w = comp.inset_w();
@@ -704,9 +744,6 @@ impl LayoutEngine {
                     f32::INFINITY
                 };
                 // Same height as layout measured with, so the text cache hits.
-                let style_sets_height = cons_opt
-                    .as_ref()
-                    .is_some_and(|c| matches!(c.height, Size::Fixed(_) | Size::Percent(_)));
                 let avail_h = if style_sets_height && comp.h > off_h {
                     comp.h - off_h
                 } else {
@@ -795,7 +832,15 @@ impl LayoutEngine {
             return;
         }
 
-        let cons = self.constraints.get(node).copied();
+        // The few fields painting reads, copied out: the node's constraints
+        // are not `Copy`, and `self` changes below.
+        let cons = self.constraints.get(node).map(|c| PaintConstraints {
+            layout_mode: c.layout_mode,
+            overflow: c.overflow,
+            scrollbar_visible: c.scrollbar_visible,
+            unclipped: c.unclipped,
+            z_index: c.z_index,
+        });
         if cons.is_some_and(|c| c.layout_mode == LayoutMode::None) {
             return;
         }
@@ -1120,7 +1165,7 @@ impl LayoutEngine {
 mod tests {
     use super::*;
     use crate::{Affine, NodeTransform};
-    use crate::{AlignItems, FlexDirection, Length, PositionStrategy};
+    use crate::{AlignItems, FlexDirection, Length, LengthArithmetic, PositionStrategy};
 
     fn dummy_measure(
         _node: NodeId,
@@ -1138,23 +1183,23 @@ mod tests {
 
         let root = engine.create_node();
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(500);
-        root_cons.height = Size::Fixed(100);
+        root_cons.width = Size::px(500.0);
+        root_cons.height = Size::px(100.0);
         root_cons.flex_direction = FlexDirection::Row;
         engine.set_constraints(root, root_cons);
 
         let child_a = engine.create_node();
         let mut cons_a = Constraints::default();
-        cons_a.width = Size::Fixed(100);
-        cons_a.height = Size::Fixed(100);
+        cons_a.width = Size::px(100.0);
+        cons_a.height = Size::px(100.0);
         cons_a.flex_grow = 1.0;
         cons_a.max_width = Length::Px(150.0);
         engine.set_constraints(child_a, cons_a);
 
         let child_b = engine.create_node();
         let mut cons_b = Constraints::default();
-        cons_b.width = Size::Fixed(100);
-        cons_b.height = Size::Fixed(100);
+        cons_b.width = Size::px(100.0);
+        cons_b.height = Size::px(100.0);
         cons_b.flex_grow = 1.0;
         engine.set_constraints(child_b, cons_b);
 
@@ -1181,23 +1226,23 @@ mod tests {
 
         let root = engine.create_node();
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(300);
-        root_cons.height = Size::Fixed(100);
+        root_cons.width = Size::px(300.0);
+        root_cons.height = Size::px(100.0);
         root_cons.flex_direction = FlexDirection::Row;
         engine.set_constraints(root, root_cons);
 
         let child_a = engine.create_node();
         let mut cons_a = Constraints::default();
-        cons_a.width = Size::Fixed(200);
-        cons_a.height = Size::Fixed(100);
+        cons_a.width = Size::px(200.0);
+        cons_a.height = Size::px(100.0);
         cons_a.flex_shrink = 1.0;
         cons_a.min_width = Length::Px(180.0);
         engine.set_constraints(child_a, cons_a);
 
         let child_b = engine.create_node();
         let mut cons_b = Constraints::default();
-        cons_b.width = Size::Fixed(200);
-        cons_b.height = Size::Fixed(100);
+        cons_b.width = Size::px(200.0);
+        cons_b.height = Size::px(100.0);
         cons_b.flex_shrink = 1.0;
         engine.set_constraints(child_b, cons_b);
 
@@ -1225,14 +1270,14 @@ mod tests {
 
         let root = engine.create_node();
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(400);
-        root_cons.height = Size::Fixed(600);
+        root_cons.width = Size::px(400.0);
+        root_cons.height = Size::px(600.0);
         root_cons.flex_direction = FlexDirection::Column;
         engine.set_constraints(root, root_cons);
 
         let card = engine.create_node();
         let mut card_cons = Constraints::default();
-        card_cons.width = Size::Fixed(200);
+        card_cons.width = Size::px(200.0);
         card_cons.height = Size::Fit;
         card_cons.padding = crate::LengthEdges {
             top: Length::Px(10.0),
@@ -1256,7 +1301,7 @@ mod tests {
         let other_child = engine.create_node();
         let mut other_cons = Constraints::default();
         other_cons.width = Size::Fill;
-        other_cons.height = Size::Fixed(50);
+        other_cons.height = Size::px(50.0);
         engine.set_constraints(other_child, other_cons);
 
         engine.append(card, text_child);
@@ -1301,16 +1346,16 @@ mod tests {
         let mut engine = LayoutEngine::new();
         let root = engine.create_node();
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(100);
-        root_cons.height = Size::Fixed(100);
+        root_cons.width = Size::px(100.0);
+        root_cons.height = Size::px(100.0);
         root_cons.overflow = Overflow::Scroll;
         root_cons.scrollbar_visible = true;
-        engine.set_constraints(root, root_cons);
+        engine.set_constraints(root, root_cons.clone());
 
         let child = engine.create_node();
         let mut child_cons = Constraints::default();
-        child_cons.width = Size::Fixed(200);
-        child_cons.height = Size::Fixed(200);
+        child_cons.width = Size::px(200.0);
+        child_cons.height = Size::px(200.0);
         engine.set_constraints(child, child_cons);
 
         engine.append(root, child);
@@ -1387,8 +1432,8 @@ mod tests {
         // Root container: 400 x 600 fixed
         let root = engine.create_node();
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(400);
-        root_cons.height = Size::Fixed(600);
+        root_cons.width = Size::px(400.0);
+        root_cons.height = Size::px(600.0);
         root_cons.flex_direction = FlexDirection::Column;
         engine.set_constraints(root, root_cons);
 
@@ -1419,8 +1464,8 @@ mod tests {
         // Svg icon: fixed 18 x 18
         let svg = engine.create_node();
         let mut svg_cons = Constraints::default();
-        svg_cons.width = Size::Fixed(18);
-        svg_cons.height = Size::Fixed(18);
+        svg_cons.width = Size::px(18.0);
+        svg_cons.height = Size::px(18.0);
         engine.set_constraints(svg, svg_cons);
 
         // Text child: flex_grow 1.0, width Fill, height Fit
@@ -1486,8 +1531,8 @@ mod tests {
 
         let root = engine.create_node();
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(300);
-        root_cons.height = Size::Fixed(400);
+        root_cons.width = Size::px(300.0);
+        root_cons.height = Size::px(400.0);
         root_cons.flex_direction = FlexDirection::Column;
         engine.set_constraints(root, root_cons);
 
@@ -1558,24 +1603,24 @@ mod tests {
         let list = engine.create_node();
         let filler = engine.create_node();
         let mut c = Constraints::default();
-        c.width = Size::Fixed(400);
-        c.height = Size::Fixed(300);
+        c.width = Size::px(400.0);
+        c.height = Size::px(300.0);
         c.overflow = Overflow::Scroll;
         c.flex_direction = FlexDirection::Column;
         engine.set_constraints(page, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(200);
-        c.height = Size::Fixed(100);
+        c.width = Size::px(200.0);
+        c.height = Size::px(100.0);
         c.overflow = Overflow::Scroll;
         engine.set_constraints(list, c);
         let row = engine.create_node();
         let mut c = Constraints::default();
-        c.width = Size::Fixed(200);
-        c.height = Size::Fixed(500);
+        c.width = Size::px(200.0);
+        c.height = Size::px(500.0);
         engine.set_constraints(row, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(200);
-        c.height = Size::Fixed(900);
+        c.width = Size::px(200.0);
+        c.height = Size::px(900.0);
         engine.set_constraints(filler, c);
         engine.append(list, row);
         engine.append(page, list);
@@ -1605,23 +1650,23 @@ mod tests {
         let flyout = engine.create_node();
 
         let mut c = Constraints::default();
-        c.width = Size::Fixed(400);
-        c.height = Size::Fixed(300);
+        c.width = Size::px(400.0);
+        c.height = Size::px(300.0);
         engine.set_constraints(root, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(200);
+        c.width = Size::px(200.0);
         c.height = Size::Fit;
         c.flex_direction = FlexDirection::Column;
         engine.set_constraints(menu, c);
         for row in [row_a, row_b] {
             let mut c = Constraints::default();
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(40);
+            c.width = Size::px(200.0);
+            c.height = Size::px(40.0);
             engine.set_constraints(row, c);
         }
         let mut c = Constraints::default();
-        c.width = Size::Fixed(150);
-        c.height = Size::Fixed(100);
+        c.width = Size::px(150.0);
+        c.height = Size::px(100.0);
         c.unclipped = true;
         c.z_index = 9000;
         c.positioning = PositionStrategy::Absolute {
@@ -1658,16 +1703,16 @@ mod tests {
         let label = engine.create_node();
 
         let mut c = Constraints::default();
-        c.width = Size::Fixed(400);
-        c.height = Size::Fixed(300);
+        c.width = Size::px(400.0);
+        c.height = Size::px(300.0);
         engine.set_constraints(root, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(100);
-        c.height = Size::Fixed(40);
+        c.width = Size::px(100.0);
+        c.height = Size::px(40.0);
         engine.set_constraints(button, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(400);
-        c.height = Size::Fixed(300);
+        c.width = Size::px(400.0);
+        c.height = Size::px(300.0);
         c.z_index = 10;
         c.pointer_events = PointerEvents::None;
         c.positioning = PositionStrategy::Absolute {
@@ -1679,13 +1724,13 @@ mod tests {
         engine.set_constraints(layer, c);
         // Inherits `None` from the layer.
         let mut c = Constraints::default();
-        c.width = Size::Fixed(100);
-        c.height = Size::Fixed(40);
+        c.width = Size::px(100.0);
+        c.height = Size::px(40.0);
         engine.set_constraints(label, c);
         // Opts back in.
         let mut c = Constraints::default();
-        c.width = Size::Fixed(50);
-        c.height = Size::Fixed(50);
+        c.width = Size::px(50.0);
+        c.height = Size::px(50.0);
         c.pointer_events = PointerEvents::Auto;
         engine.set_constraints(badge, c);
 
@@ -1711,16 +1756,16 @@ mod tests {
         let child = engine.create_node();
         let grandchild = engine.create_node();
         let mut c = Constraints::default();
-        c.width = Size::Fixed(100);
-        c.height = Size::Fixed(100);
+        c.width = Size::px(100.0);
+        c.height = Size::px(100.0);
         engine.set_constraints(root, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(100);
-        c.height = Size::Fixed(40);
+        c.width = Size::px(100.0);
+        c.height = Size::px(40.0);
         engine.set_constraints(child, c);
         let mut c = Constraints::default();
-        c.width = Size::Fixed(20);
-        c.height = Size::Fixed(20);
+        c.width = Size::px(20.0);
+        c.height = Size::px(20.0);
         engine.set_constraints(grandchild, c);
         engine.append(root, child);
         engine.append(child, grandchild);
@@ -1797,18 +1842,18 @@ mod tests {
         let child2 = engine.create_node();
 
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(400);
-        root_cons.height = Size::Fixed(300);
+        root_cons.width = Size::px(400.0);
+        root_cons.height = Size::px(300.0);
         engine.set_constraints(root, root_cons);
 
         let mut c1_cons = Constraints::default();
-        c1_cons.width = Size::Fixed(50);
-        c1_cons.height = Size::Fixed(50);
+        c1_cons.width = Size::px(50.0);
+        c1_cons.height = Size::px(50.0);
         engine.set_constraints(child1, c1_cons);
 
         let mut c2_cons = Constraints::default();
-        c2_cons.width = Size::Fixed(50);
-        c2_cons.height = Size::Fixed(50);
+        c2_cons.width = Size::px(50.0);
+        c2_cons.height = Size::px(50.0);
         engine.set_constraints(child2, c2_cons);
 
         engine.append(root, child1);
@@ -1847,20 +1892,20 @@ mod tests {
         let unclipped_overlay = engine.create_node();
 
         let mut root_cons = Constraints::default();
-        root_cons.width = Size::Fixed(800);
-        root_cons.height = Size::Fixed(600);
+        root_cons.width = Size::px(800.0);
+        root_cons.height = Size::px(600.0);
         engine.set_constraints(root, root_cons);
 
         let mut sb_cons = Constraints::default();
-        sb_cons.width = Size::Fixed(100);
-        sb_cons.height = Size::Fixed(100);
+        sb_cons.width = Size::px(100.0);
+        sb_cons.height = Size::px(100.0);
         sb_cons.overflow = Overflow::Hidden;
         engine.set_constraints(scroll_box, sb_cons);
 
         // Clipped child positioned outside parent scroll_box (at x=150, y=10)
         let mut cc_cons = Constraints::default();
-        cc_cons.width = Size::Fixed(50);
-        cc_cons.height = Size::Fixed(50);
+        cc_cons.width = Size::px(50.0);
+        cc_cons.height = Size::px(50.0);
         cc_cons.positioning = PositionStrategy::Absolute {
             top: Length::Px(10.0),
             left: Length::Px(150.0),
@@ -1871,8 +1916,8 @@ mod tests {
 
         // Unclipped overlay positioned outside parent scroll_box (at x=150, y=70)
         let mut uo_cons = Constraints::default();
-        uo_cons.width = Size::Fixed(50);
-        uo_cons.height = Size::Fixed(50);
+        uo_cons.width = Size::px(50.0);
+        uo_cons.height = Size::px(50.0);
         uo_cons.unclipped = true;
         uo_cons.z_index = 100;
         uo_cons.positioning = PositionStrategy::Absolute {
@@ -1925,8 +1970,8 @@ mod tests {
         engine.set_constraints(
             root,
             Constraints {
-                width: Size::Fixed(400),
-                height: Size::Fixed(200),
+                width: Size::px(400.0),
+                height: Size::px(200.0),
                 flex_direction: FlexDirection::Row,
                 ..Default::default()
             },
@@ -1953,8 +1998,8 @@ mod tests {
         engine.set_constraints(
             bubble,
             Constraints {
-                width: Size::Fixed(50),
-                height: Size::Fixed(16),
+                width: Size::px(50.0),
+                height: Size::px(16.0),
                 positioning: PositionStrategy::Absolute {
                     top: Length::Px(-20.0),
                     left: Length::Px(10.0),
@@ -1985,8 +2030,8 @@ mod tests {
         engine.set_constraints(
             root,
             Constraints {
-                width: Size::Percent(1.0),
-                height: Size::Percent(1.0),
+                width: Size::percent(1.0),
+                height: Size::percent(1.0),
                 overflow: Overflow::Scroll,
                 ..Default::default()
             },
@@ -2042,13 +2087,203 @@ mod tests {
         engine.set_constraints(
             node,
             Constraints {
-                width: Size::Fixed(w),
-                height: Size::Fixed(h),
+                width: Size::px(w as f32),
+                height: Size::px(h as f32),
                 ..Default::default()
             },
         );
         engine.append(parent, node);
         node
+    }
+
+    /// A root filling an 800 × 600 viewport, holding one child with
+    /// `constraints`. Returns the engine, the root and the child.
+    fn root_with_child(constraints: Constraints) -> (LayoutEngine, NodeId, NodeId) {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fill,
+                height: Size::Fill,
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Start,
+                ..Default::default()
+            },
+        );
+        let child = engine.create_node();
+        engine.set_constraints(child, constraints);
+        engine.append(root, child);
+        engine.root_attach(root);
+        engine.compute_layout(800.0, 600.0, dummy_measure);
+        (engine, root, child)
+    }
+
+    /// Viewport units refer to the viewport, `rem` to the root font size.
+    #[test]
+    fn test_viewport_and_rem_units() {
+        let (engine, _, child) = root_with_child(Constraints {
+            width: Size::vw(0.5),
+            height: Size::vh(0.25),
+            padding: crate::LengthEdges {
+                left: Length::Rem(1.0),
+                top: Length::Vmin(0.01),
+                right: Length::Vmax(0.01),
+                bottom: Length::ZERO,
+            },
+            ..Default::default()
+        });
+        let c = *engine.get_computed(child).unwrap();
+        assert_eq!((c.w, c.h), (400.0, 150.0));
+        assert_eq!(
+            (c.padding.left, c.padding.top, c.padding.right),
+            (16.0, 6.0, 8.0)
+        );
+    }
+
+    /// A new viewport size or root font size restyles viewport and `rem`
+    /// lengths, without anything marked dirty.
+    #[test]
+    fn test_viewport_and_rem_units_follow_changes() {
+        let (mut engine, _, child) = root_with_child(Constraints {
+            width: Size::vw(0.5),
+            height: Size::rem(2.0),
+            ..Default::default()
+        });
+        engine.compute_layout(1000.0, 600.0, dummy_measure);
+        let c = *engine.get_computed(child).unwrap();
+        assert_eq!((c.w, c.h), (500.0, 32.0));
+
+        engine.set_root_font_size(20.0);
+        engine.compute_layout(1000.0, 600.0, dummy_measure);
+        assert_eq!(engine.get_computed(child).unwrap().h, 40.0);
+    }
+
+    /// `calc()` sizes: a percentage minus pixels, minus `rem`, and with
+    /// viewport units, for a size, padding and an absolute offset.
+    #[test]
+    fn test_calc_lengths() {
+        let (engine, _, child) = root_with_child(Constraints {
+            // calc(100% - 20px - 1rem) of 800: 764.
+            width: Size::from(Length::Percent(1.0) - Length::Px(20.0) - Length::Rem(1.0)),
+            // calc(50% + 10vh) of 600: 300 + 60.
+            height: (Length::Percent(0.5) + Length::Vh(0.1)).into(),
+            // calc(10% - 4px) of the containing block's width (800): 76.
+            padding: crate::LengthEdges::all(Length::Percent(0.1) - Length::Px(4.0)),
+            ..Default::default()
+        });
+        let c = *engine.get_computed(child).unwrap();
+        assert_eq!((c.w, c.h), (764.0, 360.0));
+        assert_eq!(c.padding, crate::Edges::all(76.0));
+
+        let (engine, _, abs) = root_with_child(Constraints {
+            width: Size::px(100.0),
+            height: Size::px(100.0),
+            // calc(100% - 100px - 10px) from the left: 690.
+            positioning: PositionStrategy::absolute()
+                .left(Length::Percent(1.0) - Length::Px(110.0))
+                .top(Length::Vh(0.5) - Length::Px(50.0))
+                .build(),
+            ..Default::default()
+        });
+        let c = *engine.get_computed(abs).unwrap();
+        assert_eq!((c.x, c.y), (690.0, 250.0));
+    }
+
+    /// Taffy holds calcs as raw pointers to their programs: a style keeps
+    /// its programs alive even when the constraints that held them change
+    /// without the node being marked dirty, until the style is rebuilt.
+    #[test]
+    fn test_calc_program_outlives_replaced_constraints() {
+        let (mut engine, root, child) = root_with_child(Constraints {
+            width: Size::from(Length::Percent(0.5) - Length::Px(10.0)),
+            height: Size::px(10.0),
+            ..Default::default()
+        });
+        let sibling = fixed_box(&mut engine, root, 10, 10);
+        engine.compute_layout(800.0, 600.0, dummy_measure);
+        assert_eq!(engine.get_computed(child).unwrap().w, 390.0);
+
+        // Dropped from the constraints, behind the engine's back.
+        engine.get_constraints_mut(child).unwrap().width =
+            Size::from(Length::Percent(0.25) + Length::Px(1.0));
+        // The sibling changes and relays the parent out, which reads the
+        // child's old style.
+        engine.get_constraints_mut(sibling).unwrap().height = Size::px(20.0);
+        engine.set_dirty(sibling);
+        engine.compute_layout(800.0, 600.0, dummy_measure);
+        assert_eq!(engine.get_computed(child).unwrap().w, 390.0);
+
+        // Once marked dirty, the new program applies.
+        engine.set_dirty(child);
+        engine.compute_layout(800.0, 600.0, dummy_measure);
+        assert_eq!(engine.get_computed(child).unwrap().w, 201.0);
+    }
+
+    /// Arithmetic builds a flat postfix program; a lone unit stays a plain
+    /// length.
+    #[test]
+    fn test_length_arithmetic() {
+        use crate::types::CalcOp;
+        let units = UnitContext {
+            viewport_width: 1000.0,
+            viewport_height: 500.0,
+            root_font_size: 10.0,
+        };
+
+        let calc = Length::Px(10.0) - Length::Percent(0.5);
+        assert_eq!(
+            calc.ops(),
+            [CalcOp::Px(10.0), CalcOp::Percent(0.5), CalcOp::Sub]
+        );
+        assert_eq!(calc.resolve(100.0, &units), -40.0);
+        assert!(Length::from(calc.clone()).calc().is_some());
+
+        // calc(100% - (2rem + 10px)) * 2 / 4, negated.
+        let nested =
+            -(((Length::Percent(1.0) - (Length::Rem(2.0) + Length::Px(10.0))) * 2.0) / 4.0);
+        assert_eq!(
+            nested.ops(),
+            [
+                CalcOp::Percent(1.0),
+                CalcOp::Rem(2.0),
+                CalcOp::Px(10.0),
+                CalcOp::Add,
+                CalcOp::Sub,
+                CalcOp::Num(2.0),
+                CalcOp::Mul,
+                CalcOp::Num(4.0),
+                CalcOp::Div,
+                CalcOp::Neg,
+            ]
+        );
+        assert_eq!(nested.resolve(400.0, &units), -185.0);
+
+        // Viewport units, and a percentage of an unknown basis as zero.
+        let mixed = Length::Vw(0.1) + Length::Vmin(0.1) + Length::Vmax(0.1) + Length::Vh(0.1);
+        assert_eq!(mixed.resolve(f32::NAN, &units), 100.0 + 50.0 + 100.0 + 50.0);
+        assert_eq!(
+            (Length::Percent(0.5) + Length::Px(1.0)).resolve(f32::INFINITY, &units),
+            1.0
+        );
+
+        // Scaling single units keeps them plain; `Auto` stays `Auto` and is
+        // zero in a sum.
+        assert_eq!(Length::Vw(0.5) / 2.0, Length::Vw(0.25));
+        assert_eq!(-Length::Rem(1.0), Length::Rem(-1.0));
+        assert_eq!(Length::Auto * 2.0, Length::Auto);
+        assert_eq!((Length::Auto + Length::Px(3.0)).resolve(0.0, &units), 3.0);
+        assert_eq!(
+            Length::from(LengthArithmetic::from(Length::Rem(1.0))),
+            Length::Rem(1.0)
+        );
+
+        // Deeper than the inline stack: evaluated on the heap.
+        let mut deep = Length::Px(1.0);
+        for _ in 0..40 {
+            deep = (Length::Px(1.0) + deep).into();
+        }
+        assert_eq!(deep.resolve(0.0, &units), 41.0);
     }
 
     /// Percentage padding resolves against the parent's width (on every side,
@@ -2060,8 +2295,8 @@ mod tests {
         engine.set_constraints(
             root,
             Constraints {
-                width: Size::Fixed(400),
-                height: Size::Fixed(300),
+                width: Size::px(400.0),
+                height: Size::px(300.0),
                 ..Default::default()
             },
         );
@@ -2097,8 +2332,8 @@ mod tests {
         engine.set_constraints(
             root,
             Constraints {
-                width: Size::Fixed(400),
-                height: Size::Fixed(100),
+                width: Size::px(400.0),
+                height: Size::px(100.0),
                 flex_direction: FlexDirection::Row,
                 ..Default::default()
             },
@@ -2126,8 +2361,8 @@ mod tests {
         engine.set_constraints(
             root,
             Constraints {
-                width: Size::Fixed(400),
-                height: Size::Fixed(100),
+                width: Size::px(400.0),
+                height: Size::px(100.0),
                 flex_direction: FlexDirection::Row,
                 ..Default::default()
             },
@@ -2151,8 +2386,8 @@ mod tests {
         engine.set_constraints(
             root,
             Constraints {
-                width: Size::Fixed(400),
-                height: Size::Fixed(200),
+                width: Size::px(400.0),
+                height: Size::px(200.0),
                 flex_direction: FlexDirection::Row,
                 column_gap: Length::Percent(0.1),
                 ..Default::default()
@@ -2163,8 +2398,8 @@ mod tests {
         engine.set_constraints(
             b,
             Constraints {
-                width: Size::Fixed(10),
-                height: Size::Fixed(300),
+                width: Size::px(10.0),
+                height: Size::px(300.0),
                 min_width: Length::Percent(0.25),
                 max_height: Length::Percent(0.5),
                 ..Default::default()
@@ -2175,8 +2410,8 @@ mod tests {
         engine.set_constraints(
             overlay,
             Constraints {
-                width: Size::Fixed(20),
-                height: Size::Fixed(20),
+                width: Size::px(20.0),
+                height: Size::px(20.0),
                 positioning: PositionStrategy::absolute()
                     .right(Length::Percent(0.05))
                     .top(Length::Percent(0.1))

@@ -81,7 +81,7 @@ fn mono_tag(content: &'static str) -> impl View<AppState, Message = AppMsg> {
 /// Panel shared by every menu level.
 fn menu_panel(width: u32) -> Style {
     Style::new()
-        .width(Size::Fixed(width))
+        .width(Size::px(width as f32))
         .padding(Edges::all(5.0))
         .corner_radius(10.0)
         .bg_color(SURFACE)
@@ -223,7 +223,7 @@ where
                     .text_wrap(true),
             ),
         ))
-        .style(Style::new().width(Size::Fixed(260)).gap(10.0)),
+        .style(Style::new().width(Size::px(260.0)).gap(10.0)),
         stage,
     ))
     .style(
@@ -245,7 +245,7 @@ where
 fn stage_style() -> Style {
     Style::new()
         .width(Size::Fill)
-        .height(Size::Fixed(168))
+        .height(Size::px(168.0))
         .corner_radius(10.0)
         .bg_color(STAGE)
         .border(1.0, LINE)
@@ -255,8 +255,8 @@ fn status_chip(action: String) -> impl View<AppState, Message = AppMsg> {
     row((
         column((spacer::<AppMsg>(),)).style(
             Style::new()
-                .width(Size::Fixed(7))
-                .height(Size::Fixed(7))
+                .width(Size::px(7.0))
+                .height(Size::px(7.0))
                 .corner_radius(4.0)
                 .bg_color(ACCENT),
         ),
@@ -417,8 +417,8 @@ fn main() {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
-                    .height(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
+                    .height(Size::percent(1.0))
                     .bg_color(PAGE)
                     .padding(Edges::all(32.0))
                     .gap(20.0),

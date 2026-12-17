@@ -263,8 +263,8 @@ where
         let delete_node = if self.on_delete.is_some() {
             let del_node = ctx.create_node();
             del_node.update_constraints(ctx, |c| {
-                c.width = crate::style::Size::Fixed(10);
-                c.height = crate::style::Size::Fixed(10);
+                c.width = crate::style::Size::px(10.0);
+                c.height = crate::style::Size::px(10.0);
             });
             set_close_icon(ctx, del_node, self.text_color);
             container_node.append(ctx, del_node);

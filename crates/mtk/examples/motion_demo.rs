@@ -161,7 +161,7 @@ fn main() {
                         Style::new()
                             .apply(glassmorphic)
                             .gap(10.0)
-                            .width(Size::Fixed(640))
+                            .width(Size::px(640.0))
                             .on_hover(|c| {
                                 c.border(1.5, rgb!(99, 102, 241)).box_shadow(
                                     BoxShadow::new(rgba!(99, 102, 241, 70))
@@ -231,7 +231,7 @@ fn main() {
                         Style::new()
                             .apply(card_panel)
                             .gap(10.0)
-                            .width(Size::Fixed(640))
+                            .width(Size::px(640.0))
                             .when(is_active, |s| {
                                 s.border(1.5, rgb!(16, 185, 129)).box_shadow(
                                     BoxShadow::new(rgba!(16, 185, 129, 60))

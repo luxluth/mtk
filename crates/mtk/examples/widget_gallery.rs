@@ -314,7 +314,7 @@ fn caption(t: Theme, s: &str) -> impl View<GalleryState, Message = GalleryMsg> +
 
 fn card_style(t: Theme) -> Style {
     Style::new()
-        .width(Size::Percent(1.0))
+        .width(Size::percent(1.0))
         .padding(Edges::all(20.0))
         .gap(16.0)
         .corner_radius(12.0)
@@ -343,10 +343,10 @@ where
             label(title, 15.0, FontWeight::SEMI_BOLD, t.text),
             paragraph(desc, t.muted),
         ))
-        .style(Style::new().gap(2.0).width(Size::Percent(1.0))),
+        .style(Style::new().gap(2.0).width(Size::percent(1.0))),
         column((body,)).style(card_style(t)),
     ))
-    .style(Style::new().gap(10.0).width(Size::Percent(1.0)))
+    .style(Style::new().gap(10.0).width(Size::percent(1.0)))
 }
 
 /// A wrapping row of controls.
@@ -356,7 +356,7 @@ where
 {
     row(items).style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .gap(gap)
             .wrap()
             .align_items(AlignItems::Center),
@@ -374,7 +374,7 @@ where
     scroll_view(
         column(sections).style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .padding(Edges {
                     top: 8.0,
                     bottom: 40.0,
@@ -392,8 +392,8 @@ where
                 bottom: Length::Px(0.0),
                 right: Length::Px(0.0),
             })
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .bg_color(t.app_bg),
     )
     .boxed()
@@ -401,8 +401,8 @@ where
 
 fn input_style(t: Theme, height: u32) -> Style {
     Style::new()
-        .width(Size::Percent(1.0))
-        .height(Size::Fixed(height))
+        .width(Size::percent(1.0))
+        .height(Size::px(height as f32))
         .padding(Edges::symmetric(12.0, 8.0))
         .bg_color(t.input_bg)
         .border(1.0, t.input_border)
@@ -426,7 +426,7 @@ fn nav_item(
     active: bool,
 ) -> impl View<GalleryState, Message = GalleryMsg> + use<> {
     let base = Style::new()
-        .width(Size::Percent(1.0))
+        .width(Size::percent(1.0))
         .padding(Edges::symmetric(12.0, 8.0))
         .corner_radius(8.0)
         .border(0.0, rgba!(0, 0, 0, 0))
@@ -468,9 +468,9 @@ fn sidebar(t: Theme, current: Page) -> impl View<GalleryState, Message = Gallery
                     left: 12.0,
                     right: 0.0,
                 })),
-                column(items).style(Style::new().width(Size::Percent(1.0)).gap(2.0)),
+                column(items).style(Style::new().width(Size::percent(1.0)).gap(2.0)),
             ))
-            .style(Style::new().width(Size::Percent(1.0)).gap(2.0))
+            .style(Style::new().width(Size::percent(1.0)).gap(2.0))
         })
         .collect();
 
@@ -478,8 +478,8 @@ fn sidebar(t: Theme, current: Page) -> impl View<GalleryState, Message = Gallery
         row((
             column((spacer(),)).style(
                 Style::new()
-                    .width(Size::Fixed(28))
-                    .height(Size::Fixed(28))
+                    .width(Size::px(28.0))
+                    .height(Size::px(28.0))
                     .corner_radius(8.0)
                     .bg_gradient(LinearGradient::new(
                         135.0,
@@ -511,7 +511,7 @@ fn sidebar(t: Theme, current: Page) -> impl View<GalleryState, Message = Gallery
                     right: 0.0,
                 }),
         ),
-        column(groups).style(Style::new().width(Size::Percent(1.0)).gap(20.0)),
+        column(groups).style(Style::new().width(Size::percent(1.0)).gap(20.0)),
         spacer(),
         paragraph(
             "Layout by taffy · rendering by wgpu · text by Parley",
@@ -521,7 +521,7 @@ fn sidebar(t: Theme, current: Page) -> impl View<GalleryState, Message = Gallery
     ))
     .style(
         Style::new()
-            .width(Size::Fixed(236))
+            .width(Size::px(236.0))
             .height(Size::Fill)
             .flex_shrink(0.0)
             .padding(Edges::all(16.0))
@@ -547,7 +547,7 @@ fn header(t: Theme, state: &GalleryState) -> impl View<GalleryState, Message = G
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .gap(16.0)
             .align_items(AlignItems::Center)
             .padding(Edges {
@@ -589,7 +589,7 @@ fn app(state: &GalleryState) -> impl View<GalleryState, Message = GalleryMsg> + 
         ),))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 // Keep sliding pages off the sidebar and header.
                 .overflow(Overflow::Hidden),
@@ -600,8 +600,8 @@ fn app(state: &GalleryState) -> impl View<GalleryState, Message = GalleryMsg> + 
     row((sidebar(t, state.page), main))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .bg_color(t.app_bg)
                 .transition_all(200.0, Curve::ease_out()),
         )
@@ -657,7 +657,7 @@ fn buttons_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Galle
                     ))
                     .style(Style::new().gap(12.0).align_items(AlignItems::Center)),
                 ))
-                .style(Style::new().gap(18.0).width(Size::Percent(1.0))),
+                .style(Style::new().gap(18.0).width(Size::percent(1.0))),
             ),
             section(
                 t,
@@ -790,7 +790,7 @@ fn inputs_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Galler
                     ),
                     paragraph(&preview, t.muted),
                 ))
-                .style(Style::new().gap(8.0).width(Size::Percent(1.0))),
+                .style(Style::new().gap(8.0).width(Size::percent(1.0))),
             ),
             section(
                 t,
@@ -810,7 +810,7 @@ fn inputs_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Galler
                         t.muted,
                     ),
                 ))
-                .style(Style::new().gap(8.0).width(Size::Percent(1.0))),
+                .style(Style::new().gap(8.0).width(Size::percent(1.0))),
             ),
         ),
     )
@@ -823,7 +823,7 @@ fn feedback_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gall
             spacer(),
             label(&value, 13.0, FontWeight::SEMI_BOLD, t.muted),
         ))
-        .style(Style::new().width(Size::Percent(1.0)))
+        .style(Style::new().width(Size::percent(1.0)))
     };
     let tags: Vec<_> = state
         .tags
@@ -856,7 +856,7 @@ fn feedback_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gall
                         .indeterminate(true)
                         .fill_color(rgb!(168, 85, 247)),
                 ))
-                .style(Style::new().gap(10.0).width(Size::Percent(1.0))),
+                .style(Style::new().gap(10.0).width(Size::percent(1.0))),
             ),
             section(
                 t,
@@ -879,7 +879,7 @@ fn feedback_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gall
                 column((
                     row(tags).style(
                         Style::new()
-                            .width(Size::Percent(1.0))
+                            .width(Size::percent(1.0))
                             .gap(8.0)
                             .wrap()
                             .align_items(AlignItems::Center),
@@ -888,7 +888,7 @@ fn feedback_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gall
                         .secondary()
                         .on_click(GalleryMsg::ResetTags),
                 ))
-                .style(Style::new().gap(14.0).width(Size::Percent(1.0))),
+                .style(Style::new().gap(14.0).width(Size::percent(1.0))),
             ),
         ),
     )
@@ -1005,7 +1005,7 @@ fn typography_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
     }),))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .padding(Edges::all(16.0))
             .corner_radius(8.0)
             .bg_color(t.surface_alt),
@@ -1053,8 +1053,8 @@ fn media_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gallery
         column((
             column((body,)).style(
                 Style::new()
-                    .width(Size::Percent(1.0))
-                    .height(Size::Fixed(170))
+                    .width(Size::percent(1.0))
+                    .height(Size::px(170.0))
                     .corner_radius(8.0)
                     .bg_color(t.surface_alt)
                     .align_items(AlignItems::Center)
@@ -1067,8 +1067,8 @@ fn media_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gallery
         .style(Style::new().width(Size::Fill).gap(8.0))
     };
     let fill = Style::new()
-        .width(Size::Percent(1.0))
-        .height(Size::Percent(1.0))
+        .width(Size::percent(1.0))
+        .height(Size::percent(1.0))
         .corner_radius(8.0);
 
     let photo_path = concat!(
@@ -1095,7 +1095,7 @@ fn media_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gallery
             "svg · recoloured",
             svg(state.icon.clone())
                 .color(t.accent)
-                .style(Style::new().width(Size::Fixed(72)).height(Size::Fixed(72)))
+                .style(Style::new().width(Size::px(72.0)).height(Size::px(72.0)))
                 .boxed(),
         ),
         tile(
@@ -1123,7 +1123,7 @@ fn media_page(t: Theme, state: &GalleryState) -> BoxedView<GalleryState, Gallery
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .grid()
             .grid_columns(GridTrack::repeat(
                 3,
@@ -1155,7 +1155,7 @@ fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
         };
         row((
             label(&format!("#{:05}", i + 1), 12.0, FontWeight::MEDIUM, t.muted)
-                .style(Style::new().width(Size::Fixed(64))),
+                .style(Style::new().width(Size::px(64.0))),
             badge_view,
             label(
                 &format!(
@@ -1170,8 +1170,8 @@ fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Fixed(40))
+                .width(Size::percent(1.0))
+                .height(Size::px(40.0))
                 .gap(12.0)
                 .padding(Edges::symmetric(12.0, 0.0))
                 .align_items(AlignItems::Center)
@@ -1180,8 +1180,8 @@ fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
     })
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Fixed(360))
+            .width(Size::percent(1.0))
+            .height(Size::px(360.0))
             .corner_radius(8.0)
             .border(1.0, t.border),
     );
@@ -1198,8 +1198,8 @@ fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
             ),))
             .style(
                 Style::new()
-                    .width(Size::Fixed(120))
-                    .height(Size::Fixed(80))
+                    .width(Size::px(120.0))
+                    .height(Size::px(80.0))
                     .flex_shrink(0.0)
                     .corner_radius(10.0)
                     .bg_color(rgb!(r, g, b))
@@ -1226,7 +1226,7 @@ fn lists_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
                     row(swatches).style(Style::new().gap(12.0).padding(Edges::symmetric(0.0, 4.0))),
                 )
                 .axis(ScrollAxis::Horizontal)
-                .style(Style::new().width(Size::Percent(1.0))),
+                .style(Style::new().width(Size::percent(1.0))),
             ),
         ),
     )
@@ -1264,7 +1264,7 @@ fn layout_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .grid()
             .grid_columns(GridTrack::repeat(3, GridTrack::Fr(1.0)))
             .gap(10.0),
@@ -1277,7 +1277,7 @@ fn layout_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .gap(8.0)
             .padding(Edges::all(8.0))
             .corner_radius(10.0)
@@ -1288,7 +1288,7 @@ fn layout_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
+            .width(Size::percent(1.0))
             .padding(Edges::all(8.0))
             .corner_radius(10.0)
             .bg_color(t.surface_alt),
@@ -1300,12 +1300,12 @@ fn layout_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
     ),))
     .style(
         Style::new()
-            .width(Size::Percent(0.6))
+            .width(Size::percent(0.6))
             .padding(LengthEdges::all(Length::Percent(0.06)))
             .corner_radius(10.0)
             .bg_color(c1),
     ),))
-    .style(Style::new().width(Size::Percent(1.0)));
+    .style(Style::new().width(Size::percent(1.0)));
 
     let clip_box = |name: &str, clip: BackgroundClip| {
         column((label(name, 12.0, FontWeight::SEMI_BOLD, clr!(white)),)).style(
@@ -1331,7 +1331,7 @@ fn layout_page(t: Theme) -> BoxedView<GalleryState, GalleryMsg> {
                 t,
                 "Auto margins",
                 "An auto margin takes the free space on its side: push to the end, or centre.",
-                column((toolbar, centred)).style(Style::new().gap(10.0).width(Size::Percent(1.0))),
+                column((toolbar, centred)).style(Style::new().gap(10.0).width(Size::percent(1.0))),
             ),
             section(
                 t,
@@ -1371,15 +1371,15 @@ fn player_sheet(t: Theme) -> impl View<GalleryState, Message = GalleryMsg> + use
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .align_items(AlignItems::Center),
         ),
         spacer(),
         column((
             column((spacer(),)).style(
                 Style::new()
-                    .width(Size::Fixed(240))
-                    .height(Size::Fixed(240))
+                    .width(Size::px(240.0))
+                    .height(Size::px(240.0))
                     .corner_radius(20.0)
                     .bg_gradient(LinearGradient::horizontal(
                         rgb!(99, 102, 241),
@@ -1401,9 +1401,9 @@ fn player_sheet(t: Theme) -> impl View<GalleryState, Message = GalleryMsg> + use
                     spacer(),
                     label("3:48", 12.0, FontWeight::NORMAL, t.muted),
                 ))
-                .style(Style::new().width(Size::Percent(1.0))),
+                .style(Style::new().width(Size::percent(1.0))),
             ))
-            .style(Style::new().width(Size::Fixed(420)).gap(6.0)),
+            .style(Style::new().width(Size::px(420.0)).gap(6.0)),
             row((
                 button("Previous").secondary(),
                 button("Pause"),
@@ -1413,7 +1413,7 @@ fn player_sheet(t: Theme) -> impl View<GalleryState, Message = GalleryMsg> + use
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .gap(14.0)
                 .align_items(AlignItems::Center),
         ),
@@ -1421,8 +1421,8 @@ fn player_sheet(t: Theme) -> impl View<GalleryState, Message = GalleryMsg> + use
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .padding(Edges::all(32.0))
             .bg_color(t.app_bg),
     )
@@ -1446,14 +1446,14 @@ fn modal_dialog(t: Theme) -> impl View<GalleryState, Message = GalleryMsg> + use
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .gap(8.0)
                 .align_items(AlignItems::Center),
         ),
     ))
     .style(
         Style::new()
-            .width(Size::Fixed(420))
+            .width(Size::px(420.0))
             .padding(Edges::all(24.0))
             .gap(14.0)
             .corner_radius(14.0)

@@ -603,7 +603,7 @@ where
         }
 
         Style::new()
-            .width(self.container_width)
+            .width(self.container_width.clone())
             .height(Size::Fit)
             .overflow(Overflow::Visible)
             .apply_to_node(ctx, container_node);
@@ -1326,11 +1326,8 @@ mod tests {
                 .padding(Edges::all(8.0))
                 .on_hover(|s| s.bg_color(crate::Color::white)),
         );
-        let flyout_menu = crate::ui::widgets::column((menu_item,)).style(
-            Style::new()
-                .width(Size::Fixed(180))
-                .padding(Edges::all(6.0)),
-        );
+        let flyout_menu = crate::ui::widgets::column((menu_item,))
+            .style(Style::new().width(Size::px(180.0)).padding(Edges::all(6.0)));
         let overlay_view = text::<_, ()>("Anchor")
             .overlay(flyout_menu)
             .is_open(true)
@@ -1511,16 +1508,12 @@ mod tests {
             submenu(
                 text::<_, ()>("More"),
                 crate::ui::widgets::column((text::<_, ()>("Leaf"),))
-                    .style(Style::new().width(Size::Fixed(120))),
+                    .style(Style::new().width(Size::px(120.0))),
             )
             .offset(2.0)
             .duration_ms(0.0),
         ))
-        .style(
-            Style::new()
-                .width(Size::Fixed(180))
-                .padding(Edges::all(6.0)),
-        );
+        .style(Style::new().width(Size::px(180.0)).padding(Edges::all(6.0)));
         let mut el = View::<()>::build(&menu, &mut ctx);
         let menu_node = View::<()>::get_node(&menu, &el);
         ctx.root_attach(menu_node);

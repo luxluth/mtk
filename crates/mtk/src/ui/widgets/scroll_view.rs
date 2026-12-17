@@ -148,10 +148,10 @@ where
             ctx.set_node_source(container_node, loc);
         }
         container_node.update_constraints(ctx, |c| {
-            c.width = crate::style::Size::Percent(1.0);
+            c.width = crate::style::Size::percent(1.0);
             c.height = match self.axis {
                 ScrollAxis::Horizontal => crate::style::Size::Fit,
-                _ => crate::style::Size::Percent(1.0),
+                _ => crate::style::Size::percent(1.0),
             };
             c.overflow = Overflow::Scroll;
             c.scrollbar_visible = self.scrollbar_visible;

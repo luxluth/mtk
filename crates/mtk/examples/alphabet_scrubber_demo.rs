@@ -541,7 +541,7 @@ fn main() {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
                     .align_items(AlignItems::Center),
             ),
             label(
@@ -559,7 +559,7 @@ fn main() {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .padding(Edges {
                     top: 14.0,
                     bottom: 12.0,
@@ -602,8 +602,8 @@ fn main() {
                 ),))
                 .style(
                     Style::new()
-                        .width(Size::Fixed(36))
-                        .height(Size::Fixed(36))
+                        .width(Size::px(36.0))
+                        .height(Size::px(36.0))
                         .corner_radius(18.0)
                         .bg_color(contact.color)
                         .align_items(AlignItems::Center)
@@ -630,8 +630,8 @@ fn main() {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
-                    .height(Size::Fixed(56))
+                    .width(Size::percent(1.0))
+                    .height(Size::px(56.0))
                     .min_height(56.0)
                     .max_height(56.0)
                     .padding(Edges::symmetric(16.0, 0.0))
@@ -649,7 +649,7 @@ fn main() {
         .scrollbar(m3_scrollbar)
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .flex_grow(1.0)
                 .flex_shrink(1.0)
                 .min_height(0.0)
@@ -676,8 +676,8 @@ fn main() {
                                 .top((state.scrub_thumb_y - 24.0).max(95.0)),
                         )
                         .z_index(100)
-                        .width(Size::Fixed(52))
-                        .height(Size::Fixed(52))
+                        .width(Size::px(52.0))
+                        .height(Size::px(52.0))
                         .corner_radius(8.0)
                         .bg_color(clr!(0x4f46e5ff))
                         .align_items(AlignItems::Center)
@@ -692,8 +692,8 @@ fn main() {
         // Main root container (fills window completely, flex column layout)
         column((header_view, vlist, floating_badge)).style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .flex_direction(FlexDirection::Column)
                 .bg_color(clr!(0xf8f9faff)),
         )

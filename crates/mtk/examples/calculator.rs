@@ -223,7 +223,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
             text(state.display.clone()).style(
                 Style::new()
                     .padding(Edges::all(20.0))
-                    .width(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
                     .set_text_style(TextStyle {
                         font_size: 48.0,
                         alignment: Alignment::End,
@@ -237,8 +237,8 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
         ])
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Fixed(130))
+                .width(Size::percent(1.0))
+                .height(Size::px(130.0))
                 .border(2.0, state.theme.border())
                 .bg_color(state.theme.display())
                 .overflow(Overflow::Hidden)
@@ -279,7 +279,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 .gap(10.0)
                 .flex_direction(FlexDirection::Row),
@@ -298,7 +298,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 .gap(10.0)
                 .flex_direction(FlexDirection::Row),
@@ -317,7 +317,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 .gap(10.0)
                 .flex_direction(FlexDirection::Row),
@@ -336,7 +336,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 .gap(10.0)
                 .flex_direction(FlexDirection::Row),
@@ -356,7 +356,7 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 .gap(10.0)
                 .flex_direction(FlexDirection::Row),
@@ -364,8 +364,8 @@ fn app_view(state: &CalcState) -> impl View<CalcState, Message = CalcMsg> + use<
     ))
     .style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .padding(Edges::all(20.0))
             .flex_direction(FlexDirection::Column)
             .gap(10.0)

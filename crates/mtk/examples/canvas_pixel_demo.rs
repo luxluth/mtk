@@ -301,8 +301,8 @@ fn main() {
                 })
                 .style(
                     Style::new()
-                        .width(Size::Fixed(600))
-                        .height(Size::Fixed(400))
+                        .width(Size::px(600.0))
+                        .height(Size::px(400.0))
                         .corner_radius(20.0)
                         .border(2.0, rgba!(150, 150, 255, 180)),
                 ),
@@ -311,8 +311,8 @@ fn main() {
                 Style::new()
                     .bg_color(rgb!(24, 24, 37))
                     .padding(Edges::all(20.0))
-                    .width(Size::Percent(1.0))
-                    .height(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
+                    .height(Size::percent(1.0))
                     .align_items(AlignItems::Center)
                     .justify_content(JustifyContent::Center),
             )

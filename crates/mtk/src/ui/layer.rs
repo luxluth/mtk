@@ -179,8 +179,8 @@ where
         let base_node = self.base_view.get_node(&base_el);
 
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .apply_to_node(ctx, root_node);
 
         root_node.append(ctx, base_node);
@@ -194,8 +194,8 @@ where
                 bottom: crate::style::Length::Px(0.0),
                 right: crate::style::Length::Px(0.0),
             })
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .z_index(9000)
             .apply_to_node(ctx, overlay_node);
 
@@ -217,8 +217,8 @@ where
                 bottom: crate::style::Length::Px(0.0),
                 right: crate::style::Length::Px(0.0),
             })
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .bg_color(Color::new(
                 self.scrim_color.r,
                 self.scrim_color.g,
@@ -239,8 +239,8 @@ where
                 bottom: crate::style::Length::Px(0.0),
                 right: crate::style::Length::Px(0.0),
             })
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .z_index(9002);
 
         if self.is_modal {

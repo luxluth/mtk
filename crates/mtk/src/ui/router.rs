@@ -146,8 +146,8 @@ where
         }
 
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .overflow(Overflow::Hidden)
             .apply_to_node(ctx, container_node);
 
@@ -155,7 +155,8 @@ where
         let current_node = self.view.get_node(&current_el);
         let current_orig_constraints = current_node.get_constraints(ctx);
         let current_orig_positioning = current_orig_constraints
-            .map(|c| c.positioning)
+            .as_ref()
+            .map(|c| c.positioning.clone())
             .unwrap_or(PositionStrategy::Inflow);
         let current_orig_z_index = current_orig_constraints.map(|c| c.z_index).unwrap_or(0);
         container_node.append(ctx, current_node);
@@ -211,7 +212,8 @@ where
             let new_node = self.view.get_node(&element.current_el);
             let new_orig_constraints = new_node.get_constraints(ctx);
             let new_orig_positioning = new_orig_constraints
-                .map(|c| c.positioning)
+                .as_ref()
+                .map(|c| c.positioning.clone())
                 .unwrap_or(PositionStrategy::Inflow);
             let new_orig_z_index = new_orig_constraints.map(|c| c.z_index).unwrap_or(0);
             element.current_node = new_node;
@@ -366,9 +368,11 @@ where
                     out_node.remove(ctx);
                     ctx.destroy_node(out_node);
                 }
+                let positioning = element.current_orig_positioning.clone();
+                let z_index = element.current_orig_z_index;
                 element.current_node.update_constraints(ctx, |c| {
-                    c.positioning = element.current_orig_positioning;
-                    c.z_index = element.current_orig_z_index;
+                    c.positioning = positioning;
+                    c.z_index = z_index;
                 });
                 element.current_node.update_effects(ctx, |eff| {
                     eff.opacity = 1.0;
@@ -681,21 +685,13 @@ mod tests {
             text::<_, ()>("Page 1"),
             text::<_, ()>("Hero Title").morph("hero"),
         ))
-        .style(
-            Style::new()
-                .width(Size::Fixed(400))
-                .height(Size::Fixed(300)),
-        );
+        .style(Style::new().width(Size::px(400.0)).height(Size::px(300.0)));
 
         let page2 = column((
             text::<_, ()>("Page 2"),
             text::<_, ()>("Hero Title Expanded").morph("hero"),
         ))
-        .style(
-            Style::new()
-                .width(Size::Fixed(400))
-                .height(Size::Fixed(300)),
-        );
+        .style(Style::new().width(Size::px(400.0)).height(Size::px(300.0)));
 
         let r1 = router(1, page1).transition(PageTransition::fade().duration_ms(200.0));
         let r2 = router(2, page2).transition(PageTransition::fade().duration_ms(200.0));
@@ -732,7 +728,7 @@ mod tests {
     /// 100 px morphable flying from x = 0 to x = 600 (`flight_curve`: the
     /// morphable's own curve, if any).
     fn shuttle_x_at(curve: Curve, flight_curve: Option<Curve>, at_ms: u64) -> f32 {
-        use crate::style::{Length, PositionStrategy};
+        use crate::style::PositionStrategy;
         use crate::ui::morph::MorphViewExt;
 
         let hero = |left: f32| {
@@ -740,8 +736,8 @@ mod tests {
                 .style(
                     Style::new()
                         .position(PositionStrategy::absolute().top(0.).left(left))
-                        .width(Size::Fixed(100))
-                        .height(Size::Fixed(50)),
+                        .width(Size::px(100.0))
+                        .height(Size::px(50.0)),
                 )
                 .morph("hero");
             match flight_curve {
@@ -750,11 +746,7 @@ mod tests {
             }
         };
         let page = |left: f32| {
-            column((hero(left),)).style(
-                Style::new()
-                    .width(Size::Fixed(800))
-                    .height(Size::Fixed(600)),
-            )
+            column((hero(left),)).style(Style::new().width(Size::px(800.0)).height(Size::px(600.0)))
         };
         let spec = PageTransition::fade().duration_ms(1000.0).curve(curve);
         let r1 = router(1, page(0.0)).transition(spec.clone());
@@ -771,10 +763,9 @@ mod tests {
         View::<()>::handle_event(&r2, &mut el, &(), Event::Tick { dt: 0.0 }, &mut ctx);
         let shuttle = el.active_morphs[0].shuttle_node.expect("shuttle");
         match shuttle.get_constraints(&ctx).unwrap().positioning {
-            PositionStrategy::Absolute {
-                left: Length::Px(x),
-                ..
-            } => x,
+            PositionStrategy::Absolute { left, .. } if left.as_px().is_some() => {
+                left.as_px().unwrap()
+            }
             other => panic!("shuttle not placed: {other:?}"),
         }
     }
@@ -832,8 +823,8 @@ mod tests {
                         .style(
                             Style::new()
                                 .position(PositionStrategy::absolute().top(top).left(0.))
-                                .width(Size::Fixed(100))
-                                .height(Size::Fixed(50))
+                                .width(Size::px(100.0))
+                                .height(Size::px(50.0))
                                 .bg_color(crate::rgb!(200, 0, 0)),
                         )
                         .morph(id);
@@ -843,11 +834,7 @@ mod tests {
                     }
                 })
                 .collect();
-            column(parts).style(
-                Style::new()
-                    .width(Size::Fixed(800))
-                    .height(Size::Fixed(600)),
-            )
+            column(parts).style(Style::new().width(Size::px(800.0)).height(Size::px(600.0)))
         };
         let spec = PageTransition::fade().duration_ms(1000.0);
         let r1 = router(1, page(0.0, false)).transition(spec.clone());
@@ -915,13 +902,13 @@ mod tests {
                     .style(
                         Style::new()
                             .position(PositionStrategy::absolute().top(0.).left(0.))
-                            .width(Size::Percent(1.))
-                            .height(Size::Percent(1.)),
+                            .width(Size::percent(1.))
+                            .height(Size::percent(1.)),
                     )
                     .morph("bg"),
                 text::<_, ()>(label),
             ))
-            .style(Style::new().width(Size::Fixed(320)).height(Size::Fixed(64)))
+            .style(Style::new().width(Size::px(320.0)).height(Size::px(64.0)))
         };
         let spec = PageTransition::fade().duration_ms(1000.0);
         let r1 = router(1, card("source row")).transition(spec.clone());
@@ -998,8 +985,8 @@ mod tests {
         let card = column((text::<_, ()>("Card Title"),))
             .style(
                 Style::new()
-                    .width(Size::Fixed(240))
-                    .height(Size::Fixed(160))
+                    .width(Size::px(240.0))
+                    .height(Size::px(160.0))
                     .bg_color(crate::rgb!(79, 70, 229))
                     .corner_radius(14.0)
                     .box_shadow(
@@ -1013,8 +1000,8 @@ mod tests {
         let hero = column((text::<_, ()>("Hero Title"),))
             .style(
                 Style::new()
-                    .width(Size::Fixed(760))
-                    .height(Size::Fixed(320))
+                    .width(Size::px(760.0))
+                    .height(Size::px(320.0))
                     .bg_color(crate::rgb!(67, 56, 202))
                     .corner_radius(26.0)
                     .box_shadow(
@@ -1027,15 +1014,15 @@ mod tests {
 
         let p1 = column((card,)).style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .bg_color(crate::rgb!(248, 250, 252)),
         );
 
         let p2 = column((hero,)).style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .bg_color(crate::rgb!(248, 250, 252)),
         );
 

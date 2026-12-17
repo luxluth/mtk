@@ -168,7 +168,7 @@ mod tests {
 
         let v = column((
             text::<_, ()>("First"),
-            text::<_, ()>("Second").style(Style::new().width(Size::Fixed(100))),
+            text::<_, ()>("Second").style(Style::new().width(Size::px(100.0))),
         ));
 
         let el = View::<()>::build(&v, &mut ctx);

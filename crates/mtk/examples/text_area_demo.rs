@@ -35,8 +35,8 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
         text_area()
             .style(
                 Style::new()
-                    .width(Size::Fixed(450))
-                    .height(Size::Fixed(200))
+                    .width(Size::px(450.0))
+                    .height(Size::px(200.0))
                     .padding(Edges::all(12.0))
                     .border(2.0, rgb!(100, 150, 255))
                     .corner_radius(8.0)
@@ -50,7 +50,7 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
             .adapt(AppState::bio, AppMsg::UpdateBio),
         text(format!("Live Output:\n{}", state.bio)).style(
             Style::new()
-                .width(Size::Fixed(450))
+                .width(Size::px(450.0))
                 .padding(Edges::all(12.0))
                 .bg_color(rgb!(240, 240, 240))
                 .corner_radius(8.0)
@@ -66,8 +66,8 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
             .gap(16.0)
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::Center)
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .bg_color(clr!(white)),
     )
 }

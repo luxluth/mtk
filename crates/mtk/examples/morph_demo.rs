@@ -119,8 +119,8 @@ fn render_gallery() -> impl View<AppState, Message = AppMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Fixed(240))
-                .height(Size::Fixed(160))
+                .width(Size::px(240.0))
+                .height(Size::px(160.0))
                 .padding(Edges::all(20.0))
                 .bg_color(item.color_card)
                 .corner_radius(14.0)
@@ -149,8 +149,8 @@ fn render_gallery() -> impl View<AppState, Message = AppMsg> + use<> {
 
     column((header, cards_row)).style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::Center)
             .gap(28.0)
@@ -185,7 +185,7 @@ fn render_details(idx: usize) -> impl View<AppState, Message = AppMsg> + use<> {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .justify_content(JustifyContent::SpaceBetween)
                 .align_items(AlignItems::Center),
         ),
@@ -208,12 +208,12 @@ fn render_details(idx: usize) -> impl View<AppState, Message = AppMsg> + use<> {
                     }),
             ),
         ))
-        .style(Style::new().width(Size::Percent(1.0)).gap(10.0)),
+        .style(Style::new().width(Size::percent(1.0)).gap(10.0)),
     ))
     .style(
         Style::new()
-            .width(Size::Fixed(760))
-            .height(Size::Fixed(320))
+            .width(Size::px(760.0))
+            .height(Size::px(320.0))
             .padding(Edges::all(28.0))
             .bg_color(item.color_hero)
             .corner_radius(26.0)
@@ -245,8 +245,8 @@ fn render_details(idx: usize) -> impl View<AppState, Message = AppMsg> + use<> {
 
     column((hero_banner, actions)).style(
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::Center)
             .gap(20.0)

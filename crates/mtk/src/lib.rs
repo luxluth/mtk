@@ -348,6 +348,25 @@ impl Context {
         self.viewport_size
     }
 
+    /// What viewport (`vw`, `vh`, `vmin`, `vmax`) and `rem` lengths refer
+    /// to: the current viewport and root font size.
+    pub fn units(&self) -> crate::style::UnitContext {
+        let (w, h) = self.viewport_size;
+        self.layout.units(w, h)
+    }
+
+    /// Sets the pixels in one `rem` (default 16). Lengths in `rem` follow at
+    /// the next layout.
+    pub fn set_root_font_size(&mut self, px: f32) {
+        if self.layout.root_font_size() != px {
+            self.layout.set_root_font_size(px);
+            if let Some(root) = self.layout.root {
+                self.layout.set_dirty(root);
+            }
+            self.request_frame();
+        }
+    }
+
     /// Activates the overlay layer and registers `node` as the root node of the overlay.
     pub fn show_overlay(&mut self, node: Node) {
         self.overlay_layer.state.visible = true;
@@ -956,12 +975,17 @@ impl Context {
                 continue;
             }
 
-            if let Some(constraints) = node.get_constraints(self) {
-                let is_scrollable_y = constraints.overflow == crate::Overflow::Scroll
-                    || constraints.overflow == crate::Overflow::Auto;
-                let is_scrollable_x = constraints.overflow == crate::Overflow::Scroll
-                    || constraints.overflow == crate::Overflow::Auto
-                    || constraints.overflow == crate::Overflow::Hidden;
+            // Borrowed, not cloned: this runs for every node after each layout.
+            if let Some((overflow, scroll)) = self
+                .layout
+                .get_constraints(node.0)
+                .map(|c| (c.overflow, c.scroll))
+            {
+                let is_scrollable_y =
+                    overflow == crate::Overflow::Scroll || overflow == crate::Overflow::Auto;
+                let is_scrollable_x = overflow == crate::Overflow::Scroll
+                    || overflow == crate::Overflow::Auto
+                    || overflow == crate::Overflow::Hidden;
 
                 if (is_scrollable_y || is_scrollable_x)
                     && let Some(computed) = node.get_computed(self)
@@ -972,8 +996,8 @@ impl Context {
                     let content_w = computed.content_w.max(computed.w);
                     let max_scroll_x = (content_w - computed.w).max(0.0);
 
-                    let mut new_y = constraints.scroll.y;
-                    let mut new_x = constraints.scroll.x;
+                    let mut new_y = scroll.y;
+                    let mut new_x = scroll.x;
 
                     if is_scrollable_y && new_y > max_scroll_y {
                         new_y = max_scroll_y;
@@ -982,9 +1006,7 @@ impl Context {
                         new_x = max_scroll_x;
                     }
 
-                    if (new_y - constraints.scroll.y).abs() > 0.001
-                        || (new_x - constraints.scroll.x).abs() > 0.001
-                    {
+                    if (new_y - scroll.y).abs() > 0.001 || (new_x - scroll.x).abs() > 0.001 {
                         node.update_constraints(self, |c| {
                             c.scroll.y = new_y;
                             c.scroll.x = new_x;

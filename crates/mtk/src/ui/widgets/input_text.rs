@@ -32,7 +32,7 @@ pub struct InputText {
 /// # #[derive(Clone, Debug)] enum AppMsg { UpdateUsername(String) }
 /// # fn _doc() -> impl View<AppState, Message = AppMsg> {
 /// adapt(
-///     input_text().placeholder("Search...").style(Style::new().width(Size::Fixed(300))),
+///     input_text().placeholder("Search...").style(Style::new().width(Size::px(300.0))),
 ///     AppState::username,
 ///     AppMsg::UpdateUsername,
 /// )
@@ -724,11 +724,8 @@ mod tests {
     #[test]
     fn test_input_text_vertical_alignment_preservation() {
         let mut ctx = Context::new();
-        let widget = input_text().style(
-            Style::new()
-                .height(Size::Fixed(40))
-                .padding(Edges::all(8.0)),
-        );
+        let widget =
+            input_text().style(Style::new().height(Size::px(40.0)).padding(Edges::all(8.0)));
 
         let mut element = widget.build(&mut ctx);
         assert_eq!(

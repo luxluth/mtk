@@ -23,17 +23,25 @@ use taffy::{
 };
 
 use super::engine::LayoutEngine;
+use super::length::{TAG_AUTO, TAG_FILL, TAG_FIT, TAG_PERCENT, TAG_PX};
 use super::sparse_set::{NodeId, SparseSet};
+use super::types::CalcProgram;
+use super::types::SizeKind;
 use super::types::{
     AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap, GridAutoFlow,
     GridPlacement, GridTrack, GridTrackMax, JustifyContent, LayoutMode, Length, LengthEdges,
-    Overflow, PositionStrategy, Size, TextMetrics, Vector2,
+    Overflow, PositionStrategy, Size, TextMetrics, UnitContext, Vector2,
 };
+use std::sync::Arc;
 
 /// Per-node taffy data, stored next to the engine's other components.
 #[derive(Default)]
 pub(crate) struct TaffyState {
     styles: SparseSet<taffy::Style>,
+    /// The calc programs each node's style points to (taffy holds them as
+    /// raw pointers): they live as long as the style, whatever happens to
+    /// the node's constraints in between.
+    calcs: SparseSet<Vec<Arc<CalcProgram>>>,
     layouts: SparseSet<Layout>,
     caches: SparseSet<Cache>,
     hoisted: SparseSet<Vec<taffy::NodeId>>,
@@ -43,8 +51,9 @@ pub(crate) struct TaffyState {
     child_ranges: SparseSet<(u32, u32)>,
     /// Nodes whose cache was cleared during the current layout.
     cleared: SparseSet<()>,
-    /// Viewport of the last layout, which the root's style depends on.
-    viewport: Option<(f32, f32)>,
+    /// Units of the last layout (viewport and root font size), which the
+    /// root's style and every viewport or `rem` length depend on.
+    units: Option<UnitContext>,
 }
 
 /// Clears the layout cache of `node` and its ancestors, stopping at the first
@@ -170,6 +179,11 @@ where
         self.style(node)
     }
 
+    #[inline(always)]
+    fn resolve_calc_value(&self, val: taffy::CalcHandle, basis: f32) -> f32 {
+        eval_calc(val, basis, self.engine.taffy.units.as_ref())
+    }
+
     fn set_unrounded_layout(&mut self, node: taffy::NodeId, layout: &Layout) {
         self.engine.taffy.layouts.insert(from_taffy(node), *layout);
     }
@@ -247,7 +261,7 @@ where
         let style_sets_height = engine
             .constraints
             .get(id)
-            .is_some_and(|c| matches!(c.height, Size::Fixed(_) | Size::Percent(_)));
+            .is_some_and(|c| c.height.is_definite());
 
         compute_leaf_layout(
             inputs,
@@ -351,48 +365,141 @@ where
     }
 }
 
-/// A length where `auto` has a meaning (margins, offsets, max sizes).
-fn length_auto(l: Length) -> taffy::LengthPercentageAuto {
-    match l {
-        Length::Px(px) => length(px),
-        Length::Percent(p) => percent(p),
-        Length::Auto => auto(),
-    }
+/// Evaluates a calc handle from a taffy style. Out of line and cold: taffy
+/// inlines its length resolution everywhere, and each site should carry a
+/// call, not the evaluator, since most layouts have no calc at all.
+#[cold]
+#[inline(never)]
+fn eval_calc(val: taffy::CalcHandle, basis: f32, units: Option<&UnitContext>) -> f32 {
+    // SAFETY: every calc handle in a style is the pointer of a program that
+    // `TaffyState::calcs` holds for as long as that style exists.
+    let program = unsafe { &*val.ptr().cast::<CalcProgram>() };
+    program.eval(basis, &units.copied().unwrap_or_default())
 }
 
-/// A length where `auto` counts as zero (padding, border, gaps).
-fn length_zero(l: Length) -> taffy::LengthPercentage {
-    match l {
-        Length::Px(px) => length(px),
-        Length::Percent(p) => percent(p),
-        Length::Auto => length(0.0),
-    }
+/// Builds taffy lengths for one node's style, against the layout's units.
+/// A calc goes to taffy as a pointer to its program, which `calcs` keeps
+/// alive for as long as the style lives (see `TaffyState::calcs`).
+struct StyleBuilder<'a> {
+    units: &'a UnitContext,
+    calcs: &'a mut Vec<Arc<CalcProgram>>,
 }
 
-/// A minimum size: `auto` counts as zero. An explicit minimum also turns off
-/// CSS's automatic minimum size, which the engine does not have.
-fn min_length(l: Length) -> taffy::LengthPercentageAuto {
-    match l {
-        Length::Auto => length(0.0),
-        l => length_auto(l),
-    }
+/// A rare length as taffy takes it: viewport and `rem` units are pixels by now.
+enum TaffyLength {
+    Px(f32),
+    Calc(taffy::CalcHandle),
 }
 
-fn edges(e: LengthEdges) -> taffy::Rect<taffy::LengthPercentage> {
-    taffy::Rect {
-        left: length_zero(e.left),
-        right: length_zero(e.right),
-        top: length_zero(e.top),
-        bottom: length_zero(e.bottom),
+impl StyleBuilder<'_> {
+    /// The rare lengths: a calc, or a viewport or `rem` length. Out of line,
+    /// so that the per-length fast paths below stay small.
+    #[cold]
+    #[inline(never)]
+    fn slow_length(&mut self, l: &Length) -> TaffyLength {
+        match l.calc() {
+            Some(calc) => {
+                let program = calc.program();
+                self.calcs.push(program.clone());
+                TaffyLength::Calc(taffy::CalcHandle::from_ptr(Arc::as_ptr(program).cast()))
+            }
+            None => TaffyLength::Px(l.resolve(f32::NAN, self.units)),
+        }
     }
-}
 
-fn edges_auto(e: LengthEdges) -> taffy::Rect<taffy::LengthPercentageAuto> {
-    taffy::Rect {
-        left: length_auto(e.left),
-        right: length_auto(e.right),
-        top: length_auto(e.top),
-        bottom: length_auto(e.bottom),
+    // Each converter below dispatches once, on the tag: they run for every
+    // length of every node.
+
+    /// A length where `auto` has a meaning (margins, offsets, max sizes).
+    #[inline(always)]
+    fn length_auto(&mut self, l: &Length) -> taffy::LengthPercentageAuto {
+        match l.tag() {
+            TAG_PX => length(l.value()),
+            TAG_PERCENT => percent(l.value()),
+            TAG_AUTO => auto(),
+            _ => match self.slow_length(l) {
+                TaffyLength::Px(px) => length(px),
+                TaffyLength::Calc(h) => taffy::LengthPercentageAuto::calc(h),
+            },
+        }
+    }
+
+    /// A length where `auto` counts as zero (padding, border, gaps).
+    #[inline(always)]
+    fn length_zero(&mut self, l: &Length) -> taffy::LengthPercentage {
+        match l.tag() {
+            TAG_PX => length(l.value()),
+            TAG_PERCENT => percent(l.value()),
+            TAG_AUTO => length(0.0),
+            _ => match self.slow_length(l) {
+                TaffyLength::Px(px) => length(px),
+                TaffyLength::Calc(h) => taffy::LengthPercentage::calc(h),
+            },
+        }
+    }
+
+    /// A width, height or flex basis.
+    #[inline(always)]
+    fn dimension(&mut self, l: &Length) -> taffy::Dimension {
+        match l.tag() {
+            TAG_PX => length(l.value()),
+            TAG_PERCENT => percent(l.value()),
+            TAG_AUTO => auto(),
+            _ => match self.slow_length(l) {
+                TaffyLength::Px(px) => length(px),
+                TaffyLength::Calc(h) => taffy::Dimension::calc(h),
+            },
+        }
+    }
+
+    /// A width or height. The root's percentages refer to the viewport.
+    #[inline(always)]
+    fn size(
+        &mut self,
+        size: &Size,
+        viewport: f32,
+        is_root: bool,
+        is_abs: bool,
+    ) -> taffy::Dimension {
+        let l = size.raw();
+        match l.tag() {
+            TAG_FIT | TAG_AUTO => auto(),
+            TAG_FILL if is_root => length(viewport),
+            TAG_FILL if is_abs => percent(1.0),
+            TAG_FILL => auto(),
+            _ if is_root => length(l.resolve(viewport, self.units)),
+            _ => self.dimension(l),
+        }
+    }
+
+    /// A minimum size: `auto` counts as zero. An explicit minimum also turns
+    /// off CSS's automatic minimum size, which the engine does not have.
+    #[inline(always)]
+    fn min_length(&mut self, l: &Length) -> taffy::LengthPercentageAuto {
+        match l.tag() {
+            TAG_AUTO => length(0.0),
+            _ => self.length_auto(l),
+        }
+    }
+
+    #[inline(always)]
+    fn edges(&mut self, e: &LengthEdges) -> taffy::Rect<taffy::LengthPercentage> {
+        taffy::Rect {
+            left: self.length_zero(&e.left),
+            right: self.length_zero(&e.right),
+            top: self.length_zero(&e.top),
+            bottom: self.length_zero(&e.bottom),
+        }
+    }
+
+    #[inline(always)]
+    fn edges_auto(&mut self, e: &LengthEdges) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        taffy::Rect {
+            left: self.length_auto(&e.left),
+            right: self.length_auto(&e.right),
+            top: self.length_auto(&e.top),
+            bottom: self.length_auto(&e.bottom),
+        }
     }
 }
 
@@ -476,23 +583,32 @@ fn placement(p: GridPlacement) -> taffy::Line<taffy::GridPlacement> {
 /// `Fill` depends on the parent: along a flex container's main axis it grows
 /// from a zero basis, across it (and in a grid area) it stretches, and on the
 /// root it takes the viewport size.
-fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taffy::Style {
-    let default_cons = Constraints::default();
-    let cons = engine.constraints.get(node).unwrap_or(&default_cons);
+/// The calc programs the style points to are pushed to `calcs`, which must
+/// keep them alive for as long as the style lives.
+fn build_style(
+    engine: &LayoutEngine,
+    node: NodeId,
+    units: &UnitContext,
+    calcs: &mut Vec<Arc<CalcProgram>>,
+) -> taffy::Style {
+    // Built only for a node without constraints: dropping one is not free.
+    let default_cons;
+    let cons = match engine.constraints.get(node) {
+        Some(c) => c,
+        None => {
+            default_cons = Constraints::default();
+            &default_cons
+        }
+    };
     let parent_cons = engine.parent(node).and_then(|p| engine.constraints.get(p));
     let is_root = engine.root == Some(node);
     let is_abs = matches!(cons.positioning, PositionStrategy::Absolute { .. });
     let flex = cons.layout_mode == LayoutMode::Flex;
 
-    let dimension = |size: Size, viewport: f32| -> taffy::Dimension {
-        match size {
-            Size::Fixed(px) => length(px as f32),
-            Size::Percent(p) if is_root => length(viewport * p),
-            Size::Percent(p) => percent(p),
-            Size::Fill if is_root => length(viewport),
-            Size::Fill if is_abs => percent(1.0),
-            Size::Fill | Size::Fit => auto(),
-        }
+    let mut b = StyleBuilder { units, calcs };
+    let size = taffy::Size {
+        width: b.size(&cons.width, units.viewport_width, is_root, is_abs),
+        height: b.size(&cons.height, units.viewport_height, is_root, is_abs),
     };
 
     let overflow = match cons.overflow {
@@ -520,27 +636,24 @@ fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taf
         } else {
             Position::Relative
         },
-        size: taffy::Size {
-            width: dimension(cons.width, viewport.0),
-            height: dimension(cons.height, viewport.1),
-        },
+        size,
         // An explicit minimum (0 by default) turns off CSS's automatic minimum
         // size, which the built-in engine does not have.
         min_size: taffy::Size {
-            width: min_length(cons.min_width),
-            height: min_length(cons.min_height),
+            width: b.min_length(&cons.min_width),
+            height: b.min_length(&cons.min_height),
         },
         max_size: taffy::Size {
-            width: length_auto(cons.max_width),
-            height: length_auto(cons.max_height),
+            width: b.length_auto(&cons.max_width),
+            height: b.length_auto(&cons.max_height),
         },
         aspect_ratio: (cons.aspect_ratio > 0.0).then_some(cons.aspect_ratio),
-        padding: edges(cons.padding),
-        border: edges(cons.border),
-        margin: edges_auto(cons.margin),
+        padding: b.edges(&cons.padding),
+        border: b.edges(&cons.border),
+        margin: b.edges_auto(&cons.margin),
         gap: taffy::Size {
-            width: length_zero(cons.column_gap),
-            height: length_zero(cons.row_gap),
+            width: b.length_zero(&cons.column_gap),
+            height: b.length_zero(&cons.row_gap),
         },
         flex_direction: match cons.flex_direction {
             FlexDirection::Row => taffy::FlexDirection::Row,
@@ -564,10 +677,9 @@ fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taf
         },
         flex_grow: cons.flex_grow,
         flex_shrink: cons.flex_shrink,
-        flex_basis: match cons.flex_basis {
-            Size::Fixed(px) => length(px as f32),
-            Size::Percent(p) => percent(p),
-            Size::Fill | Size::Fit => auto(),
+        flex_basis: match cons.flex_basis.length() {
+            Some(l) => b.dimension(l),
+            None => auto(),
         },
         ..Default::default()
     };
@@ -577,13 +689,13 @@ fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taf
         left,
         bottom,
         right,
-    } = cons.positioning
+    } = &cons.positioning
     {
         style.inset = taffy::Rect {
-            left: length_auto(left),
-            right: length_auto(right),
-            top: length_auto(top),
-            bottom: length_auto(bottom),
+            left: b.length_auto(left),
+            right: b.length_auto(right),
+            top: b.length_auto(top),
+            bottom: b.length_auto(bottom),
         };
     }
 
@@ -600,11 +712,11 @@ fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taf
             LayoutMode::Flex => {
                 let parent_row = is_row(parent.flex_direction);
                 let (main, cross) = if parent_row {
-                    (cons.width, cons.height)
+                    (&cons.width, &cons.height)
                 } else {
-                    (cons.height, cons.width)
+                    (&cons.height, &cons.width)
                 };
-                if main == Size::Fill {
+                if *main == Size::Fill {
                     if cons.flex_grow <= 0.0 {
                         style.flex_grow = 1.0;
                     }
@@ -612,7 +724,7 @@ fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taf
                         style.flex_basis = length(0.0);
                     }
                 }
-                if cross == Size::Fill {
+                if *cross == Size::Fill {
                     style.align_self = Some(taffy::AlignSelf::STRETCH);
                 }
             }
@@ -654,6 +766,13 @@ fn build_style(engine: &LayoutEngine, node: NodeId, viewport: (f32, f32)) -> taf
     style
 }
 
+impl TaffyState {
+    /// Whether the last layout used other units: every style must be rebuilt.
+    pub(crate) fn units_changed(&self, units: &UnitContext) -> bool {
+        self.units.as_ref() != Some(units)
+    }
+}
+
 impl LayoutEngine {
     /// Replaces the built-in sizing and positioning passes: lays the tree out
     /// with taffy and writes each node's `Computed` position and size.
@@ -666,7 +785,7 @@ impl LayoutEngine {
     /// `tree_changed` says whether nodes were added, moved or removed.
     pub(crate) fn taffy_layout<F>(
         &mut self,
-        viewport: (f32, f32),
+        units: UnitContext,
         changed: usize,
         tree_changed: bool,
         measure_text: &mut F,
@@ -676,7 +795,7 @@ impl LayoutEngine {
         let Some(root) = self.root else {
             return;
         };
-        let (viewport_width, viewport_height) = viewport;
+        let (viewport_width, viewport_height) = (units.viewport_width, units.viewport_height);
         let mut state = std::mem::take(&mut self.taffy);
 
         // The flat child list only changes with the tree.
@@ -696,18 +815,32 @@ impl LayoutEngine {
         }
 
         // Styles: a node's style depends on its own constraints and its parent's
-        // (for `Fill`), and the root's on the viewport. A node whose style
+        // (for `Fill`), and on the units (viewport and root font size). A node whose style
         // changes needs its cache cleared, along with its ancestors'.
         state.cleared.clear();
-        let restyle = |engine: &LayoutEngine, state: &mut TaffyState, node: NodeId| {
-            let style = build_style(engine, node, viewport);
+        // One buffer for every node's calc programs: most nodes have none.
+        let mut calcs = Vec::new();
+        let mut restyle = |engine: &LayoutEngine, state: &mut TaffyState, node: NodeId| {
+            calcs.clear();
+            let style = build_style(engine, node, &units, &mut calcs);
             if state.styles.get(node) != Some(&style) {
                 state.styles.insert(node, style);
+                // Keep the entry absent for a node without calcs.
+                if !calcs.is_empty() {
+                    state.calcs.insert(node, calcs.clone());
+                } else if state.calcs.has(node) {
+                    state.calcs.remove(node);
+                }
                 clear_up(engine, state, node);
             }
         };
-        if tree_changed || state.viewport != Some(viewport) {
-            for i in 0..self.layout_order.len() {
+        if tree_changed || state.units != Some(units) {
+            // Every node gets a style and a cache: room for all of them at
+            // once, rather than regrowing (and copying) along the way.
+            let count = self.layout_order.len();
+            state.styles.reserve_total(count);
+            state.caches.reserve_total(count);
+            for i in 0..count {
                 let node = self.layout_order[i];
                 if !state.caches.has(node) {
                     state.caches.insert(node, Cache::new());
@@ -725,7 +858,7 @@ impl LayoutEngine {
                 }
             }
         }
-        state.viewport = Some(viewport);
+        state.units = Some(units);
 
         // A node marked dirty may have changed in ways its style does not show
         // (its text, for one): clear it and its ancestors too. Its descendants
@@ -736,14 +869,14 @@ impl LayoutEngine {
         self.taffy = state;
 
         // A `Fit` root is sized to its content, so it gets no width or height to fill.
-        let root_cons = self.constraints.get(root).copied().unwrap_or_default();
-        let available = |size: Size, viewport: f32| match size {
-            Size::Fit => AvailableSpace::MaxContent,
+        let root_cons = self.constraints.get(root);
+        let available = |size: Option<&Size>, viewport: f32| match size.map(Size::kind) {
+            Some(SizeKind::Fit) | None => AvailableSpace::MaxContent,
             _ => AvailableSpace::Definite(viewport),
         };
         let available = taffy::Size {
-            width: available(root_cons.width, viewport_width),
-            height: available(root_cons.height, viewport_height),
+            width: available(root_cons.map(|c| &c.width), viewport_width),
+            height: available(root_cons.map(|c| &c.height), viewport_height),
         };
         let mut view = TaffyView {
             engine: self,

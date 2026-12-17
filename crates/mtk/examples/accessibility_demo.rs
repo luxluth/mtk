@@ -230,7 +230,7 @@ fn app(state: &A11yDemoState) -> impl View<A11yDemoState, Message = A11yDemoMsg>
             slider(state.volume, 0.0, 100.0)
                 .step(5.0)
                 .on_change(A11yDemoMsg::SetVolume)
-                .style(Style::new().width(Size::Fixed(320))),
+                .style(Style::new().width(Size::px(320.0))),
         ))
         .style(Style::new().gap(6.0)),
         divider(),
@@ -272,7 +272,7 @@ fn app(state: &A11yDemoState) -> impl View<A11yDemoState, Message = A11yDemoMsg>
                         },
                         ..Default::default()
                     })
-                    .width(Size::Fixed(320)),
+                    .width(Size::px(320.0)),
             ),
             A11yDemoState::user_name,
             A11yDemoMsg::UpdateUserName,
@@ -319,8 +319,8 @@ fn app(state: &A11yDemoState) -> impl View<A11yDemoState, Message = A11yDemoMsg>
     ))
     .style(
         Style::new()
-            .width(Size::Percent(100.0))
-            .height(Size::Percent(100.0))
+            .width(Size::percent(100.0))
+            .height(Size::percent(100.0))
             .bg_color(bg_color)
             .padding(Edges::all(24.0))
             .gap(16.0),

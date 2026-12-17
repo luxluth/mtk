@@ -446,7 +446,7 @@ fn main() {
                             ))
                             .style(
                                 Style::new()
-                                    .width(Size::Fixed(175))
+                                    .width(Size::px(175.0))
                                     .padding(Edges::all(12.0))
                                     .gap(6.0)
                                     .corner_radius(10.0)
@@ -484,14 +484,14 @@ fn main() {
                         .style(
                             Style::new()
                                 .width(Size::Fill)
-                                .height(Size::Fixed(165))
+                                .height(Size::px(165.0))
                                 .corner_radius(10.0)
                                 .bg_color(rgb!(248, 250, 252))
                                 .border(1.0, rgb!(226, 232, 240))
                                 .padding(Edges::all(8.0)),
                         ),
                     ))
-                    .style(card_panel(Style::new()).width(Size::Percent(0.5)).gap(12.0)),
+                    .style(card_panel(Style::new()).width(Size::percent(0.5)).gap(12.0)),
 
                     // CARD 2: Rotary Synthesizer Dial
                     column((
@@ -538,8 +538,8 @@ fn main() {
                             ))
                             .style(
                                 Style::new()
-                                    .width(Size::Fixed(90))
-                                    .height(Size::Fixed(90))
+                                    .width(Size::px(90.0))
+                                    .height(Size::px(90.0))
                                     .corner_radius(45.0)
                                     .align_items(AlignItems::Center)
                                     .justify_content(JustifyContent::Center)
@@ -605,7 +605,7 @@ fn main() {
                         .style(
                             Style::new()
                                 .width(Size::Fill)
-                                .height(Size::Fixed(165))
+                                .height(Size::px(165.0))
                                 .corner_radius(10.0)
                                 .bg_color(rgb!(248, 250, 252))
                                 .border(1.0, rgb!(226, 232, 240))
@@ -614,7 +614,7 @@ fn main() {
                                 .align_items(AlignItems::Center),
                         ),
                     ))
-                    .style(card_panel(Style::new()).width(Size::Percent(0.5)).gap(12.0)),
+                    .style(card_panel(Style::new()).width(Size::percent(0.5)).gap(12.0)),
                 ))
                 .style(
                     Style::new()
@@ -661,8 +661,8 @@ fn main() {
                             ))
                             .style(
                                 Style::new()
-                                    .width(Size::Fixed(PUCK_SIZE as u32))
-                                    .height(Size::Fixed(PUCK_SIZE as u32))
+                                    .width(Size::px(PUCK_SIZE))
+                                    .height(Size::px(PUCK_SIZE))
                                     .corner_radius(PUCK_SIZE / 2.0)
                                     .align_items(AlignItems::Center)
                                     .justify_content(JustifyContent::Center)
@@ -711,14 +711,14 @@ fn main() {
                         .style(
                             Style::new()
                                 .width(Size::Fill)
-                                .height(Size::Fixed(165))
+                                .height(Size::px(165.0))
                                 .corner_radius(10.0)
                                 .bg_color(rgb!(248, 250, 252))
                                 .border(1.0, rgb!(226, 232, 240))
                                 .padding(Edges::all(8.0)),
                         ),
                     ))
-                    .style(card_panel(Style::new()).width(Size::Percent(0.5)).gap(12.0)),
+                    .style(card_panel(Style::new()).width(Size::percent(0.5)).gap(12.0)),
 
                     // CARD 4: Keyboard Command Deck (Now Focusable!)
                     column((
@@ -784,7 +784,7 @@ fn main() {
                         .style(
                             Style::new()
                                 .width(Size::Fill)
-                                .height(Size::Fixed(165))
+                                .height(Size::px(165.0))
                                 .corner_radius(10.0)
                                 .bg_color(rgb!(248, 250, 252))
                                 .border(1.0, rgb!(226, 232, 240))
@@ -796,7 +796,7 @@ fn main() {
                     .focusable()
                     .style(
                         card_panel(Style::new())
-                            .width(Size::Percent(0.5))
+                            .width(Size::percent(0.5))
                             .gap(12.0)
                             .on_focus(|s| {
                                 s.border_color(rgb!(59, 130, 246))

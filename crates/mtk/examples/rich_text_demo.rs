@@ -158,7 +158,7 @@ fn calculate_area(radius: f64) -> f64 {
                     )),))
                     .style(
                         Style::new()
-                            .width(Size::Percent(1.0))
+                            .width(Size::percent(1.0))
                             .bg_color(rgb!(30, 41, 59))
                             .padding(Edges::all(10.0))
                             .corner_radius_top(8.0)
@@ -179,14 +179,14 @@ fn calculate_area(radius: f64) -> f64 {
                         .on_span_click(|token, geom| Some(DemoMsg::TokenClicked(token, geom)))
                         .style(
                             Style::new()
-                                .width(Size::Percent(1.0))
+                                .width(Size::percent(1.0))
                                 .padding(Edges::all(16.0))
                                 .corner_radius_bottom(8.0),
                         ),
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Fixed(500))
+                        .width(Size::px(500.0))
                         .bg_color(rgb!(15, 23, 42))
                         .corner_radius(8.0)
                         .border(1.0, rgb!(51, 65, 85))
@@ -213,7 +213,7 @@ fn calculate_area(radius: f64) -> f64 {
                 ),))
                 .style(
                     Style::new()
-                        .width(Size::Fixed(500))
+                        .width(Size::px(500.0))
                         .height(Size::Fit)
                         .bg_color(if state.hovered_token.is_some() {
                             rgb!(239, 246, 255)
@@ -228,8 +228,8 @@ fn calculate_area(radius: f64) -> f64 {
             .style(Style::new().align_items(AlignItems::Center).gap(16.0)),))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
-                    .height(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
+                    .height(Size::percent(1.0))
                     .bg_color(clr!(white))
                     .align_items(AlignItems::Center)
                     .justify_content(JustifyContent::Center),

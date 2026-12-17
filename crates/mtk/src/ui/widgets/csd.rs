@@ -217,15 +217,15 @@ impl<Msg: Clone> ActionButtons<Msg> {
             .fit(ObjectFit::Contain)
             .style(
                 Style::new()
-                    .width(Size::Fixed(self.icon_size as u32))
-                    .height(Size::Fixed(self.icon_size as u32)),
+                    .width(Size::px(self.icon_size))
+                    .height(Size::px(self.icon_size)),
             );
 
         let radius = self.circle_size * 0.5;
 
         let btn_style = Style::new()
-            .width(Size::Fixed(self.circle_size as u32))
-            .height(Size::Fixed(self.circle_size as u32))
+            .width(Size::px(self.circle_size))
+            .height(Size::px(self.circle_size))
             .corner_radius(radius)
             .justify_content(JustifyContent::Center)
             .align_items(AlignItems::Center)
@@ -270,7 +270,7 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
             .flex_direction(FlexDirection::Row)
             .align_items(AlignItems::Center)
             .gap(self.gap)
-            .height(Size::Fixed(self.circle_size as u32))
+            .height(Size::px(self.circle_size))
             .apply_to_node(ctx, container_node);
 
         let is_maximized = ctx.is_window_maximized();
@@ -587,8 +587,8 @@ impl<V> CsdFrame<V> {
         };
 
         let base_style = Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .corner_radius_precise(radius)
             .border_edges(border_edges, border_color)
             .bg_color(rgb!(15, 23, 42))
@@ -662,8 +662,8 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
         };
 
         Style::new()
-            .width(Size::Percent(1.0))
-            .height(Size::Percent(1.0))
+            .width(Size::percent(1.0))
+            .height(Size::percent(1.0))
             .padding(root_padding)
             .apply_to_node(ctx, root_node);
 
@@ -703,8 +703,8 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
             };
 
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .padding(root_padding)
                 .apply_to_node(ctx, element.root_node);
 

@@ -338,26 +338,48 @@ impl Animatable for Edges {
     }
 }
 
-/// Two lengths of the same kind blend; pixels and percentages (or `Auto`)
-/// can't, so they switch halfway through.
+/// Lengths blend in any units: in the same unit directly, otherwise through
+/// a `calc()` (as CSS does): `10px` to `50%` passes through
+/// `calc(10px * 0.5 + 50% * 0.5)`. `Auto` can't blend, so it switches
+/// halfway through.
 impl Animatable for Length {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
-        let t_f = t as f32;
-        match (*start, *end) {
-            (Length::Px(a), Length::Px(b)) => Length::Px(a + (b - a) * t_f),
-            (Length::Percent(a), Length::Percent(b)) => Length::Percent(a + (b - a) * t_f),
-            _ if t >= 0.5 => *end,
-            _ => *start,
+        if t <= 0.0 {
+            return start.clone();
         }
+        if t >= 1.0 {
+            return end.clone();
+        }
+        if let Some((a, b, unit)) = same_unit(start, end) {
+            return unit(a + (b - a) * t as f32);
+        }
+        if start.is_auto() || end.is_auto() {
+            return if t >= 0.5 { end.clone() } else { start.clone() };
+        }
+        let t = t as f32;
+        (start.clone() * (1.0 - t) + end.clone() * t).into()
     }
     fn is_finished(&self, target: &Self) -> bool {
-        match (*self, *target) {
-            (Length::Px(a), Length::Px(b)) | (Length::Percent(a), Length::Percent(b)) => {
-                (a - b).abs() < 1e-4
-            }
-            (a, b) => a == b,
+        match same_unit(self, target) {
+            Some((a, b, _)) => (a - b).abs() < 1e-4,
+            None => self == target,
         }
     }
+}
+
+/// The values of two lengths in the same single unit, and that unit.
+fn same_unit(a: &Length, b: &Length) -> Option<(f32, f32, fn(f32) -> Length)> {
+    use crate::style::LengthKind as K;
+    Some(match (a.kind(), b.kind()) {
+        (K::Px(a), K::Px(b)) => (a, b, Length::Px),
+        (K::Percent(a), K::Percent(b)) => (a, b, Length::Percent),
+        (K::Vw(a), K::Vw(b)) => (a, b, Length::Vw),
+        (K::Vh(a), K::Vh(b)) => (a, b, Length::Vh),
+        (K::Vmin(a), K::Vmin(b)) => (a, b, Length::Vmin),
+        (K::Vmax(a), K::Vmax(b)) => (a, b, Length::Vmax),
+        (K::Rem(a), K::Rem(b)) => (a, b, Length::Rem),
+        _ => return None,
+    })
 }
 
 impl Animatable for LengthEdges {
@@ -422,12 +444,9 @@ impl Animatable for BoxShadow {
 impl Animatable for Size {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
         let t_f = t as f32;
-        match (start, end) {
-            (Size::Fixed(s), Size::Fixed(e)) => {
-                Size::Fixed((*s as f32 + (*e as f32 - *s as f32) * t_f).round() as u32)
-            }
-            (Size::Percent(s), Size::Percent(e)) => Size::Percent(*s + (*e - *s) * t_f),
-            (_, end) => *end,
+        match (start.length(), end.length()) {
+            (Some(s), Some(e)) => Size::Length(Length::interpolate(s, e, t_f as f64)),
+            _ => end.clone(),
         }
     }
     fn is_finished(&self, target: &Self) -> bool {
@@ -839,7 +858,7 @@ mod tests {
             .opacity(0.0);
 
         let mid = Style::interpolate(&start, &end, 0.5);
-        assert!((mid.base_constraints.padding.top.px() - 15.0).abs() < 1e-3);
+        assert_eq!(mid.base_constraints.padding.top, Length::Px(15.0));
         assert!((mid.base_effects.transform.scale[0] - 1.5).abs() < 1e-3);
         assert!((mid.base_effects.opacity - 0.5).abs() < 1e-3);
     }

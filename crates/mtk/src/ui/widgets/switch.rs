@@ -259,8 +259,8 @@ where
 
         Style::new()
             .flex_direction(FlexDirection::Row)
-            .width(Size::Fixed(44))
-            .height(Size::Fixed(24))
+            .width(Size::px(44.0))
+            .height(Size::px(24.0))
             .corner_radius(12.0)
             .background(track_bg)
             .padding(Edges::symmetric(2.0, 2.0))
@@ -273,8 +273,8 @@ where
         });
 
         Style::new()
-            .width(Size::Fixed(20))
-            .height(Size::Fixed(20))
+            .width(Size::px(20.0))
+            .height(Size::px(20.0))
             .corner_radius(10.0)
             .bg_color(self.style.knob_color)
             .box_shadow(

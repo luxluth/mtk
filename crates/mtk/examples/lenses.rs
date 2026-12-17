@@ -107,8 +107,8 @@ fn main() {
         ))
         .style(
             Style::new()
-                .width(Size::Percent(1.0))
-                .height(Size::Percent(1.0))
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
                 .justify_content(JustifyContent::Center)
                 .align_items(AlignItems::Center)
                 .gap(20.0)

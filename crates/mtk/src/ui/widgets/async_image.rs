@@ -82,18 +82,13 @@ impl<Msg> AsyncImage<Msg> {
 
         // 2. Check explicit style constraints on node
         if let Some(cons) = node.get_constraints(ctx) {
-            let w = match cons.width {
-                crate::style::Size::Fixed(v) if v > 0 => {
-                    Some(((v as f32) * scale).ceil().max(1.0) as u32)
-                }
-                _ => None,
+            let px = |size: &crate::style::Size| {
+                size.length()
+                    .and_then(crate::style::Length::as_px)
+                    .filter(|v| *v > 0.0)
+                    .map(|v| (v * scale).ceil().max(1.0) as u32)
             };
-            let h = match cons.height {
-                crate::style::Size::Fixed(v) if v > 0 => {
-                    Some(((v as f32) * scale).ceil().max(1.0) as u32)
-                }
-                _ => None,
-            };
+            let (w, h) = (px(&cons.width), px(&cons.height));
             match (w, h) {
                 (Some(tw), Some(th)) => return Some((tw, th)),
                 (Some(tw), None) => return Some((tw, tw)),

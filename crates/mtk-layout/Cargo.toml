@@ -9,7 +9,7 @@ repository.workspace = true
 categories.workspace = true
 
 [dependencies]
-taffy = { version = "0.16.1", default-features = false, features = ["std", "flexbox", "grid", "content_size"] }
+taffy = { version = "0.16.1", default-features = false, features = ["std", "flexbox", "grid", "content_size", "calc"] }
 
 
 [lints]

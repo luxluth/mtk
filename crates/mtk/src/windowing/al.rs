@@ -2393,21 +2393,21 @@ mod tests {
             |_state: &i32| {
                 column((
                     column((
-                        text("Item 1").style(Style::new().height(Size::Fixed(200))),
-                        text("Item 2").style(Style::new().height(Size::Fixed(200))),
+                        text("Item 1").style(Style::new().height(Size::px(200.0))),
+                        text("Item 2").style(Style::new().height(Size::px(200.0))),
                     ))
                     .style(
                         Style::new()
-                            .width(Size::Fixed(300))
-                            .height(Size::Fixed(100))
+                            .width(Size::px(300.0))
+                            .height(Size::px(100.0))
                             .overflow(Overflow::Scroll),
                     ),
-                    text("Below").style(Style::new().height(Size::Fixed(900))),
+                    text("Below").style(Style::new().height(Size::px(900.0))),
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Fixed(400))
-                        .height(Size::Fixed(400))
+                        .width(Size::px(400.0))
+                        .height(Size::px(400.0))
                         .overflow(Overflow::Scroll),
                 )
             },
@@ -2479,21 +2479,21 @@ mod tests {
                 column((
                     // Inner container with Overflow::Scroll (like virtual_list or scroll_view)
                     column((
-                        text("Item 1").style(Style::new().height(Size::Fixed(200))),
-                        text("Item 2").style(Style::new().height(Size::Fixed(200))),
-                        text("Item 3").style(Style::new().height(Size::Fixed(200))),
+                        text("Item 1").style(Style::new().height(Size::px(200.0))),
+                        text("Item 2").style(Style::new().height(Size::px(200.0))),
+                        text("Item 3").style(Style::new().height(Size::px(200.0))),
                     ))
                     .style(
                         Style::new()
-                            .width(Size::Fixed(300))
-                            .height(Size::Fixed(100))
+                            .width(Size::px(300.0))
+                            .height(Size::px(100.0))
                             .overflow(Overflow::Scroll),
                     ),
                 ))
                 .style(
                     Style::new()
-                        .width(Size::Fixed(400))
-                        .height(Size::Fixed(400))
+                        .width(Size::px(400.0))
+                        .height(Size::px(400.0))
                         .overflow(Overflow::Hidden),
                 )
             },
@@ -2703,14 +2703,14 @@ mod tests {
                     ))
                     .style(
                         crate::style::Style::new()
-                            .width(crate::style::Size::Fixed(200))
-                            .height(crate::style::Size::Fixed(600)),
+                            .width(crate::style::Size::px(200.0))
+                            .height(crate::style::Size::px(600.0)),
                     ),
                 )
                 .style(
                     crate::style::Style::new()
-                        .width(crate::style::Size::Fixed(200))
-                        .height(crate::style::Size::Fixed(100)),
+                        .width(crate::style::Size::px(200.0))
+                        .height(crate::style::Size::px(100.0)),
                 )
                 .on_scroll(|_state, ctx| {
                     Some(Msg::Scrolled(ScrollInfo {

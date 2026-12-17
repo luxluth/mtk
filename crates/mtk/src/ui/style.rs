@@ -11,7 +11,7 @@ use crate::style::{PositionStrategy, StyleFlags};
 use crate::ui::event::EventResult;
 use crate::ui::{Event, View};
 use crate::{
-    Context, Node, Overflow, ScrollbarVisibility, Size, Style, TextRenderInfo, TextStyle,
+    Context, Node, Overflow, ScrollbarVisibility, Style, TextRenderInfo, TextStyle,
     TransitionProperty,
 };
 
@@ -121,13 +121,8 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
             let overflow = c.overflow;
             let scroll = c.scroll;
             let flex_dir = self.style.flex_direction.unwrap_or(c.flex_direction);
-            let is_both_fixed = matches!(
-                self.style.base_constraints.width,
-                Size::Fixed(_) | Size::Percent(_)
-            ) && matches!(
-                self.style.base_constraints.height,
-                Size::Fixed(_) | Size::Percent(_)
-            );
+            let is_both_fixed = self.style.base_constraints.width.length().is_some()
+                && self.style.base_constraints.height.length().is_some();
             let aspect_ratio = if self.style.base_constraints.aspect_ratio > 0.0 {
                 self.style.base_constraints.aspect_ratio
             } else if is_both_fixed {
@@ -135,7 +130,7 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
             } else {
                 c.aspect_ratio
             };
-            *c = self.style.base_constraints;
+            *c = self.style.base_constraints.clone();
             c.flex_direction = flex_dir;
             c.aspect_ratio = aspect_ratio;
 
@@ -426,16 +421,11 @@ impl<V> StyledView<V> {
             let overflow = c.overflow;
             let scroll = c.scroll;
             let flex_dir = active_style.flex_direction.unwrap_or(c.flex_direction);
-            let positioning = c.positioning;
+            let positioning = c.positioning.clone();
             let unclipped = c.unclipped;
             let z_index = c.z_index;
-            let is_both_fixed = matches!(
-                active_style.base_constraints.width,
-                Size::Fixed(_) | Size::Percent(_)
-            ) && matches!(
-                active_style.base_constraints.height,
-                Size::Fixed(_) | Size::Percent(_)
-            );
+            let is_both_fixed = active_style.base_constraints.width.length().is_some()
+                && active_style.base_constraints.height.length().is_some();
             let aspect_ratio = if active_style.base_constraints.aspect_ratio > 0.0 {
                 active_style.base_constraints.aspect_ratio
             } else if is_both_fixed {
@@ -443,7 +433,7 @@ impl<V> StyledView<V> {
             } else {
                 c.aspect_ratio
             };
-            *c = active_style.base_constraints;
+            *c = active_style.base_constraints.clone();
             c.flex_direction = flex_dir;
             c.aspect_ratio = aspect_ratio;
 
@@ -606,10 +596,10 @@ impl<V> KeyframedView<V> {
             let overflow = c.overflow;
             let scroll = c.scroll;
             let flex_dir = style.flex_direction.unwrap_or(c.flex_direction);
-            let positioning = c.positioning;
+            let positioning = c.positioning.clone();
             let unclipped = c.unclipped;
             let z_index = c.z_index;
-            *c = style.base_constraints;
+            *c = style.base_constraints.clone();
             c.flex_direction = flex_dir;
 
             if style.base_constraints.overflow == Overflow::Visible && overflow != Overflow::Visible
@@ -759,14 +749,14 @@ mod tests {
             ))
             .style(
                 Style::new()
-                    .width(Size::Percent(1.0))
+                    .width(Size::percent(1.0))
                     .align_items(AlignItems::Center)
                     .justify_content(JustifyContent::SpaceBetween),
             ),
         ))
         .style(
             Style::new()
-                .width(Size::Fixed(720))
+                .width(Size::px(720.0))
                 .padding(Edges::all(22.0))
                 .blur(0.65),
         ),));
@@ -957,7 +947,7 @@ mod tests {
 
         let row_view = row((btn0, btn1, btn2, btn3)).style(
             Style::new()
-                .width(Size::Percent(1.0))
+                .width(Size::percent(1.0))
                 .height(Size::Fill)
                 .gap(10.0)
                 .flex_direction(FlexDirection::Row),
@@ -965,8 +955,8 @@ mod tests {
 
         let root_view = column((row_view,)).style(
             Style::new()
-                .width(Size::Fixed(400))
-                .height(Size::Fixed(400))
+                .width(Size::px(400.0))
+                .height(Size::px(400.0))
                 .flex_direction(FlexDirection::Column),
         );
 
@@ -1204,13 +1194,14 @@ mod tests {
 
     #[test]
     fn test_sizing_transition_width_and_height() {
+        use crate::style::{Length, Size};
         let mut ctx = Context::new();
         let styled = crate::ui::widgets::container((crate::ui::widgets::text::<_, ()>("test"),))
             .style(
                 Style::new()
-                    .width(Size::Fixed(100))
-                    .height(Size::Fixed(50))
-                    .on_hover(|s| s.width(Size::Fixed(200)).height(Size::Fixed(100)))
+                    .width(Size::px(100.0))
+                    .height(Size::px(50.0))
+                    .on_hover(|s| s.width(Size::px(200.0)).height(Size::px(100.0)))
                     .transition(TransitionProperty::Size, 200.0, Curve::ease_out()),
             );
 
@@ -1218,8 +1209,8 @@ mod tests {
         let node = View::<()>::get_node(&styled, &el);
 
         let cons_initial = node.get_constraints(&ctx).unwrap();
-        assert_eq!(cons_initial.width, Size::Fixed(100));
-        assert_eq!(cons_initial.height, Size::Fixed(50));
+        assert_eq!(cons_initial.width, Size::px(100.0));
+        assert_eq!(cons_initial.height, Size::px(50.0));
 
         // Hover over the container
         let _ = View::<()>::handle_event(
@@ -1244,17 +1235,20 @@ mod tests {
         let _ = View::<()>::handle_event(&styled, &mut el, &(), Event::Tick { dt: 0.05 }, &mut ctx);
 
         let cons_mid = node.get_constraints(&ctx).unwrap();
-        if let (Size::Fixed(w), Size::Fixed(h)) = (cons_mid.width, cons_mid.height) {
+        if let (Some(w), Some(h)) = (
+            cons_mid.width.length().and_then(Length::as_px),
+            cons_mid.height.length().and_then(Length::as_px),
+        ) {
             assert!(
-                (100..=200).contains(&w),
+                (100.0..=200.0).contains(&w),
                 "w={w} should be between 100 and 200"
             );
             assert!(
-                (50..=100).contains(&h),
+                (50.0..=100.0).contains(&h),
                 "h={h} should be between 50 and 100"
             );
         } else {
-            panic!("Expected Size::Fixed during interpolation");
+            panic!("Expected pixel sizes during interpolation");
         }
     }
 

@@ -70,12 +70,12 @@ impl<State, Msg> View<State> for Divider<Msg> {
         let mut style = Style::new().background(self.background.clone());
         if self.is_vertical {
             style = style
-                .width(Size::Fixed(self.thickness as u32))
-                .height(Size::Percent(1.0));
+                .width(Size::px(self.thickness))
+                .height(Size::percent(1.0));
         } else {
             style = style
-                .width(Size::Percent(1.0))
-                .height(Size::Fixed(self.thickness as u32));
+                .width(Size::percent(1.0))
+                .height(Size::px(self.thickness));
         }
         style.apply_to_node(ctx, node);
 

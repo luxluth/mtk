@@ -36,8 +36,8 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
         adapt(
             input_text().style(
                 Style::new()
-                    .width(Size::Fixed(300))
-                    .height(Size::Fixed(40))
+                    .width(Size::px(300.0))
+                    .height(Size::px(40.0))
                     .padding(Edges::all(10.0))
                     .border(2.0, rgb!(100, 100, 255))
                     .corner_radius(8.0)
@@ -49,8 +49,8 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
         adapt(
             input_text().style(
                 Style::new()
-                    .width(Size::Fixed(300))
-                    .height(Size::Fixed(40))
+                    .width(Size::px(300.0))
+                    .height(Size::px(40.0))
                     .padding(Edges::all(10.0))
                     .border(2.0, rgb!(100, 255, 100))
                     .corner_radius(8.0)
@@ -75,8 +75,8 @@ fn app(state: &AppState) -> impl View<AppState, Message = AppMsg> + use<> {
             .gap(10.0)
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::Center)
-            .width(Size::Percent(1.))
-            .height(Size::Percent(1.))
+            .width(Size::percent(1.))
+            .height(Size::percent(1.))
             .bg_color(clr!(white)),
     )
 }

@@ -5,8 +5,8 @@ use std::borrow::Cow;
 pub use mtk_layout::{
     AbsoluteBuilder, AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap,
     GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax, IntoPositionStrategy,
-    JustifyContent, LayoutMode, Length, LengthEdges, Overflow, PointerEvents, PositionStrategy,
-    Rect, Size, Vector2,
+    JustifyContent, LayoutMode, Length, LengthArithmetic, LengthEdges, LengthKind, Overflow,
+    PointerEvents, PositionStrategy, Rect, Size, SizeKind, UnitContext, Vector2,
 };
 
 use crate::animation::Curve;
@@ -561,7 +561,7 @@ impl Style {
 
     /// Merges `other` into `self`, overriding conflicting properties while preserving non-conflicting base styles.
     pub fn merge(mut self, other: Style) -> Self {
-        if other.base_constraints != Constraints::default() {
+        if !other.base_constraints.is_default() {
             self.base_constraints.merge(&other.base_constraints);
         }
         if other.base_effects != Effects::default() {
@@ -836,11 +836,11 @@ impl Style {
             let overflow = c.overflow;
             let scroll = c.scroll;
             let flex_dir = self.flex_direction.unwrap_or(c.flex_direction);
-            let positioning = c.positioning;
+            let positioning = c.positioning.clone();
             let unclipped = c.unclipped;
             let z_index = c.z_index;
 
-            *c = self.base_constraints;
+            *c = self.base_constraints.clone();
             c.flex_direction = flex_dir;
             if self.base_constraints.overflow == Overflow::Visible && overflow != Overflow::Visible
             {
@@ -1089,8 +1089,11 @@ impl Style {
         self
     }
 
-    pub fn width(mut self, size: Size) -> Self {
-        self.base_constraints.width = size;
+    /// Width: a [`Size`], or anything that converts into one (a [`Length`] in any
+    /// unit, a calc such as `Length::Percent(1.0) - Length::Px(20.0)`, or pixels
+    /// as an `f32`).
+    pub fn width(mut self, size: impl Into<Size>) -> Self {
+        self.base_constraints.width = size.into();
         self.flags.insert(StyleFlags::WIDTH);
         self
     }
@@ -1107,8 +1110,9 @@ impl Style {
         self
     }
 
-    pub fn height(mut self, size: Size) -> Self {
-        self.base_constraints.height = size;
+    /// Height: see [`Style::width`] for what it takes.
+    pub fn height(mut self, size: impl Into<Size>) -> Self {
+        self.base_constraints.height = size.into();
         self.flags.insert(StyleFlags::HEIGHT);
         self
     }
@@ -1155,8 +1159,9 @@ impl Style {
         self
     }
 
-    pub fn flex_basis(mut self, basis: Size) -> Self {
-        self.base_constraints.flex_basis = basis;
+    /// Flex basis: see [`Style::width`] for what it takes.
+    pub fn flex_basis(mut self, basis: impl Into<Size>) -> Self {
+        self.base_constraints.flex_basis = basis.into();
         self.flags.insert(StyleFlags::FLEX_BASIS);
         self
     }
@@ -1597,12 +1602,12 @@ pub(crate) mod tests {
             .align_self(AlignSelf::End)
             .flex_grow(2.0)
             .flex_shrink(0.5)
-            .flex_basis(Size::Fixed(100));
+            .flex_basis(Size::px(100.0));
 
         assert_eq!(style.base_constraints.align_self, AlignSelf::End);
         assert_eq!(style.base_constraints.flex_grow, 2.0);
         assert_eq!(style.base_constraints.flex_shrink, 0.5);
-        assert_eq!(style.base_constraints.flex_basis, Size::Fixed(100));
+        assert_eq!(style.base_constraints.flex_basis, Size::px(100.0));
     }
 
     #[test]
@@ -1626,22 +1631,22 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(100);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(100.0);
+            c.height = Size::px(50.0);
             c.flex_direction = FlexDirection::Row;
         });
 
         let child1 = ctx.create_node();
         child1.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(80);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(80.0);
+            c.height = Size::px(50.0);
             c.flex_shrink = 1.0;
         });
 
         let child2 = ctx.create_node();
         child2.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(40);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(40.0);
+            c.height = Size::px(50.0);
             c.flex_shrink = 1.0;
         });
 
@@ -1665,21 +1670,21 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(200.0);
+            c.height = Size::px(50.0);
             c.flex_direction = FlexDirection::Row;
         });
 
         let child1 = ctx.create_node();
         child1.update_constraints(&mut ctx, |c| {
             c.flex_grow = 1.0;
-            c.height = Size::Fixed(50);
+            c.height = Size::px(50.0);
         });
 
         let child2 = ctx.create_node();
         child2.update_constraints(&mut ctx, |c| {
             c.flex_grow = 3.0;
-            c.height = Size::Fixed(50);
+            c.height = Size::px(50.0);
         });
 
         root.append(&mut ctx, child1);
@@ -1699,7 +1704,7 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(120);
+            c.width = Size::px(120.0);
             c.height = Size::Fit;
             c.flex_direction = FlexDirection::Row;
             c.flex_wrap = FlexWrap::Wrap;
@@ -1708,20 +1713,20 @@ pub(crate) mod tests {
 
         let child1 = ctx.create_node();
         child1.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(50);
-            c.height = Size::Fixed(30);
+            c.width = Size::px(50.0);
+            c.height = Size::px(30.0);
         });
 
         let child2 = ctx.create_node();
         child2.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(50);
-            c.height = Size::Fixed(30);
+            c.width = Size::px(50.0);
+            c.height = Size::px(30.0);
         });
 
         let child3 = ctx.create_node();
         child3.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(50);
-            c.height = Size::Fixed(30);
+            c.width = Size::px(50.0);
+            c.height = Size::px(30.0);
         });
 
         root.append(&mut ctx, child1);
@@ -1752,23 +1757,23 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(200.0);
+            c.height = Size::px(50.0);
             c.flex_direction = FlexDirection::Row;
         });
 
         let child1 = ctx.create_node();
         child1.update_constraints(&mut ctx, |c| {
-            c.flex_basis = Size::Fixed(40);
+            c.flex_basis = Size::px(40.0);
             c.flex_grow = 1.0;
-            c.height = Size::Fixed(50);
+            c.height = Size::px(50.0);
         });
 
         let child2 = ctx.create_node();
         child2.update_constraints(&mut ctx, |c| {
-            c.flex_basis = Size::Fixed(60);
+            c.flex_basis = Size::px(60.0);
             c.flex_grow = 1.0;
-            c.height = Size::Fixed(50);
+            c.height = Size::px(50.0);
         });
 
         root.append(&mut ctx, child1);
@@ -1791,22 +1796,22 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(300);
-            c.height = Size::Fixed(400);
+            c.width = Size::px(300.0);
+            c.height = Size::px(400.0);
             c.flex_direction = FlexDirection::Column;
             c.align_items = AlignItems::Stretch;
         });
 
         let card = ctx.create_node();
         card.update_constraints(&mut ctx, |c| {
-            c.height = Size::Fixed(80);
+            c.height = Size::px(80.0);
             c.flex_direction = FlexDirection::Row;
         });
 
         let card_inner_fill = ctx.create_node();
         card_inner_fill.update_constraints(&mut ctx, |c| {
-            c.width = Size::Percent(1.0);
-            c.height = Size::Fixed(30);
+            c.width = Size::percent(1.0);
+            c.height = Size::px(30.0);
         });
 
         card.append(&mut ctx, card_inner_fill);
@@ -1828,8 +1833,8 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(1000);
-            c.height = Size::Fixed(1000);
+            c.width = Size::px(1000.0);
+            c.height = Size::px(1000.0);
             c.flex_direction = FlexDirection::Column;
         });
 
@@ -1837,15 +1842,15 @@ pub(crate) mod tests {
         for _ in 0..10 {
             let row = ctx.create_node();
             row.update_constraints(&mut ctx, |c| {
-                c.width = Size::Percent(1.0);
-                c.height = Size::Fixed(50);
+                c.width = Size::percent(1.0);
+                c.height = Size::px(50.0);
                 c.flex_direction = FlexDirection::Row;
             });
             for _ in 0..10 {
                 let leaf = ctx.create_node();
                 leaf.update_constraints(&mut ctx, |c| {
-                    c.width = Size::Fixed(50);
-                    c.height = Size::Fixed(50);
+                    c.width = Size::px(50.0);
+                    c.height = Size::px(50.0);
                 });
                 row.append(&mut ctx, leaf);
                 leaf_nodes.push(leaf);
@@ -1859,7 +1864,7 @@ pub(crate) mod tests {
         // Initial layout complete. Now modify only one single leaf
         let target_leaf = leaf_nodes[42];
         target_leaf.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(80);
+            c.width = Size::px(80.0);
         });
 
         // Incremental re-layout
@@ -1881,7 +1886,7 @@ pub(crate) mod tests {
         // 1. Fixed width + Fit height + Aspect Ratio 2.0
         let node1 = ctx.create_node();
         node1.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(100);
+            c.width = Size::px(100.0);
             c.height = Size::Fit;
             c.aspect_ratio = 2.0;
         });
@@ -1895,7 +1900,7 @@ pub(crate) mod tests {
         let node2 = ctx.create_node();
         node2.update_constraints(&mut ctx, |c| {
             c.width = Size::Fit;
-            c.height = Size::Fixed(50);
+            c.height = Size::px(50.0);
             c.aspect_ratio = 2.0;
         });
         ctx.root_attach(node2);
@@ -1907,8 +1912,8 @@ pub(crate) mod tests {
         // 3. Child with height: Fill + width: Fit in a Row (Cross-axis stretch)
         let row = ctx.create_node();
         row.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(400);
-            c.height = Size::Fixed(40);
+            c.width = Size::px(400.0);
+            c.height = Size::px(40.0);
             c.flex_direction = FlexDirection::Row;
         });
         let child_fill_h = ctx.create_node();
@@ -1927,8 +1932,8 @@ pub(crate) mod tests {
         // 4. Child with width: Fill + height: Fit in a Column
         let col = ctx.create_node();
         col.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(300);
-            c.height = Size::Fixed(500);
+            c.width = Size::px(300.0);
+            c.height = Size::px(500.0);
             c.flex_direction = FlexDirection::Column;
         });
         let child_fill_w = ctx.create_node();
@@ -1951,16 +1956,16 @@ pub(crate) mod tests {
 
         let container = ctx.create_node();
         container.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(200);
+            c.width = Size::px(200.0);
+            c.height = Size::px(200.0);
             c.overflow = Overflow::Scroll;
             c.flex_direction = FlexDirection::Column;
         });
 
         let child = ctx.create_node();
         child.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(600);
+            c.width = Size::px(200.0);
+            c.height = Size::px(600.0);
         });
         container.append(&mut ctx, child);
         ctx.root_attach(container);
@@ -1976,7 +1981,7 @@ pub(crate) mod tests {
 
         // Shrink child to 100px (now fits in 200px container, max scroll is 0.0)
         child.update_constraints(&mut ctx, |c| {
-            c.height = Size::Fixed(100);
+            c.height = Size::px(100.0);
         });
 
         ctx.compute_layout(400.0, 400.0);
@@ -1994,14 +1999,14 @@ pub(crate) mod tests {
 
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(400);
-            c.height = Size::Fixed(400);
+            c.width = Size::px(400.0);
+            c.height = Size::px(400.0);
             c.flex_direction = FlexDirection::Column;
         });
 
         let row = ctx.create_node();
         row.update_constraints(&mut ctx, |c| {
-            c.width = Size::Percent(1.0);
+            c.width = Size::percent(1.0);
             c.height = Size::Fill;
             c.set_gap(10.0);
             c.flex_direction = FlexDirection::Row;
@@ -2064,22 +2069,22 @@ pub(crate) mod tests {
 
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(200);
+            c.width = Size::px(200.0);
+            c.height = Size::px(200.0);
             c.overflow = Overflow::Scroll;
             c.scroll.y = -1.0001;
         });
 
         let child = ctx.create_node();
         child.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(1000);
+            c.width = Size::px(200.0);
+            c.height = Size::px(1000.0);
         });
 
         let grandchild = ctx.create_node();
         grandchild.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(50);
+            c.width = Size::px(200.0);
+            c.height = Size::px(50.0);
         });
 
         child.append(&mut ctx, grandchild);
@@ -2115,8 +2120,8 @@ pub(crate) mod tests {
 
         let root = ctx.create_node();
         root.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(200);
-            c.height = Size::Fixed(200);
+            c.width = Size::px(200.0);
+            c.height = Size::px(200.0);
             c.overflow = Overflow::Scroll;
             c.scroll.y = -0.5001;
             c.scroll.x = -1.0001;
@@ -2124,8 +2129,8 @@ pub(crate) mod tests {
 
         let child = ctx.create_node();
         child.update_constraints(&mut ctx, |c| {
-            c.width = Size::Fixed(600);
-            c.height = Size::Fixed(1000);
+            c.width = Size::px(600.0);
+            c.height = Size::px(1000.0);
         });
 
         root.append(&mut ctx, child);
@@ -2335,6 +2340,56 @@ pub(crate) mod tests {
         assert!(!still_hidden.base_constraints.scrollbar_visible);
     }
 
+    /// Viewport, `rem` and calc lengths reach layout through `Style`, and
+    /// `rem` follows the context's root font size.
+    #[test]
+    fn test_css_units_through_style() {
+        let mut ctx = crate::Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::Fill)
+            .height(Size::Fill)
+            .apply_to_node(&mut ctx, root);
+        let child = ctx.create_node();
+        Style::new()
+            .width(Length::Percent(1.0) - Length::Px(40.0))
+            .height(Size::rem(2.0))
+            .padding(LengthEdges::all(Length::Vmin(0.01)))
+            .apply_to_node(&mut ctx, child);
+        root.append(&mut ctx, child);
+        ctx.root_attach(root);
+        ctx.compute_layout(800.0, 600.0);
+
+        let c = child.get_computed(&ctx).unwrap();
+        assert_eq!((c.w, c.h), (760.0, 32.0));
+        assert_eq!(c.padding.left, 6.0);
+
+        ctx.set_root_font_size(20.0);
+        ctx.compute_layout(800.0, 600.0);
+        assert_eq!(child.get_computed(&ctx).unwrap().h, 40.0);
+        assert_eq!(ctx.units().root_font_size, 20.0);
+    }
+
+    /// Lengths in different units animate through a calc, and land on the
+    /// end value exactly.
+    #[test]
+    fn test_length_animates_across_units() {
+        use crate::animation::Animatable;
+        let units = crate::style::UnitContext::default();
+        let (start, end) = (Length::Px(100.0), Length::Percent(0.5));
+        let mid = Length::interpolate(&start, &end, 0.5);
+        assert!(mid.calc().is_some());
+        // Half of 100 px plus half of 50% of 400 px.
+        assert_eq!(mid.resolve(400.0, &units), 150.0);
+        assert!(!mid.is_finished(&end));
+        assert_eq!(Length::interpolate(&start, &end, 1.0), end);
+        // The same unit stays plain.
+        assert_eq!(
+            Length::interpolate(&Length::Rem(1.0), &Length::Rem(2.0), 0.5),
+            Length::Rem(1.5)
+        );
+    }
+
     #[test]
     fn test_margin_builders_and_merge() {
         let base = Style::new()
@@ -2384,8 +2439,8 @@ pub(crate) mod tests {
         let mut ctx = crate::Context::new();
         let node = ctx.create_node();
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(40))
+            .width(Size::px(100.0))
+            .height(Size::px(40.0))
             .rotate_deg(90.0)
             .transform_origin(0.0, 0.0)
             .apply_to_node(&mut ctx, node);
@@ -2400,8 +2455,8 @@ pub(crate) mod tests {
 
         // Back to no transform: the engine forgets it.
         Style::new()
-            .width(Size::Fixed(100))
-            .height(Size::Fixed(40))
+            .width(Size::px(100.0))
+            .height(Size::px(40.0))
             .apply_to_node(&mut ctx, node);
         ctx.build_render_list(Rect::new(0.0, 0.0, 400.0, 400.0));
         assert!(ctx.layout.world_transform(node.0).is_identity());

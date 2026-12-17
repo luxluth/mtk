@@ -238,9 +238,11 @@ fn measure_tooltip_dimensions(text: &str, style: &Style, ctx: &Context) -> (f32,
         &ctx.text_context,
         &[],
     );
-    // Measured before layout, so only pixel padding and border count.
-    let pad = style.base_constraints.padding.px();
-    let border = style.base_constraints.border.px();
+    // Measured before layout: percentages have nothing to refer to, and
+    // count as zero.
+    let units = ctx.units();
+    let pad = style.base_constraints.padding.resolve(f32::NAN, &units);
+    let border = style.base_constraints.border.resolve(f32::NAN, &units);
     (
         out.computed_width + pad.left + pad.right + border.left + border.right,
         out.computed_height + pad.top + pad.bottom + border.top + border.bottom,

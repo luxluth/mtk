@@ -245,8 +245,8 @@ where
             .apply_to_node(ctx, container_node);
 
         Style::new()
-            .width(Size::Fixed(20))
-            .height(Size::Fixed(20))
+            .width(Size::px(20.0))
+            .height(Size::px(20.0))
             .corner_radius(10.0)
             .border(2.0, border_color)
             .background(circle_bg)
@@ -255,10 +255,10 @@ where
             .transition_all(120.0, Curve::ease_out())
             .apply_to_node(ctx, outer_circle);
 
-        let dot_size = if self.is_selected { 10 } else { 0 };
+        let dot_size = if self.is_selected { 10.0 } else { 0.0 };
         Style::new()
-            .width(Size::Fixed(dot_size))
-            .height(Size::Fixed(dot_size))
+            .width(Size::px(dot_size))
+            .height(Size::px(dot_size))
             .corner_radius(5.0)
             .bg_color(dot_color)
             .transition_all(120.0, Curve::ease_out())
@@ -339,10 +339,10 @@ where
                 e.background = circle_bg;
             });
 
-            let dot_size = if self.is_selected { 10 } else { 0 };
+            let dot_size = if self.is_selected { 10.0 } else { 0.0 };
             element.inner_dot.update_constraints(ctx, |c| {
-                c.width = Size::Fixed(dot_size);
-                c.height = Size::Fixed(dot_size);
+                c.width = Size::px(dot_size);
+                c.height = Size::px(dot_size);
             });
             element.inner_dot.update_effects(ctx, |e| {
                 e.background = dot_color.into();
