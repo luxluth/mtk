@@ -3,7 +3,8 @@ use std::ops::{Add, AddAssign, Mul, MulAssign, Sub, SubAssign};
 use super::sparse_set::NodeId;
 
 pub use super::length::{
-    CalcOp, CalcProgram, Length, LengthArithmetic, LengthKind, Size, SizeKind, UnitContext,
+    CalcOp, CalcProgram, Length, LengthArithmetic, LengthKind, Rounding, Size, SizeKind,
+    UnitContext,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]

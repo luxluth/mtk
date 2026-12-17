@@ -286,12 +286,12 @@ impl Length {
     /// assert_eq!(w.resolve(1000.0, &units), 300.0);
     /// ```
     pub fn min(self, other: impl Into<Length>) -> LengthArithmetic {
-        LengthArithmetic::extremum(&self, &other.into(), CalcOp::Min)
+        LengthArithmetic::folding(&self, &other.into(), CalcOp::Min)
     }
 
     /// The larger of `self` and `other`, like CSS `max()`.
     pub fn max(self, other: impl Into<Length>) -> LengthArithmetic {
-        LengthArithmetic::extremum(&self, &other.into(), CalcOp::Max)
+        LengthArithmetic::folding(&self, &other.into(), CalcOp::Max)
     }
 
     /// `self`, kept between `min` and `max`, like CSS
@@ -299,6 +299,20 @@ impl Length {
     /// when the bounds cross.
     pub fn clamp(self, min: impl Into<Length>, max: impl Into<Length>) -> LengthArithmetic {
         min.into().max(self.min(max))
+    }
+
+    /// `self` rounded to a multiple of `step`, like CSS
+    /// `round(<mode>, self, step)`.
+    ///
+    /// ```rust
+    /// use mtk_layout::types::{Length, Rounding, UnitContext};
+    ///
+    /// // A third of the width, down to a multiple of 8 px.
+    /// let column = (Length::Percent(1.0) / 3.0).round(Rounding::Down, Length::Px(8.0));
+    /// assert_eq!(column.resolve(1000.0, &UnitContext::default()), 328.0);
+    /// ```
+    pub fn round(self, mode: Rounding, step: impl Into<Length>) -> LengthArithmetic {
+        LengthArithmetic::folding(&self, &step.into(), CalcOp::Round(mode))
     }
 
     /// Takes one more strong count on the calc program.
@@ -546,6 +560,45 @@ pub enum CalcOp {
     Min,
     /// Pops `b`, then `a`, pushes the larger, like CSS `max(a, b)`.
     Max,
+    /// Pops the step `b`, then `a`, pushes `a` rounded to a multiple of `b`,
+    /// like CSS `round(<mode>, a, b)`.
+    Round(Rounding),
+}
+
+/// How [`Length::round`] picks a multiple of the step, like the strategies
+/// of CSS `round()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Rounding {
+    /// The closest multiple; halfway goes up (towards +∞), as in CSS.
+    #[default]
+    Nearest,
+    /// The multiple above (towards +∞).
+    Up,
+    /// The multiple below (towards −∞).
+    Down,
+    /// The multiple towards zero.
+    ToZero,
+}
+
+impl Rounding {
+    /// `value` rounded to a multiple of `step` (its size: the sign does not
+    /// count). A zero or infinite step leaves `value` as it is, where CSS
+    /// would give NaN or a limit: a length must stay usable.
+    #[inline]
+    pub fn apply(self, value: f32, step: f32) -> f32 {
+        let step = step.abs();
+        if step == 0.0 || !step.is_finite() {
+            return value;
+        }
+        let n = value / step;
+        let n = match self {
+            Rounding::Nearest => (n + 0.5).floor(),
+            Rounding::Up => n.ceil(),
+            Rounding::Down => n.floor(),
+            Rounding::ToZero => n.trunc(),
+        };
+        n * step
+    }
 }
 
 /// The program behind a [`LengthArithmetic`]: its ops in postfix order and
@@ -604,7 +657,9 @@ impl CalcProgram {
                         CalcOp::Mul => a * b,
                         CalcOp::Div => a / b,
                         CalcOp::Min => a.min(b),
-                        _ => a.max(b),
+                        CalcOp::Max => a.max(b),
+                        CalcOp::Round(mode) => mode.apply(a, b),
+                        _ => unreachable!("not a binary op"),
                     };
                     continue;
                 }
@@ -655,7 +710,8 @@ impl LengthArithmetic {
                 | CalcOp::Mul
                 | CalcOp::Div
                 | CalcOp::Min
-                | CalcOp::Max => depth -= 1,
+                | CalcOp::Max
+                | CalcOp::Round(_) => depth -= 1,
                 CalcOp::Neg => {}
                 _ => depth += 1,
             }
@@ -701,17 +757,24 @@ impl LengthArithmetic {
         Length::from(self).clamp(min, max)
     }
 
-    /// `min` or `max` of two lengths. Two plain lengths of the same unit fold
-    /// to one: the result stays a plain length, with no program to run.
-    fn extremum(a: &Length, b: &Length, op: CalcOp) -> Self {
+    /// `self` rounded to a multiple of `step`, like CSS
+    /// `round(<mode>, self, step)`.
+    pub fn round(self, mode: Rounding, step: impl Into<Length>) -> Self {
+        Length::from(self).round(mode, step)
+    }
+
+    /// A binary op on two lengths that two plain lengths of the same unit
+    /// fold to one, computed now: the result stays a plain length, with no
+    /// program to run. Right for `min`, `max` and `round`, which scale with
+    /// the unit (a percentage of a basis, a fraction of the viewport).
+    fn folding(a: &Length, b: &Length, op: CalcOp) -> Self {
         if a.tag() == b.tag() {
             let y = b.value();
-            let folded = a.map_value(|x| {
-                if op == CalcOp::Min {
-                    x.min(y)
-                } else {
-                    x.max(y)
-                }
+            let folded = a.map_value(|x| match op {
+                CalcOp::Min => x.min(y),
+                CalcOp::Max => x.max(y),
+                CalcOp::Round(mode) => mode.apply(x, y),
+                _ => unreachable!("not a folding op"),
             });
             if let Some(l) = folded {
                 return Self::from(l);

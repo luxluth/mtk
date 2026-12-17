@@ -47,6 +47,10 @@ pub struct LayoutEngine {
     pub(crate) taffy: super::layout::TaffyState,
     /// Pixels in one `rem` (default 16). Set with [`LayoutEngine::set_root_font_size`].
     root_font_size: f32,
+    /// Device pixels per logical pixel. Set with [`LayoutEngine::set_scale_factor`].
+    scale_factor: f32,
+    /// Whether boxes are snapped to device pixels after layout (on by default).
+    pixel_snapping: bool,
 }
 
 impl Default for LayoutEngine {
@@ -83,6 +87,8 @@ impl LayoutEngine {
             quadtree: Quadtree::new(),
             taffy: Default::default(),
             root_font_size: 16.0,
+            scale_factor: 1.0,
+            pixel_snapping: true,
         }
     }
 
@@ -606,6 +612,46 @@ impl LayoutEngine {
         self.root_font_size
     }
 
+    /// Sets the device pixels per logical pixel (the window's scale factor,
+    /// 1 by default), the grid boxes snap to. A change lays everything out
+    /// again.
+    pub fn set_scale_factor(&mut self, scale: f32) {
+        if scale > 0.0 && scale.is_finite() && scale != self.scale_factor {
+            self.scale_factor = scale;
+            if self.pixel_snapping
+                && let Some(root) = self.root
+            {
+                self.set_dirty(root);
+            }
+        }
+    }
+
+    /// Device pixels per logical pixel.
+    pub fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
+    /// Turns snapping boxes to device pixels on or off (on by default).
+    ///
+    /// Snapping puts every box's edges on the device-pixel grid, so borders
+    /// and edges are crisp, not smeared across two pixels. Each edge is
+    /// rounded from the box's exact position, so neighbours never gap or
+    /// overlap, and rounding does not add up down the tree. A box with text
+    /// only grows, so the text keeps the room it was measured with.
+    pub fn set_pixel_snapping(&mut self, on: bool) {
+        if on != self.pixel_snapping {
+            self.pixel_snapping = on;
+            if let Some(root) = self.root {
+                self.set_dirty(root);
+            }
+        }
+    }
+
+    /// Whether boxes are snapped to device pixels.
+    pub fn pixel_snapping(&self) -> bool {
+        self.pixel_snapping
+    }
+
     /// What viewport and `rem` lengths refer to, for a viewport of this size.
     pub fn units(&self, viewport_width: f32, viewport_height: f32) -> UnitContext {
         UnitContext {
@@ -700,9 +746,45 @@ impl LayoutEngine {
         // PASS 5.5: Content Bounds Calculation (Bottom-Up)
         self.content_bounds(&mut measure_text);
 
+        // PASS 5.75: Snapping to device pixels, from the exact boxes.
+        if self.pixel_snapping {
+            self.snap_to_pixels();
+        }
+
         // PASS 6: Clear dirties
         self.dirties.clear();
         self.render_list_dirty = true;
+    }
+
+    /// Pass 5.75: puts the edges of every box laid out on the device-pixel
+    /// grid. Positions are absolute and still exact here, so each box rounds
+    /// its own edges: neighbours share their rounded edge, and no error
+    /// carries from a parent to its children.
+    fn snap_to_pixels(&mut self) {
+        let scale = self.scale_factor;
+        let snap = |v: f32| (v * scale).round() / scale;
+        // Up to the next device pixel, past float noise on an exact one.
+        let grow = |v: f32| ((v * scale) - 1e-3).ceil().max(0.0) / scale;
+        for i in 0..self.dirties.len() {
+            let node = self.dirties.dense()[i];
+            let has_text = self.texts.has(node);
+            let Some(c) = self.computed.get_mut(node) else {
+                continue;
+            };
+            let (x, y) = (snap(c.x), snap(c.y));
+            let (w, h) = if has_text {
+                // Never less room than the text was measured in.
+                (grow(c.w), grow(c.h))
+            } else {
+                (
+                    (snap(c.x + c.w) - x).max(0.0),
+                    (snap(c.y + c.h) - y).max(0.0),
+                )
+            };
+            c.content_w = grow(c.content_w).max(w);
+            c.content_h = grow(c.content_h).max(h);
+            (c.x, c.y, c.w, c.h) = (x, y, w, h);
+        }
     }
 
     /// Pass 5.5: content bounds and percentage scroll offsets (bottom-up).
@@ -2290,6 +2372,47 @@ mod tests {
         assert_eq!(sum.resolve(100.0, &units), 20.0);
         assert_eq!(sum.resolve(10.0, &units), 15.0);
 
+        // round(), with CSS's strategies: halfway goes up, the step's sign
+        // does not count, and a zero step leaves the value.
+        use crate::types::Rounding;
+        for (mode, v, expected) in [
+            (Rounding::Nearest, 12.0, 10.0),
+            (Rounding::Nearest, 15.0, 20.0),
+            (Rounding::Nearest, -15.0, -10.0),
+            (Rounding::Up, 11.0, 20.0),
+            (Rounding::Down, 19.0, 10.0),
+            (Rounding::Down, -11.0, -20.0),
+            (Rounding::ToZero, -19.0, -10.0),
+            (Rounding::ToZero, 19.0, 10.0),
+        ] {
+            assert_eq!(mode.apply(v, 10.0), expected, "{mode:?} {v}");
+            assert_eq!(
+                mode.apply(v, -10.0),
+                expected,
+                "{mode:?} {v}, negative step"
+            );
+        }
+        assert_eq!(Rounding::Up.apply(13.0, 0.0), 13.0);
+        assert_eq!(Rounding::Up.apply(13.0, f32::INFINITY), 13.0);
+        // A third of the width on an 8 px grid: a program, resolved at layout
+        // (the third itself is a plain percentage already).
+        let column = (Length::Percent(1.0) / 3.0).round(Rounding::Down, Length::Px(8.0));
+        assert_eq!(
+            column.ops(),
+            [
+                CalcOp::Percent(1.0 / 3.0),
+                CalcOp::Px(8.0),
+                CalcOp::Round(Rounding::Down)
+            ]
+        );
+        assert_eq!(column.resolve(1000.0, &units), 328.0);
+        assert_eq!(column.resolve(600.0, &units), 200.0);
+        // One unit: folded now. Steps in another unit stay a program.
+        let snapped = Length::from(Length::Px(13.0).round(Rounding::Nearest, Length::Px(4.0)));
+        assert_eq!(snapped, Length::Px(12.0));
+        let in_rem = Length::Px(13.0).round(Rounding::Up, Length::Rem(1.0));
+        assert_eq!(in_rem.resolve(f32::NAN, &units), 20.0);
+
         // Viewport units, and a percentage of an unknown basis as zero.
         let mixed = Length::Vw(0.1) + Length::Vmin(0.1) + Length::Vmax(0.1) + Length::Vh(0.1);
         assert_eq!(mixed.resolve(f32::NAN, &units), 100.0 + 50.0 + 100.0 + 50.0);
@@ -2461,5 +2584,119 @@ mod tests {
         // Right: 5% of 400 from the right edge. Top: 10% of 200.
         let co = *engine.get_computed(overlay).unwrap();
         assert_eq!((co.x, co.y), (400.0 - 20.0 - 20.0, 20.0));
+    }
+
+    /// Three equal columns in 100 px.
+    fn thirds(engine: &mut LayoutEngine) -> [NodeId; 3] {
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::px(100.0),
+                height: Size::px(10.0),
+                flex_direction: FlexDirection::Row,
+                ..Default::default()
+            },
+        );
+        engine.root_attach(root);
+        [0; 3].map(|_| {
+            let col = engine.create_node();
+            engine.set_constraints(
+                col,
+                Constraints {
+                    width: Size::Fill,
+                    height: Size::Fill,
+                    ..Default::default()
+                },
+            );
+            engine.append(root, col);
+            col
+        })
+    }
+
+    fn edges(engine: &LayoutEngine, nodes: &[NodeId]) -> Vec<(f32, f32)> {
+        nodes
+            .iter()
+            .map(|&n| {
+                let c = engine.computed.get(n).unwrap();
+                (c.x, c.x + c.w)
+            })
+            .collect()
+    }
+
+    /// Boxes snap to device pixels: each edge rounds from its exact place, so
+    /// neighbours share their edge, at any scale.
+    #[test]
+    fn test_pixel_snapping() {
+        let mut engine = LayoutEngine::new();
+        let cols = thirds(&mut engine);
+        engine.compute_layout(100.0, 10.0, dummy_measure);
+        // 33.33 px each: edges at 0, 33, 67, 100.
+        assert_eq!(
+            edges(&engine, &cols),
+            [(0.0, 33.0), (33.0, 67.0), (67.0, 100.0)]
+        );
+
+        // At 2x, half pixels: 33.5, 66.5. A change of scale lays out again.
+        engine.set_scale_factor(2.0);
+        engine.compute_layout(100.0, 10.0, dummy_measure);
+        assert_eq!(
+            edges(&engine, &cols),
+            [(0.0, 33.5), (33.5, 66.5), (66.5, 100.0)]
+        );
+
+        // Off: the exact boxes.
+        engine.set_pixel_snapping(false);
+        engine.compute_layout(100.0, 10.0, dummy_measure);
+        let exact = edges(&engine, &cols);
+        assert!((exact[0].1 - 100.0 / 3.0).abs() < 1e-4);
+        assert!((exact[2].0 - 200.0 / 3.0).abs() < 1e-4);
+    }
+
+    /// A box with text only grows when snapped: its text keeps the room it
+    /// was measured in, so it never wraps where layout did not.
+    #[test]
+    fn test_pixel_snapping_keeps_text_room() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::px(200.0),
+                height: Size::px(50.0),
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Start,
+                ..Default::default()
+            },
+        );
+        engine.root_attach(root);
+        let spacer = engine.create_node();
+        engine.set_constraints(
+            spacer,
+            Constraints {
+                width: Size::px(10.4),
+                height: Size::px(1.0),
+                ..Default::default()
+            },
+        );
+        engine.append(root, spacer);
+        let label = engine.create_node();
+        engine.set_constraints(label, Constraints::default());
+        engine.set_text(label, "label".into(), None);
+        engine.append(root, label);
+
+        let measure =
+            |_: NodeId, _: &str, _: Option<&dyn std::any::Any>, _: f32, _: f32| TextMetrics {
+                width: 36.4,
+                height: 14.2,
+                baseline_offset: 11.0,
+            };
+        engine.compute_layout(200.0, 50.0, measure);
+        let c = engine.computed.get(label).unwrap();
+        // At 10.4 → 10; 36.4 wide, 14.2 tall → 37 and 15, never less.
+        assert_eq!((c.x, c.w, c.h), (10.0, 37.0, 15.0));
+        // A whole size stays as it is.
+        let s = engine.computed.get(spacer).unwrap();
+        assert_eq!((s.x, s.w), (0.0, 10.0));
     }
 }

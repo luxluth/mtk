@@ -963,6 +963,8 @@ mod tests {
         let mut el = View::<()>::build(&root_view, &mut ctx);
         let root_node = View::<()>::get_node(&root_view, &el);
         ctx.root_attach(root_node);
+        // Exact flex geometry: no snapping to device pixels.
+        ctx.layout.set_pixel_snapping(false);
 
         ctx.compute_layout(400.0, 400.0);
 

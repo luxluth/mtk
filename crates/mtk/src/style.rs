@@ -6,7 +6,7 @@ pub use mtk_layout::{
     AbsoluteBuilder, AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap,
     GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax, IntoPositionStrategy,
     JustifyContent, LayoutMode, Length, LengthArithmetic, LengthEdges, LengthKind, Overflow,
-    PointerEvents, PositionStrategy, Rect, Size, SizeKind, UnitContext, Vector2,
+    PointerEvents, PositionStrategy, Rect, Rounding, Size, SizeKind, UnitContext, Vector2,
 };
 
 use crate::animation::Curve;
@@ -1660,6 +1660,16 @@ pub(crate) mod tests {
 
         // 80 / 120 * 20 = 13.333... -> 80 - 13.333 = 66.666...
         // 40 / 120 * 20 = 6.666... -> 40 - 6.666 = 33.333...
+        // Snapped to whole device pixels (scale 1): 67 and 33, edge to edge.
+        assert_eq!(c1_bounds.w, 67.0);
+        assert_eq!(c2_bounds.x, 67.0);
+        assert_eq!(c2_bounds.w, 33.0);
+
+        // Unsnapped, the exact shares.
+        ctx.layout.set_pixel_snapping(false);
+        ctx.compute_layout(100.0, 50.0);
+        let c1_bounds = child1.get_computed(&ctx).unwrap();
+        let c2_bounds = child2.get_computed(&ctx).unwrap();
         assert!((c1_bounds.w - 66.666).abs() < 0.1);
         assert!((c2_bounds.w - 33.333).abs() < 0.1);
         assert!(((c1_bounds.w + c2_bounds.w) - 100.0).abs() < 0.1);
@@ -2025,6 +2035,8 @@ pub(crate) mod tests {
         }
 
         ctx.root_attach(root);
+        // Exact flex geometry: no snapping to device pixels.
+        ctx.layout.set_pixel_snapping(false);
         ctx.compute_layout(400.0, 400.0);
 
         // Expected button width: (400 - 3 * 10) / 4 = 370 / 4 = 92.5

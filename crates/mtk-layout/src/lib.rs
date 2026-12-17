@@ -18,5 +18,5 @@ pub use types::{
     FlexDirection, FlexWrap, GridAutoFlow, GridPlacement, GridTemplate, GridTrack, GridTrackMax,
     Hierarchy, IntoPositionStrategy, JustifyContent, LayoutMode, Length, LengthArithmetic,
     LengthEdges, LengthKind, Overflow, PointerEvents, PositionStrategy, Rect, RenderCommand,
-    RenderCommandKind, Size, SizeKind, TextMetrics, TextNode, UnitContext, Vector2,
+    RenderCommandKind, Rounding, Size, SizeKind, TextMetrics, TextNode, UnitContext, Vector2,
 };

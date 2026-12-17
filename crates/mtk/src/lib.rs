@@ -912,6 +912,8 @@ impl Context {
                 self.layout.set_dirty(root);
             }
         }
+        // Boxes snap to the window's device pixels.
+        self.layout.set_scale_factor(self.scale_factor);
         let mut layout = std::mem::take(&mut self.layout);
         let mut sizing_func = self.text_sizing_func.take();
         let text_context = self.text_context.clone();
