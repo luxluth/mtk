@@ -236,10 +236,14 @@ impl Length {
     }
 
     /// Whether the length depends on the reference size (a percentage, or a
-    /// calc that may hold one).
+    /// calc that holds one).
     #[inline]
     pub fn is_relative(&self) -> bool {
-        matches!(self.tag(), TAG_PERCENT | TAG_CALC)
+        match self.tag() {
+            TAG_PERCENT => true,
+            TAG_CALC => self.program().unwrap().is_relative(),
+            _ => false,
+        }
     }
 
     /// The same unit with its value changed by `f`; `None` for a calc or
@@ -609,6 +613,7 @@ impl Rounding {
 pub struct CalcProgram {
     ops: Box<[CalcOp]>,
     depth: usize,
+    relative: bool,
 }
 
 impl CalcProgram {
@@ -618,6 +623,13 @@ impl CalcProgram {
 
     pub fn ops(&self) -> &[CalcOp] {
         &self.ops
+    }
+
+    /// Whether the program holds a percentage, so needs the reference size.
+    /// Without one it resolves from the units alone, like a plain length.
+    #[inline]
+    pub fn is_relative(&self) -> bool {
+        self.relative
     }
 
     /// Runs the program, in one pass over its ops.
@@ -718,9 +730,11 @@ impl LengthArithmetic {
             max = max.max(depth);
         }
         debug_assert_eq!(depth, 1, "a calc program leaves one value");
+        let relative = ops.iter().any(|op| matches!(op, CalcOp::Percent(_)));
         Self(Arc::new(CalcProgram {
             ops: ops.into_boxed_slice(),
             depth: max,
+            relative,
         }))
     }
 

@@ -2311,6 +2311,55 @@ mod tests {
         assert_eq!((c.x, c.y), (690.0, 250.0));
     }
 
+    /// A calc without a percentage is a definite length even where the
+    /// parent's size is unknown (sized by its content), and follows the
+    /// viewport like a plain viewport length.
+    #[test]
+    fn test_calc_without_percent_ignores_unknown_basis() {
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::Fill,
+                height: Size::Fill,
+                align_items: AlignItems::Start,
+                ..Default::default()
+            },
+        );
+        // Sized by its content on both axes.
+        let column = engine.create_node();
+        engine.set_constraints(
+            column,
+            Constraints {
+                flex_direction: FlexDirection::Column,
+                ..Default::default()
+            },
+        );
+        engine.append(root, column);
+        let child = engine.create_node();
+        engine.set_constraints(
+            child,
+            Constraints {
+                // calc(min(30vw, 52vh) * 1.5) of 800 × 600: 360.
+                width: Size::from(Length::Vw(0.3).min(Length::Vh(0.52)) * 1.5),
+                // calc(10vh + 10px) of 600: 70.
+                height: (Length::Vh(0.1) + Length::Px(10.0)).into(),
+                ..Default::default()
+            },
+        );
+        engine.append(column, child);
+        engine.root_attach(root);
+        engine.compute_layout(800.0, 600.0, dummy_measure);
+
+        let c = *engine.get_computed(child).unwrap();
+        assert_eq!((c.w, c.h), (360.0, 70.0));
+        assert_eq!(engine.get_computed(column).unwrap().h, 70.0);
+
+        engine.compute_layout(800.0, 1000.0, dummy_measure);
+        assert_eq!(engine.get_computed(child).unwrap().h, 110.0);
+    }
+
     /// Taffy holds calcs as raw pointers to their programs: a style keeps
     /// its programs alive even when the constraints that held them change
     /// without the node being marked dirty, until the style is rebuilt.

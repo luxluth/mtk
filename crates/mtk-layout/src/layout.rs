@@ -405,7 +405,11 @@ impl StyleBuilder<'_> {
     #[cold]
     #[inline(never)]
     fn slow_length(&mut self, l: &Length) -> TaffyLength {
-        match l.calc() {
+        // Only a calc that holds a percentage needs its basis: taffy resolves
+        // a calc handle to `auto` while the basis is unknown, so anything else
+        // is resolved now, like the plain viewport and `rem` lengths. Unit
+        // changes rebuild every style (`units_changed`), which keeps it fresh.
+        match l.calc().filter(|calc| calc.program().is_relative()) {
             Some(calc) => {
                 let program = calc.program();
                 self.calcs.push(program.clone());
