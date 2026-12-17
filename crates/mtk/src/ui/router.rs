@@ -818,6 +818,57 @@ mod tests {
         assert!(x > 600.0, "{x}");
     }
 
+    /// A placeholder holds the morphable's place, not just its size: an
+    /// absolute morphable took no room in its card, so neither does its
+    /// placeholder, and the card's in-flow content stays put during the
+    /// flight, on both sides.
+    #[test]
+    fn test_morph_placeholder_keeps_absolute_positioning() {
+        use crate::ui::morph::MorphViewExt;
+
+        let card = |label: &'static str| {
+            column((
+                text::<_, ()>("")
+                    .style(
+                        Style::new()
+                            .position(PositionStrategy::absolute().top(0.).left(0.))
+                            .width(Size::Percent(1.))
+                            .height(Size::Percent(1.)),
+                    )
+                    .morph("bg"),
+                text::<_, ()>(label),
+            ))
+            .style(Style::new().width(Size::Fixed(320)).height(Size::Fixed(64)))
+        };
+        let spec = PageTransition::fade().duration_ms(1000.0);
+        let r1 = router(1, card("source row")).transition(spec.clone());
+        let r2 = router(2, card("target row")).transition(spec);
+
+        let mut ctx = Context::new();
+        let mut el = View::<()>::build(&r1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&r1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::rebuild(&r2, &r1, &mut ctx, &mut el);
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&r2, &mut el, &(), Event::Tick { dt: 0.0 }, &mut ctx);
+        ctx.compute_layout(800.0, 600.0);
+
+        let flight = &el.active_morphs[0];
+        for (ph, label) in [
+            (flight.source_placeholder, "source row"),
+            (flight.target_placeholder, "target row"),
+        ] {
+            let card = ph.expect("placeholder").parent(&ctx).expect("in the card");
+            let row = card
+                .children(&ctx)
+                .into_iter()
+                .find(|n| n.get_text(&ctx) == Some(label))
+                .expect("row");
+            let card_y = card.get_computed(&ctx).unwrap().y;
+            assert_eq!(row.get_computed(&ctx).unwrap().y, card_y, "{label}");
+        }
+    }
+
     #[test]
     fn test_router_morph_rapid_transition_settles() {
         use crate::ui::morph::MorphViewExt;

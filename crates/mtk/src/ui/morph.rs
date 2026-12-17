@@ -344,6 +344,34 @@ pub struct ActiveMorphFlight {
     pub anim_start: Instant,
 }
 
+/// Puts an empty node where `node` sits, holding its place while `node`
+/// flies in a shuttle: same size, and everything that decides how it sits
+/// in its parent (positioning, margins, self-alignment, grid placement).
+/// An absolutely positioned node gets an absolute placeholder, which takes
+/// no room, as the node did.
+fn hold_place(ctx: &mut Context, node: Node, w: f32, h: f32) -> Node {
+    let own = node.get_constraints(ctx).unwrap_or_default();
+    let ph = ctx.create_node();
+    ph.update_constraints(ctx, |c| {
+        c.width = Size::Fixed(w.round().max(1.0) as u32);
+        c.height = Size::Fixed(h.round().max(1.0) as u32);
+        c.flex_grow = 0.0;
+        c.flex_shrink = 0.0;
+        c.positioning = own.positioning;
+        c.margin = own.margin;
+        c.align_self = own.align_self;
+        c.justify_self = own.justify_self;
+        c.grid_column = own.grid_column;
+        c.grid_row = own.grid_row;
+    });
+    if !ph.put_before(ctx, node)
+        && let Some(parent) = node.parent(ctx)
+    {
+        parent.append(ctx, ph);
+    }
+    ph
+}
+
 pub fn apply_morph_step(
     ctx: &mut Context,
     container: Node,
@@ -382,33 +410,8 @@ pub fn apply_morph_step(
                 flight.source_effects = Some(s_eff.clone());
                 flight.target_effects = Some(t_eff.clone());
 
-                let s_ph = ctx.create_node();
-                s_ph.update_constraints(ctx, |c| {
-                    c.width = Size::Fixed(s.w.round().max(1.0) as u32);
-                    c.height = Size::Fixed(s.h.round().max(1.0) as u32);
-                    c.flex_grow = 0.0;
-                    c.flex_shrink = 0.0;
-                });
-                if !s_ph.put_before(ctx, flight.source_node)
-                    && let Some(parent) = flight.source_node.parent(ctx)
-                {
-                    parent.append(ctx, s_ph);
-                }
-                flight.source_placeholder = Some(s_ph);
-
-                let t_ph = ctx.create_node();
-                t_ph.update_constraints(ctx, |c| {
-                    c.width = Size::Fixed(t.w.round().max(1.0) as u32);
-                    c.height = Size::Fixed(t.h.round().max(1.0) as u32);
-                    c.flex_grow = 0.0;
-                    c.flex_shrink = 0.0;
-                });
-                if !t_ph.put_before(ctx, flight.target_node)
-                    && let Some(parent) = flight.target_node.parent(ctx)
-                {
-                    parent.append(ctx, t_ph);
-                }
-                flight.target_placeholder = Some(t_ph);
+                flight.source_placeholder = Some(hold_place(ctx, flight.source_node, s.w, s.h));
+                flight.target_placeholder = Some(hold_place(ctx, flight.target_node, t.w, t.h));
 
                 if flight.transition.morph_effects {
                     ctx.morph_suppressed_nodes.insert(flight.source_node);
