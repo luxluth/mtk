@@ -818,6 +818,89 @@ mod tests {
         assert!(x > 600.0, "{x}");
     }
 
+    /// The order flights paint in, by morph id, with `lifted` given
+    /// `.morph_z(z)` on the target side.
+    fn flight_paint_order(lifted: Option<(&'static str, i32)>) -> Vec<String> {
+        use crate::ui::morph::MorphViewExt;
+
+        let ids = ["bg", "cover", "title"];
+        let page = |top: f32, target: bool| {
+            let parts: Vec<_> = ids
+                .iter()
+                .map(|&id| {
+                    let v = text::<_, ()>(id)
+                        .style(
+                            Style::new()
+                                .position(PositionStrategy::absolute().top(top).left(0.))
+                                .width(Size::Fixed(100))
+                                .height(Size::Fixed(50))
+                                .bg_color(crate::rgb!(200, 0, 0)),
+                        )
+                        .morph(id);
+                    match lifted {
+                        Some((lid, z)) if target && lid == id => v.morph_z(z),
+                        _ => v,
+                    }
+                })
+                .collect();
+            column(parts).style(
+                Style::new()
+                    .width(Size::Fixed(800))
+                    .height(Size::Fixed(600)),
+            )
+        };
+        let spec = PageTransition::fade().duration_ms(1000.0);
+        let r1 = router(1, page(0.0, false)).transition(spec.clone());
+        let r2 = router(2, page(300.0, true)).transition(spec);
+
+        let mut ctx = Context::new();
+        let mut el = View::<()>::build(&r1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&r1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::rebuild(&r2, &r1, &mut ctx, &mut el);
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&r2, &mut el, &(), Event::Tick { dt: 0.0 }, &mut ctx);
+        ctx.compute_layout(800.0, 600.0);
+        ctx.build_render_list(crate::style::Rect::new(0.0, 0.0, 800.0, 600.0));
+
+        let shuttles: Vec<(Node, String)> = el
+            .active_morphs
+            .iter()
+            .map(|f| (f.shuttle_node.expect("shuttle"), f.id.to_string()))
+            .collect();
+        let mut order = Vec::new();
+        for cmd in ctx.render_list() {
+            let node = cmd.node();
+            if let Some((_, id)) = shuttles
+                .iter()
+                .find(|(s, _)| node == *s || node.is_descendant_of(&ctx, *s))
+                && order.last() != Some(id)
+            {
+                order.push(id.clone());
+            }
+        }
+        order
+    }
+
+    /// Flights paint in declaration order, unless `.morph_z()` lifts one.
+    #[test]
+    fn test_morph_z_orders_flights() {
+        assert_eq!(flight_paint_order(None), ["bg", "cover", "title"]);
+        assert_eq!(
+            flight_paint_order(Some(("bg", 1))),
+            ["cover", "title", "bg"]
+        );
+        assert_eq!(
+            flight_paint_order(Some(("title", -1))),
+            ["title", "bg", "cover"]
+        );
+        // Far below: still a flight above the pages, under the others.
+        assert_eq!(
+            flight_paint_order(Some(("cover", -500))),
+            ["cover", "bg", "title"]
+        );
+    }
+
     /// A placeholder holds the morphable's place, not just its size: an
     /// absolute morphable took no room in its card, so neither does its
     /// placeholder, and the card's in-flow content stays put during the

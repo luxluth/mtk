@@ -70,6 +70,10 @@ pub struct MorphTransition {
     pub cross_fade_end: f32,
     /// Whether visual effects (corner radius, box shadows, borders, bg color) are interpolated.
     pub morph_effects: bool,
+    /// Stacking order of the flight among the transition's other flights:
+    /// a higher value paints above. Flights with the same value paint in
+    /// the order their targets appear in the incoming view. Default 0.
+    pub z: i32,
 }
 
 impl Default for MorphTransition {
@@ -80,6 +84,7 @@ impl Default for MorphTransition {
             cross_fade_start: 0.35,
             cross_fade_end: 0.65,
             morph_effects: true,
+            z: 0,
         }
     }
 }
@@ -126,6 +131,20 @@ impl MorphTransition {
         self.morph_effects = morph;
         self
     }
+
+    /// Sets the flight's stacking order among the transition's flights: a
+    /// higher value paints above. See [`MorphTransition::z`].
+    pub fn z(mut self, z: i32) -> Self {
+        self.z = z;
+        self
+    }
+
+    /// The shuttle's z-index: above the pages (at 100 for a flight's default
+    /// order), offset by `z`. Kept away from 0, which would inherit the
+    /// container's z-index instead of setting one.
+    pub(crate) fn shuttle_z_index(&self) -> i32 {
+        100i32.saturating_add(self.z.max(-99))
+    }
 }
 
 /// Metadata stored in [`Context`] for a registered morphable element.
@@ -155,7 +174,8 @@ pub struct Morphable<Id, V> {
 /// Wraps a view to mark it as a shared morphable element across page transitions.
 ///
 /// Flights paint in the order their targets appear in the incoming view: a
-/// background declared before the content flies under it.
+/// background declared before the content flies under it. Use
+/// [`Morphable::morph_z`] to lift a flight above (or below) the others.
 ///
 /// Morphables do not nest: a flight carries the whole source and target
 /// subtrees, so a morphable inside another one rides along with the outer
@@ -209,6 +229,16 @@ impl<Id, V> Morphable<Id, V> {
     /// Configures the organic cross-fade window.
     pub fn cross_fade_window(mut self, start: f32, end: f32) -> Self {
         self.transition = self.transition.cross_fade_window(start, end);
+        self
+    }
+
+    /// Sets the flight's stacking order among the transition's other
+    /// flights: a higher value paints above, whatever the declaration
+    /// order. Flights with the same value (0 by default) paint in the order
+    /// their targets appear in the incoming view. The target side's value
+    /// is the one used.
+    pub fn morph_z(mut self, z: i32) -> Self {
+        self.transition = self.transition.z(z);
         self
     }
 
@@ -443,7 +473,7 @@ pub fn apply_morph_step(
                     c.width = Size::Fixed(s_rect.w.round().max(1.0) as u32);
                     c.height = Size::Fixed(s_rect.h.round().max(1.0) as u32);
                     c.overflow = Overflow::Visible;
-                    c.z_index = 100;
+                    c.z_index = flight.transition.shuttle_z_index();
                 });
                 shuttle.set_effects(ctx, s_eff);
                 container.append(ctx, shuttle);
