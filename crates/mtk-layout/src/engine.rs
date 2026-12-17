@@ -781,8 +781,11 @@ impl LayoutEngine {
                     (snap(c.y + c.h) - y).max(0.0),
                 )
             };
-            c.content_w = grow(c.content_w).max(w);
-            c.content_h = grow(c.content_h).max(h);
+            // The content's far edge snaps like the box's own, from the exact
+            // position: content that fits keeps exactly the box's size, so
+            // no stray device pixel shows a scrollbar.
+            c.content_w = (snap(c.x + c.content_w) - x).max(w);
+            c.content_h = (snap(c.y + c.content_h) - y).max(h);
             (c.x, c.y, c.w, c.h) = (x, y, w, h);
         }
     }
@@ -2786,5 +2789,70 @@ mod tests {
         // A whole size stays as it is.
         let s = engine.computed.get(spacer).unwrap();
         assert_eq!((s.x, s.w), (0.0, 10.0));
+    }
+
+    /// Content that fits its scroll container snaps to the container's size
+    /// at a fractional scale: no scrollbar, nothing to scroll.
+    #[test]
+    fn test_pixel_snapping_keeps_fitting_content_unscrollable() {
+        let mut engine = LayoutEngine::new();
+        engine.set_scale_factor(1.2);
+        let root = engine.create_node();
+        engine.set_constraints(
+            root,
+            Constraints {
+                width: Size::px(400.0),
+                height: Size::px(200.0),
+                align_items: AlignItems::Start,
+                ..Default::default()
+            },
+        );
+        engine.root_attach(root);
+        let lead = engine.create_node();
+        engine.set_constraints(
+            lead,
+            Constraints {
+                width: Size::px(0.1),
+                height: Size::px(1.0),
+                ..Default::default()
+            },
+        );
+        engine.append(root, lead);
+        let scroller = engine.create_node();
+        engine.set_constraints(
+            scroller,
+            Constraints {
+                width: Size::px(300.3),
+                height: Size::px(100.3),
+                overflow: Overflow::Scroll,
+                scrollbar_visible: true,
+                ..Default::default()
+            },
+        );
+        engine.append(root, scroller);
+        let child = engine.create_node();
+        engine.set_constraints(
+            child,
+            Constraints {
+                width: Size::percent(1.0),
+                height: Size::percent(1.0),
+                ..Default::default()
+            },
+        );
+        engine.append(scroller, child);
+        engine.compute_layout(400.0, 200.0, dummy_measure);
+        engine.build_render_list(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 200.0,
+        });
+
+        let c = *engine.get_computed(scroller).unwrap();
+        assert_eq!((c.content_w, c.content_h), (c.w, c.h));
+        assert!(!engine.render_list.iter().any(|cmd| matches!(
+            cmd.kind,
+            RenderCommandKind::ScrollbarH | RenderCommandKind::ScrollbarV
+        )));
     }
 }
