@@ -237,6 +237,9 @@ impl View<String> for InputText {
         editor.set_text("");
 
         ctx.register_focusable(node);
+        // An I-beam over the field, like a browser's; a style's `cursor`
+        // overrides it.
+        ctx.set_widget_cursor(node, Some(crate::CursorIcon::Text));
 
         let caret = ctx.create_node();
         node.append(ctx, caret);
@@ -720,6 +723,41 @@ impl View<String> for InputText {
 mod tests {
     use super::*;
     use crate::style::{Edges, Size, Style, VerticalAlignment};
+
+    /// Text fields show an I-beam, through any style that sets no pointer
+    /// shape (the widget's own `style` or a `StyledView` around it); a
+    /// style's shape wins.
+    #[test]
+    fn test_text_fields_show_an_i_beam() {
+        use crate::CursorIcon;
+        use crate::ui::ViewStyleExt;
+        use crate::ui::widgets::text_area;
+
+        fn shape<V: View<String>>(view: V) -> CursorIcon {
+            let mut ctx = Context::new();
+            let mut el = view.build(&mut ctx);
+            let node = view.get_node(&el);
+            let icon = ctx.resolve_cursor(&[node]);
+            view.teardown(&mut ctx, &mut el);
+            assert!(ctx.widget_cursors.is_empty() && ctx.node_cursors.is_empty());
+            icon
+        }
+        let padded = || Style::new().padding(Edges::all(8.0));
+
+        assert_eq!(shape(input_text()), CursorIcon::Text);
+        assert_eq!(shape(text_area()), CursorIcon::Text);
+        assert_eq!(shape(input_text().style(padded())), CursorIcon::Text);
+        assert_eq!(shape(ViewStyleExt::style(input_text(), padded())), CursorIcon::Text);
+        assert_eq!(shape(ViewStyleExt::style(text_area(), padded())), CursorIcon::Text);
+        assert_eq!(
+            shape(input_text().style(padded().cursor(CursorIcon::Pointer))),
+            CursorIcon::Pointer
+        );
+        assert_eq!(
+            shape(ViewStyleExt::style(text_area(), padded().cursor(CursorIcon::NotAllowed))),
+            CursorIcon::NotAllowed
+        );
+    }
 
     #[test]
     fn test_input_text_vertical_alignment_preservation() {

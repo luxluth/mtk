@@ -156,6 +156,9 @@ impl View<String> for TextArea {
         editor.set_text("");
 
         ctx.register_focusable(node);
+        // An I-beam over the field, like a browser's; a style's `cursor`
+        // overrides it.
+        ctx.set_widget_cursor(node, Some(crate::CursorIcon::Text));
 
         let caret = ctx.create_node();
         node.append(ctx, caret);

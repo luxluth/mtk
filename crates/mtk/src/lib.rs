@@ -152,6 +152,10 @@ pub struct Context {
     pub captured_pointer: Option<PointerCapture>,
     /// Pointer shapes set by styles (`Style::cursor`), by node.
     pub node_cursors: HashMap<Node, CursorIcon>,
+    /// Pointer shapes widgets give their own nodes (an I-beam over a text
+    /// input), like a browser's built-in styles: a style's shape on the
+    /// same node wins, and a style without one leaves them alone.
+    pub widget_cursors: HashMap<Node, CursorIcon>,
     /// A pointer shape that wins over every style (`set_cursor_icon`).
     pub cursor_override: Option<CursorIcon>,
     /// The shape last given to the window.
@@ -249,6 +253,7 @@ impl Context {
             safe_area: Edges::all(0.0),
             captured_pointer: None,
             node_cursors: HashMap::new(),
+            widget_cursors: HashMap::new(),
             cursor_override: None,
             applied_cursor: CursorIcon::Default,
             last_press: None,
@@ -779,6 +784,24 @@ impl Context {
         };
     }
 
+    /// Sets the pointer shape a widget gives its own `node`, or clears it:
+    /// shown while the pointer is over the node, unless a style on the node
+    /// sets one ([`Style::cursor`](crate::style::Style::cursor)).
+    pub fn set_widget_cursor(&mut self, node: Node, icon: Option<CursorIcon>) {
+        match icon {
+            Some(icon) => self.widget_cursors.insert(node, icon),
+            None => self.widget_cursors.remove(&node),
+        };
+    }
+
+    /// The shape `node` asks for: its style's, else its widget's.
+    fn node_cursor(&self, node: Node) -> Option<CursorIcon> {
+        self.node_cursors
+            .get(&node)
+            .or_else(|| self.widget_cursors.get(&node))
+            .copied()
+    }
+
     /// The pointer shape for the pointer over `hit_nodes` (topmost first):
     /// the override if one is set; else, while a node holds pointer
     /// capture, the shape of that node or its closest ancestor that sets
@@ -791,8 +814,8 @@ impl Context {
         if let Some(cap) = &self.captured_pointer {
             let mut node = Some(cap.node);
             while let Some(n) = node {
-                if let Some(icon) = self.node_cursors.get(&n) {
-                    return *icon;
+                if let Some(icon) = self.node_cursor(n) {
+                    return icon;
                 }
                 node = n.parent(self);
             }
@@ -800,7 +823,7 @@ impl Context {
         }
         hit_nodes
             .iter()
-            .find_map(|n| self.node_cursors.get(n).copied())
+            .find_map(|n| self.node_cursor(*n))
             .unwrap_or_default()
     }
 
@@ -992,6 +1015,7 @@ impl Context {
         let ensure_visible_requests = &mut self.ensure_visible_requests;
         let node_sources = &mut self.node_sources;
         let node_cursors = &mut self.node_cursors;
+        let widget_cursors = &mut self.widget_cursors;
         let focused_node = &mut self.focused_node;
         let focusable_nodes = &mut self.focusable_nodes;
         let highlight_node = &mut self.highlight_node;
@@ -1013,6 +1037,7 @@ impl Context {
             ensure_visible_requests.remove(&n);
             node_sources.remove(&n);
             node_cursors.remove(&n);
+            widget_cursors.remove(&n);
             morph_suppressed_nodes.remove(&n);
             if let Some(info) = morph_registry.remove(&n)
                 && let Some(list) = morph_nodes_by_id.get_mut(&info.id)
