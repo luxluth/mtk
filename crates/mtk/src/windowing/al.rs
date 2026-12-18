@@ -123,6 +123,8 @@ where
     a11y_rx: Receiver<crate::accessibility::adapter::A11yEvent>,
 }
 
+/// A window size in logical pixels, the units layout uses: a window asked
+/// to be 680 × 440 covers 850 × 550 device pixels at a scale factor of 1.25.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowDimension {
     pub width: u32,
@@ -150,10 +152,10 @@ impl From<(u32, u32)> for WindowDimension {
 
 impl From<WindowDimension> for winit::dpi::Size {
     fn from(value: WindowDimension) -> Self {
-        winit::dpi::Size::Physical(PhysicalSize {
-            width: value.width,
-            height: value.height,
-        })
+        winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(
+            value.width as f64,
+            value.height as f64,
+        ))
     }
 }
 
@@ -2369,6 +2371,16 @@ where
 mod tests {
     use super::*;
     use crate::ui::widgets::text;
+
+    /// Window sizes are logical pixels, like layout: at a scale factor of
+    /// 1.25 a 680 × 440 window covers 850 × 550 device pixels, it does not
+    /// shrink to 544 × 352.
+    #[test]
+    fn test_window_dimensions_are_logical() {
+        let size: winit::dpi::Size = WindowDimension::new(680, 440).into();
+        assert_eq!(size.to_physical::<u32>(1.25), PhysicalSize::new(850, 550));
+        assert_eq!(size.to_logical::<u32>(1.25), winit::dpi::LogicalSize::new(680, 440));
+    }
 
     fn window_size<V>(_: fn() -> V) -> usize
     where
