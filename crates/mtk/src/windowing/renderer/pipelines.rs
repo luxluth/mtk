@@ -11,7 +11,10 @@ pub struct ImmediateData {
     pub screen_size: [f32; 2],
     pub quad_size: [f32; 2],
     pub alpha: f32,
-    pub _pad0: f32,
+    /// 1 when the texture holds premultiplied colors (an SVG raster from
+    /// resvg): the shader divides them back out before blending. 0 for
+    /// straight alpha (images, canvases).
+    pub premultiplied: f32,
     pub border_radii: [f32; 4], // tl, tr, br, bl
     pub border_color: [f32; 4],
     pub shadow_color: [f32; 4],
@@ -390,6 +393,32 @@ mod tests {
     /// Like [`render_solid_alpha`], with every channel of each pixel.
     fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
         use wgpu::util::DeviceExt;
+        render_rgba(w, h, |device, _, pipelines, pass| {
+            let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(quads),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            pass.set_pipeline(&pipelines.solid);
+            pass.set_bind_group(0, &pipelines.dummy_solid_bind_group, &[]);
+            pass.set_immediates(
+                0,
+                bytemuck::bytes_of(&SolidPushConstants {
+                    screen_size: [w as f32, h as f32],
+                }),
+            );
+            pass.set_vertex_buffer(0, vertices.slice(..));
+            pass.draw(0..6, 0..quads.len() as u32);
+        })
+    }
+
+    /// Runs `draw` in a render pass over a transparent `w`×`h` target and
+    /// reads back every pixel, row by row. `None` without a GPU.
+    fn render_rgba(
+        w: u32,
+        h: u32,
+        draw: impl FnOnce(&wgpu::Device, &wgpu::Queue, &Pipelines, &mut wgpu::RenderPass<'_>),
+    ) -> Option<Vec<[u8; 4]>> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -427,11 +456,6 @@ mod tests {
             texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: None,
-            contents: bytemuck::cast_slice(quads),
-            usage: wgpu::BufferUsages::VERTEX,
-        });
         let bytes_per_row = (w * 4).div_ceil(256) * 256;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -453,16 +477,7 @@ mod tests {
                 })],
                 ..Default::default()
             });
-            pass.set_pipeline(&pipelines.solid);
-            pass.set_bind_group(0, &pipelines.dummy_solid_bind_group, &[]);
-            pass.set_immediates(
-                0,
-                bytemuck::bytes_of(&SolidPushConstants {
-                    screen_size: [w as f32, h as f32],
-                }),
-            );
-            pass.set_vertex_buffer(0, vertices.slice(..));
-            pass.draw(0..6, 0..quads.len() as u32);
+            draw(&device, &queue, &pipelines, &mut pass);
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),
@@ -586,5 +601,96 @@ mod tests {
         let [r, g, b, a] = pixels[4 * 8 + 4];
         assert!((23..=24).contains(&r), "r = {r}");
         assert_eq!((r, r, 255), (g, b, a));
+    }
+
+    /// An SVG raster is premultiplied (resvg): its anti-aliased edges keep
+    /// their coverage. A white pixel at half coverage, stored as
+    /// (128, 128, 128, 128), comes out at 128 over transparent black, not
+    /// at 64 as when the alpha is applied twice, which broke thin strokes
+    /// up. The same texel read as straight alpha (an image) stays as before.
+    #[test]
+    fn test_premultiplied_textures_keep_their_coverage() {
+        let draw_texel = |premultiplied: f32| {
+            render_rgba(4, 4, |device, queue, pipelines, pass| {
+                let size = wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: None,
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    &[128u8; 4 * 16],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * 4),
+                        rows_per_image: Some(4),
+                    },
+                    size,
+                );
+                let view = texture.create_view(&Default::default());
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: None,
+                    layout: &pipelines.texture_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&pipelines.texture_sampler),
+                        },
+                    ],
+                });
+                let immediate = ImmediateData {
+                    color: [1.0; 4],
+                    pos: [0.0, 0.0],
+                    screen_size: [4.0, 4.0],
+                    quad_size: [4.0, 4.0],
+                    alpha: 1.0,
+                    premultiplied,
+                    border_radii: [0.0; 4],
+                    border_color: [0.0; 4],
+                    shadow_color: [0.0; 4],
+                    border_widths: [0.0; 4],
+                    shadow_offset: [0.0; 2],
+                    shadow_blur: 0.0,
+                    shadow_spread: 0.0,
+                    shadow_inset: 0.0,
+                    vibrancy: 0.0,
+                    vibrancy_darkness: 0.0,
+                    passes: 0.0,
+                    image_rect: [0.0; 4],
+                    transform: [1.0, 0.0, 0.0, 1.0],
+                    translate: [0.0; 2],
+                    _pad1: [0.0; 2],
+                    clip_rect: [0.0; 4],
+                    clip_radii: [0.0; 4],
+                };
+                pass.set_pipeline(&pipelines.texture);
+                pass.set_bind_group(0, &bind_group, &[]);
+                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+                pass.draw(0..6, 0..1);
+            })
+            .map(|p| p[4 + 1])
+        };
+        let Some(svg) = draw_texel(1.0) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let image = draw_texel(0.0).unwrap();
+        assert!((127..=129).contains(&svg[0]), "premultiplied texel: {svg:?}");
+        assert!((63..=65).contains(&image[0]), "straight texel: {image:?}");
     }
 }

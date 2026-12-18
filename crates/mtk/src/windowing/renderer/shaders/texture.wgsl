@@ -4,7 +4,8 @@ struct ImmediateData {
     screen_size: vec2<f32>,
     quad_size: vec2<f32>,
     alpha: f32,
-    _pad0: f32,
+    // 1: the texture holds premultiplied colors (SVG rasters).
+    premultiplied: f32,
     border_radii: vec4<f32>, // tl, tr, br, bl
     border_color: vec4<f32>,
     shadow_color: vec4<f32>,
@@ -215,6 +216,13 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     // Sampled unconditionally (uniform control flow), then masked: outside
     // the image rect (a contain letterbox) is transparent.
     var sampled = textureSample(t_texture, s_sampler, clamp(raw_uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+    // Sampled (and filtered) premultiplied, which keeps edges right when the
+    // texture is scaled; back to straight alpha for the rest of the shader
+    // and the blend, which would otherwise apply the alpha a second time
+    // and thin every anti-aliased edge.
+    if imm.premultiplied > 0.5 && sampled.a > 0.0 {
+        sampled = vec4<f32>(sampled.rgb / sampled.a, sampled.a);
+    }
     let inside = all(raw_uv >= vec2<f32>(0.0)) && all(raw_uv <= vec2<f32>(1.0));
     sampled = sampled * imm.color * select(0.0, 1.0, inside);
 
