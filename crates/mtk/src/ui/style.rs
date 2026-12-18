@@ -1261,6 +1261,46 @@ mod tests {
     /// The pointer's shape comes from the topmost hovered view that sets
     /// one, stays with a view holding pointer capture, gives way to
     /// `set_cursor_icon`, and goes away with its node.
+    /// Over a scroll container's scrollbar the pointer is an arrow: the
+    /// bar is drawn over the container's content, so neither the container
+    /// (an I-beam, like a text area) nor its content (a hand) decides.
+    #[test]
+    fn test_scrollbar_shows_the_arrow() {
+        use crate::{CursorIcon, Size};
+        let mut ctx = Context::new();
+        let area = ctx.create_node();
+        area.update_constraints(&mut ctx, |c| {
+            c.width = Size::px(100.0);
+            c.height = Size::px(40.0);
+            c.overflow = crate::Overflow::Scroll;
+        });
+        let content = ctx.create_node();
+        content.update_constraints(&mut ctx, |c| {
+            c.width = Size::px(100.0);
+            c.height = Size::px(200.0);
+        });
+        area.append(&mut ctx, content);
+        ctx.root_attach(area);
+        ctx.compute_layout(800.0, 600.0);
+        ctx.set_widget_cursor(area, Some(CursorIcon::Text));
+        ctx.set_node_cursor(content, Some(CursorIcon::Pointer));
+        let hits = [content, area];
+
+        assert_eq!(ctx.resolve_cursor(&hits, (20.0, 20.0)), CursorIcon::Pointer);
+        assert_eq!(ctx.resolve_cursor(&[area], (20.0, 20.0)), CursorIcon::Text);
+        // The vertical bar, along the right edge.
+        assert_eq!(ctx.resolve_cursor(&hits, (95.0, 20.0)), CursorIcon::Default);
+        assert_eq!(ctx.resolve_cursor(&[area], (95.0, 20.0)), CursorIcon::Default);
+        // The content fits the width: no horizontal bar at the bottom.
+        assert_eq!(ctx.resolve_cursor(&hits, (20.0, 38.0)), CursorIcon::Pointer);
+
+        // Without overflow there is no bar.
+        content.update_constraints(&mut ctx, |c| c.height = Size::px(20.0));
+        ctx.compute_layout(800.0, 600.0);
+        assert_eq!(ctx.resolve_cursor(&hits, (95.0, 10.0)), CursorIcon::Pointer);
+        assert_eq!(ctx.resolve_cursor(&[area], (95.0, 30.0)), CursorIcon::Text);
+    }
+
     #[test]
     fn test_style_cursor_resolution() {
         use crate::{CursorGrabPolicy, CursorIcon};
@@ -1275,8 +1315,8 @@ mod tests {
         let hits = [child, parent];
 
         // Nothing hovered yet: the child sets no shape, the parent does.
-        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::Pointer);
-        assert_eq!(ctx.resolve_cursor(&[]), CursorIcon::Default);
+        assert_eq!(ctx.resolve_cursor(&hits, (1.0, 1.0)), CursorIcon::Pointer);
+        assert_eq!(ctx.resolve_cursor(&[], (1.0, 1.0)), CursorIcon::Default);
 
         // Hovering the child gives it its hover shape.
         let _ = View::<()>::handle_event(
@@ -1292,18 +1332,18 @@ mod tests {
             },
             &mut ctx,
         );
-        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::ColResize);
+        assert_eq!(ctx.resolve_cursor(&hits, (1.0, 1.0)), CursorIcon::ColResize);
 
         // While the child holds capture, its shape stays wherever the pointer is.
         ctx.capture_pointer(child, CursorGrabPolicy::Normal);
-        assert_eq!(ctx.resolve_cursor(&[]), CursorIcon::ColResize);
+        assert_eq!(ctx.resolve_cursor(&[], (1.0, 1.0)), CursorIcon::ColResize);
         ctx.release_pointer();
 
         // An override wins, and clearing it hands the pointer back.
         ctx.set_cursor_icon(Some(CursorIcon::Wait));
-        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::Wait);
+        assert_eq!(ctx.resolve_cursor(&hits, (1.0, 1.0)), CursorIcon::Wait);
         ctx.set_cursor_icon(None);
-        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::ColResize);
+        assert_eq!(ctx.resolve_cursor(&hits, (1.0, 1.0)), CursorIcon::ColResize);
 
         View::<()>::teardown(&view, &mut ctx, &mut el);
         assert!(ctx.node_cursors.is_empty());

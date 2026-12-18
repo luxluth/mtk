@@ -618,7 +618,10 @@ mod tests {
             top_addr - PROBE_ADDR.with(|a| a.get())
         }
         let used = stack_used(&v, &mut ctx, &mut el);
-        assert!(used < 16 * 1024, "4 levels of Either used {used} bytes of stack");
+        assert!(
+            used < 16 * 1024,
+            "4 levels of Either used {used} bytes of stack"
+        );
         View::<()>::teardown(&v, &mut ctx, &mut el);
     }
 

@@ -737,7 +737,7 @@ mod tests {
             let mut ctx = Context::new();
             let mut el = view.build(&mut ctx);
             let node = view.get_node(&el);
-            let icon = ctx.resolve_cursor(&[node]);
+            let icon = ctx.resolve_cursor(&[node], (1.0, 1.0));
             view.teardown(&mut ctx, &mut el);
             assert!(ctx.widget_cursors.is_empty() && ctx.node_cursors.is_empty());
             icon
@@ -747,14 +747,23 @@ mod tests {
         assert_eq!(shape(input_text()), CursorIcon::Text);
         assert_eq!(shape(text_area()), CursorIcon::Text);
         assert_eq!(shape(input_text().style(padded())), CursorIcon::Text);
-        assert_eq!(shape(ViewStyleExt::style(input_text(), padded())), CursorIcon::Text);
-        assert_eq!(shape(ViewStyleExt::style(text_area(), padded())), CursorIcon::Text);
+        assert_eq!(
+            shape(ViewStyleExt::style(input_text(), padded())),
+            CursorIcon::Text
+        );
+        assert_eq!(
+            shape(ViewStyleExt::style(text_area(), padded())),
+            CursorIcon::Text
+        );
         assert_eq!(
             shape(input_text().style(padded().cursor(CursorIcon::Pointer))),
             CursorIcon::Pointer
         );
         assert_eq!(
-            shape(ViewStyleExt::style(text_area(), padded().cursor(CursorIcon::NotAllowed))),
+            shape(ViewStyleExt::style(
+                text_area(),
+                padded().cursor(CursorIcon::NotAllowed)
+            )),
             CursorIcon::NotAllowed
         );
     }

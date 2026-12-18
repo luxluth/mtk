@@ -81,6 +81,13 @@ pub struct ClipboardState {
     pub last_text: Option<String>,
 }
 
+/// A scroll container's scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollbarAxis {
+    Vertical,
+    Horizontal,
+}
+
 /// The central coordinator and state container for the MTK user interface runtime.
 ///
 /// `Context` acts as the primary bridge between high-level Rust [`View`](crate::ui::View) declarations
@@ -807,7 +814,7 @@ impl Context {
     /// capture, the shape of that node or its closest ancestor that sets
     /// one; else the shape of the topmost hit node that sets one; else the
     /// default arrow.
-    pub fn resolve_cursor(&self, hit_nodes: &[Node]) -> CursorIcon {
+    pub fn resolve_cursor(&self, hit_nodes: &[Node], pointer: (f32, f32)) -> CursorIcon {
         if let Some(icon) = self.cursor_override {
             return icon;
         }
@@ -821,15 +828,80 @@ impl Context {
             }
             return CursorIcon::Default;
         }
-        hit_nodes
+        // A scrollbar is drawn over its node's content: over one, the
+        // arrow, whatever the node and its descendants ask for.
+        let (x, y) = pointer;
+        let bar_owner = hit_nodes
             .iter()
-            .find_map(|n| self.node_cursor(*n))
-            .unwrap_or_default()
+            .copied()
+            .find(|n| self.scrollbar_at(*n, x, y).is_some());
+        for &n in hit_nodes {
+            if let Some(owner) = bar_owner {
+                if n == owner {
+                    return CursorIcon::Default;
+                }
+                if n.is_descendant_of(self, owner) {
+                    continue;
+                }
+            }
+            if let Some(icon) = self.node_cursor(n) {
+                return icon;
+            }
+        }
+        CursorIcon::Default
+    }
+
+    /// Which of `node`'s scrollbars the point (`x`, `y`, window
+    /// coordinates) is over, if any: the zone along its right edge (the
+    /// vertical bar) or its bottom edge (the horizontal one), at least
+    /// 12 px thick, where a press grabs the bar. Only a scroll container
+    /// whose content overflows on that axis has one.
+    pub(crate) fn scrollbar_at(&self, node: Node, x: f32, y: f32) -> Option<ScrollbarAxis> {
+        let constraints = self.layout.get_constraints(node.0)?;
+        if !matches!(
+            constraints.overflow,
+            crate::Overflow::Scroll | crate::Overflow::Auto
+        ) || !constraints.scrollbar_visible
+        {
+            return None;
+        }
+        let sb_style = node.get_scrollbar_style(self).unwrap_or_default();
+        if sb_style.visibility == crate::style::ScrollbarVisibility::Never {
+            return None;
+        }
+        let computed = node.get_computed(self)?;
+        let zone = (sb_style.width + sb_style.margin * 2.0).max(12.0);
+
+        let content_h = node.compute_content_height(self);
+        if content_h > computed.h
+            && x >= computed.x + computed.w - zone
+            && x <= computed.x + computed.w
+        {
+            return Some(ScrollbarAxis::Vertical);
+        }
+        let content_w = computed.content_w.max(computed.w);
+        if content_w > computed.w
+            && y >= computed.y + computed.h - zone
+            && y <= computed.y + computed.h
+        {
+            return Some(ScrollbarAxis::Horizontal);
+        }
+        None
     }
 
     /// Gives the window the pointer shape for `hit_nodes`, if it changed.
-    pub(crate) fn apply_cursor(&mut self, hit_nodes: &[Node]) {
-        let icon = self.resolve_cursor(hit_nodes);
+    /// `scrollbar_drag`: a scrollbar's thumb is held, so the arrow stays
+    /// wherever the pointer goes, unless an override is set.
+    pub(crate) fn apply_cursor(
+        &mut self,
+        hit_nodes: &[Node],
+        pointer: (f32, f32),
+        scrollbar_drag: bool,
+    ) {
+        let icon = match self.cursor_override {
+            None if scrollbar_drag => CursorIcon::Default,
+            _ => self.resolve_cursor(hit_nodes, pointer),
+        };
         if icon != self.applied_cursor {
             self.applied_cursor = icon;
             if let Some(window) = self.window.as_ref() {

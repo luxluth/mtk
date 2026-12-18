@@ -15,9 +15,9 @@ use winit::{
 };
 
 use crate::{
-    Context, Node, TextStyle,
+    Context, Node, ScrollbarAxis, TextStyle,
     command::{Command, IntoCommand},
-    style::{Rect, ScrollbarVisibility},
+    style::Rect,
     ui::{Event, ScrollContext, ScrollSource, ThumbScrollContext, View, event::EventResult},
     windowing::renderer::Renderer,
 };
@@ -561,21 +561,18 @@ where
             {
                 if pressed {
                     for node in hit_nodes.iter() {
-                        let constraints = node.get_constraints(&self.context).unwrap_or_default();
-                        let sb_style = node.get_scrollbar_style(&self.context).unwrap_or_default();
-                        if (constraints.overflow == crate::Overflow::Scroll
-                            || constraints.overflow == crate::Overflow::Auto)
-                            && constraints.scrollbar_visible
-                            && sb_style.visibility != ScrollbarVisibility::Never
+                        // The same zone the pointer shows the arrow over.
+                        let axis = self.context.scrollbar_at(*node, x, y);
+                        if let Some(axis) = axis
                             && let Some(computed) = node.get_computed(&self.context)
                         {
-                            let content_h = node.compute_content_height(&self.context);
-                            let max_scroll_y = (content_h - computed.h).max(0.0);
-                            let hit_zone_w = (sb_style.width + sb_style.margin * 2.0).max(12.0);
-                            if max_scroll_y > 0.0
-                                && x >= computed.x + computed.w - hit_zone_w
-                                && x <= computed.x + computed.w
-                            {
+                            let constraints =
+                                node.get_constraints(&self.context).unwrap_or_default();
+                            let sb_style =
+                                node.get_scrollbar_style(&self.context).unwrap_or_default();
+                            if axis == ScrollbarAxis::Vertical {
+                                let content_h = node.compute_content_height(&self.context);
+                                let max_scroll_y = (content_h - computed.h).max(0.0);
                                 let cur_y = constraints.resolved_scroll_y(max_scroll_y);
                                 self.drag_scroll_node = Some((*node, y, cur_y));
                                 let padding_top = computed.padding.top + computed.border.top;
@@ -609,13 +606,9 @@ where
                                 break;
                             }
 
-                            let content_w = computed.content_w.max(computed.w);
-                            let max_scroll_x = (content_w - computed.w).max(0.0);
-                            let hit_zone_h = (sb_style.width + sb_style.margin * 2.0).max(12.0);
-                            if max_scroll_x > 0.0
-                                && y >= computed.y + computed.h - hit_zone_h
-                                && y <= computed.y + computed.h
                             {
+                                let content_w = computed.content_w.max(computed.w);
+                                let max_scroll_x = (content_w - computed.w).max(0.0);
                                 let cur_x = constraints.resolved_scroll_x(max_scroll_x);
                                 self.drag_scroll_x_node = Some((*node, x, cur_x));
                                 let padding_left = computed.padding.left + computed.border.left;
@@ -1479,7 +1472,9 @@ where
                 window.request_redraw();
             }
         }
-        self.context.apply_cursor(&self.pointer_hits);
+        let scrollbar_drag = self.drag_scroll_node.is_some() || self.drag_scroll_x_node.is_some();
+        self.context
+            .apply_cursor(&self.pointer_hits, self.cursor_pos, scrollbar_drag);
     }
 
     fn process_pending_messages(&mut self) {
@@ -1696,14 +1691,16 @@ where
             }
         }
 
-        if let (Some(view), Some(element), Some(app_view_fn)) =
-            (self.view.as_deref(), self.element.as_deref_mut(), &mut self.app_view_fn)
-        {
+        if let (Some(view), Some(element), Some(app_view_fn)) = (
+            self.view.as_deref(),
+            self.element.as_deref_mut(),
+            &mut self.app_view_fn,
+        ) {
             let new_view = app_view_fn(&self.state);
             new_view.rebuild(view, &mut self.context, element);
             if let Some(v) = &mut self.view {
-                    **v = new_view;
-                }
+                **v = new_view;
+            }
         }
 
         if let Some(theme) = self.context.theme {
@@ -1842,7 +1839,9 @@ where
                             right: (size.width as i32 - content.right).max(0) as f32 / s,
                         };
                     }
-                    if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
+                    if let (Some(view), Some(element)) =
+                        (self.view.as_deref(), self.element.as_deref())
+                    {
                         let root = view.get_node(element);
                         root.set_dirty(&mut self.context);
                     }
@@ -1851,7 +1850,9 @@ where
             }
             WindowEvent::Occluded(occluded) => {
                 if !occluded {
-                    if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
+                    if let (Some(view), Some(element)) =
+                        (self.view.as_deref(), self.element.as_deref())
+                    {
                         let root = view.get_node(element);
                         root.set_dirty(&mut self.context);
                     }
@@ -1860,7 +1861,8 @@ where
             }
             WindowEvent::ThemeChanged(theme) => {
                 self.context.theme = Some(theme);
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
+                {
                     let root = view.get_node(element);
                     root.set_dirty(&mut self.context);
                 }
@@ -1870,7 +1872,8 @@ where
             }
             WindowEvent::Tiled(edges) => {
                 self.context.window_tiled_edges = edges;
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
+                {
                     let root = view.get_node(element);
                     root.set_dirty(&mut self.context);
                 }
@@ -1909,14 +1912,16 @@ where
                     adapter.set_window_bounds(outer, outer);
                 }
 
-                if let (Some(view), Some(element), Some(app_view_fn)) =
-                    (self.view.as_deref(), self.element.as_deref_mut(), &mut self.app_view_fn)
-                {
+                if let (Some(view), Some(element), Some(app_view_fn)) = (
+                    self.view.as_deref(),
+                    self.element.as_deref_mut(),
+                    &mut self.app_view_fn,
+                ) {
                     let new_view = app_view_fn(&self.state);
                     new_view.rebuild(view, &mut self.context, element);
                     if let Some(v) = &mut self.view {
-                    **v = new_view;
-                }
+                        **v = new_view;
+                    }
                 }
 
                 let logical_w = (size.width as f32 / scale_factor).round() as u32;
@@ -1946,7 +1951,8 @@ where
                     };
                 }
 
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
+                {
                     let root = view.get_node(element);
                     root.set_dirty(&mut self.context);
                 }
@@ -2196,14 +2202,16 @@ where
                         };
                         if self.context.safe_area != new_safe_area {
                             self.context.safe_area = new_safe_area;
-                            if let (Some(view), Some(element), Some(app_view_fn)) =
-                                (self.view.as_deref(), self.element.as_deref_mut(), &mut self.app_view_fn)
-                            {
+                            if let (Some(view), Some(element), Some(app_view_fn)) = (
+                                self.view.as_deref(),
+                                self.element.as_deref_mut(),
+                                &mut self.app_view_fn,
+                            ) {
                                 let new_view = app_view_fn(&self.state);
                                 new_view.rebuild(view, &mut self.context, element);
                                 if let Some(v) = &mut self.view {
-                    **v = new_view;
-                }
+                                    **v = new_view;
+                                }
                             }
                         }
                     }
@@ -2216,7 +2224,9 @@ where
                 let mut post_layout_time = std::time::Duration::ZERO;
                 // Post-layout hook: notify views of their resolved geometry (adaptive, on_resize, etc.).
                 // A second stabilization pass runs if any adaptive view mutated the layout tree.
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref_mut()) {
+                if let (Some(view), Some(element)) =
+                    (self.view.as_deref(), self.element.as_deref_mut())
+                {
                     let root_comp = self
                         .context
                         .layout
@@ -2372,8 +2382,8 @@ mod tests {
     /// cheap, and a debug build does not overflow the main thread's stack.
     #[test]
     fn test_window_size_does_not_follow_the_view() {
-        use crate::ui::{ViewStyleExt as _, widgets::container};
         use crate::Style;
+        use crate::ui::{ViewStyleExt as _, widgets::container};
         fn big() -> impl View<(), Message = ()> {
             let s = || text::<_, ()>("a").style(Style::new()).style(Style::new());
             container((
