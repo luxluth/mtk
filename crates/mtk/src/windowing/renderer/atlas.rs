@@ -28,6 +28,8 @@ pub struct Atlas {
     next_x: u32,
     next_y: u32,
     row_height: u32,
+    pub generation: u64,
+    pub overflowed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -86,7 +88,19 @@ impl Atlas {
             next_x: 2,
             next_y: 2,
             row_height: 0,
+            generation: 0,
+            overflowed: false,
         }
+    }
+
+    /// Evicts all cached glyphs so the atlas can be repopulated for the current frame.
+    pub fn clear(&mut self) {
+        self.glyphs.clear();
+        self.next_x = 2;
+        self.next_y = 2;
+        self.row_height = 0;
+        self.overflowed = false;
+        self.generation += 1;
     }
 
     pub fn get(&self, key: CacheKey) -> Option<GlyphInfo> {
@@ -166,6 +180,7 @@ impl Atlas {
         }
 
         if self.next_y + height + 2 > self.size {
+            self.overflowed = true;
             return None; // Out of atlas memory
         }
 
