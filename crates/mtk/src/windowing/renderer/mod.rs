@@ -1859,7 +1859,7 @@ fn prepare_command_slice<'a, I>(
                     let c_quad = QuadInstance::solid(
                         [c_rect[0] * scale_factor, c_rect[1] * scale_factor],
                         [c_rect[2] * scale_factor, c_rect[3] * scale_factor],
-                        range.style.caret_color.into(),
+                        range.style.resolved_caret_color().into(),
                         [0.0; 4],
                         [0.0; 4],
                         [0.0; 4],

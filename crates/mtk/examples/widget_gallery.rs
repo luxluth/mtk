@@ -410,7 +410,7 @@ fn input_style(t: Theme, height: u32) -> Style {
         .set_text_style(TextStyle {
             font_size: mtk::style::Length::Px(14.0),
             color: t.text,
-            caret_color: t.accent,
+            caret_color: Some(t.accent),
             ..Default::default()
         })
         .on_focus(|s| s.border(1.0, t.accent))

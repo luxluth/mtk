@@ -56,7 +56,9 @@ pub struct TextStyle {
     pub overflow_wrap: OverflowWrap,
     pub selection_color: Color,
     pub selection_bg: Color,
-    pub caret_color: Color,
+    /// The caret's color. `None` (the default) draws it in the text's
+    /// [`color`](Self::color), like CSS `caret-color: auto`.
+    pub caret_color: Option<Color>,
     pub strikethrough: bool,
     pub underline: bool,
 }
@@ -76,7 +78,7 @@ impl Default for TextStyle {
             overflow_wrap: OverflowWrap::default(),
             selection_color: clr!(white),
             selection_bg: clr!(ll_blue),
-            caret_color: clr!(black),
+            caret_color: None,
             strikethrough: false,
             underline: false,
         }
@@ -263,7 +265,7 @@ impl TextStyle {
     }
 
     pub fn caret_color(mut self, color: Color) -> Self {
-        self.caret_color = color;
+        self.caret_color = Some(color);
         self
     }
 
@@ -275,6 +277,12 @@ impl TextStyle {
     pub fn underline(mut self, underline: bool) -> Self {
         self.underline = underline;
         self
+    }
+
+    /// The color the caret is drawn in: [`caret_color`](Self::caret_color)
+    /// when set, the text's color otherwise.
+    pub fn resolved_caret_color(&self) -> Color {
+        self.caret_color.unwrap_or(self.color)
     }
 
     /// Merges non-default typography styling from `other` into `self`.
@@ -312,7 +320,7 @@ impl TextStyle {
         if other.underline {
             self.underline = other.underline;
         }
-        if other.caret_color != clr!(black) {
+        if other.caret_color.is_some() {
             self.caret_color = other.caret_color;
         }
     }
@@ -1623,6 +1631,26 @@ impl Style {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The caret follows the text's color unless its own is set, and
+    /// `merge` copies a set caret color, black included.
+    #[test]
+    fn test_caret_color_defaults_to_text_color() {
+        let light = TextStyle::new().color(clr!(white));
+        assert_eq!(light.caret_color, None);
+        assert_eq!(light.resolved_caret_color(), clr!(white));
+
+        let red = light.clone().caret_color(clr!(red));
+        assert_eq!(red.resolved_caret_color(), clr!(red));
+
+        let mut merged = red.clone();
+        merged.merge(&TextStyle::new().caret_color(clr!(black)));
+        assert_eq!(merged.resolved_caret_color(), clr!(black));
+
+        let mut kept = red;
+        kept.merge(&TextStyle::new());
+        assert_eq!(kept.resolved_caret_color(), clr!(red));
+    }
 
     #[test]
     pub(crate) fn test_row_flex_direction_preserved_when_styled() {
