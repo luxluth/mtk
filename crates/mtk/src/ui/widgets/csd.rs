@@ -18,7 +18,7 @@ use crate::ui::event::EventResult;
 use crate::ui::style::{StyledView, StyledViewState, ViewStyleExt};
 use crate::ui::widgets::{Container, Svg, SvgElement, container, svg};
 use crate::ui::{Event, View};
-use crate::{Context, CursorIcon, Node, ResizeDirection, TiledEdges, clr, rgb, rgba};
+use crate::{Context, Node, ResizeDirection, TiledEdges, clr, rgb, rgba};
 
 /// Raw SVG markup for the window close icon.
 pub const CLOSE_ICON_SVG: &str = include_str!("internal_icons/closeIcon.svg");
@@ -748,11 +748,9 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
 
                     if element.hovered_resize != resize_dir {
                         element.hovered_resize = resize_dir;
-                        if let Some(dir) = resize_dir {
-                            ctx.set_cursor_icon(dir.into());
-                        } else {
-                            ctx.set_cursor_icon(CursorIcon::Default);
-                        }
+                        // Over a resize edge the edge's shape wins over any
+                        // style; elsewhere the styles decide again.
+                        ctx.set_cursor_icon(resize_dir.map(Into::into));
                     }
 
                     if resize_dir.is_some() {

@@ -144,6 +144,7 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
 
         node.set_effects(ctx, self.style.base_effects.clone());
         self.style.sync_grid_template(ctx, node);
+        self.style.sync_cursor(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -472,6 +473,7 @@ impl<V> StyledView<V> {
 
         // The constraints above may make the node a grid: give it the template.
         active_style.sync_grid_template(ctx, node);
+        active_style.sync_cursor(ctx, node);
 
         // Apply scrollbar style
         if let Some(sb) = &active_style.scrollbar {
@@ -624,6 +626,7 @@ impl<V> KeyframedView<V> {
 
         node.set_effects(ctx, style.base_effects.clone());
         style.sync_grid_template(ctx, node);
+        style.sync_cursor(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -1253,6 +1256,57 @@ mod tests {
         } else {
             panic!("Expected pixel sizes during interpolation");
         }
+    }
+
+    /// The pointer's shape comes from the topmost hovered view that sets
+    /// one, stays with a view holding pointer capture, gives way to
+    /// `set_cursor_icon`, and goes away with its node.
+    #[test]
+    fn test_style_cursor_resolution() {
+        use crate::{CursorGrabPolicy, CursorIcon};
+        let mut ctx = Context::new();
+        let view = crate::ui::widgets::container((crate::ui::widgets::spacer::<()>()
+            .style(Style::new().on_hover(|s| s.cursor(CursorIcon::ColResize))),))
+        .style(Style::new().cursor(CursorIcon::Pointer));
+
+        let mut el = View::<()>::build(&view, &mut ctx);
+        let parent = View::<()>::get_node(&view, &el);
+        let child = parent.children(&ctx)[0];
+        let hits = [child, parent];
+
+        // Nothing hovered yet: the child sets no shape, the parent does.
+        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::Pointer);
+        assert_eq!(ctx.resolve_cursor(&[]), CursorIcon::Default);
+
+        // Hovering the child gives it its hover shape.
+        let _ = View::<()>::handle_event(
+            &view,
+            &mut el,
+            &(),
+            Event::CursorMoved {
+                x: 1.0,
+                y: 1.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: hits.to_vec(),
+            },
+            &mut ctx,
+        );
+        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::ColResize);
+
+        // While the child holds capture, its shape stays wherever the pointer is.
+        ctx.capture_pointer(child, CursorGrabPolicy::Normal);
+        assert_eq!(ctx.resolve_cursor(&[]), CursorIcon::ColResize);
+        ctx.release_pointer();
+
+        // An override wins, and clearing it hands the pointer back.
+        ctx.set_cursor_icon(Some(CursorIcon::Wait));
+        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::Wait);
+        ctx.set_cursor_icon(None);
+        assert_eq!(ctx.resolve_cursor(&hits), CursorIcon::ColResize);
+
+        View::<()>::teardown(&view, &mut ctx, &mut el);
+        assert!(ctx.node_cursors.is_empty());
     }
 
     /// A rebuild that moves an absolute box starts a transition of its

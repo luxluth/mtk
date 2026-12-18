@@ -558,6 +558,9 @@ pub struct Style {
     pub flags: StyleFlags,
     pub interaction: Option<Box<InteractiveStyles>>,
     pub transitions: Vec<Transition>,
+    /// The pointer's shape over the view (CSS `cursor`); `None` leaves it to
+    /// the views below.
+    pub cursor: Option<crate::CursorIcon>,
 }
 
 impl Style {
@@ -854,6 +857,9 @@ impl Style {
         }
 
         self.transitions.extend(other.transitions);
+        if other.cursor.is_some() {
+            self.cursor = other.cursor;
+        }
         self
     }
 
@@ -895,6 +901,7 @@ impl Style {
 
         node.set_effects(ctx, self.base_effects.clone());
         self.sync_grid_template(ctx, node);
+        self.sync_cursor(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -918,6 +925,22 @@ impl Style {
             None if current.is_some() => ctx.layout.unset_grid(node.0),
             _ => {}
         }
+    }
+
+    /// Gives the node this style's pointer shape, or clears it.
+    pub(crate) fn sync_cursor(&self, ctx: &mut crate::Context, node: crate::Node) {
+        if ctx.node_cursors.get(&node).copied() != self.cursor {
+            ctx.set_node_cursor(node, self.cursor);
+        }
+    }
+
+    /// The pointer's shape while it is over the view (CSS `cursor`), held
+    /// while the view keeps pointer capture (during a drag that began on
+    /// it). Set it in `on_hover` to change it on hover only; the default
+    /// arrow shows where no view sets one.
+    pub fn cursor(mut self, icon: crate::CursorIcon) -> Self {
+        self.cursor = Some(icon);
+        self
     }
 
     /// Conditionally applies style modifications when `condition` is `true`.

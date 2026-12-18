@@ -107,6 +107,9 @@ where
     debug_tx: Option<std::sync::mpsc::Sender<crate::debugger::DebugEvent>>,
     debug_rx_cmd: Option<std::sync::mpsc::Receiver<crate::debugger::DebugCommand>>,
     hovered_node: Option<Node>,
+    /// The nodes under the pointer (topmost first), empty while it is
+    /// outside the window: what the pointer's shape is resolved against.
+    pointer_hits: Vec<Node>,
 
     #[cfg(feature = "accessibility")]
     a11y_adapter: Option<crate::accessibility::adapter::A11yAdapter>,
@@ -319,6 +322,7 @@ where
             debug_tx: None,
             debug_rx_cmd: None,
             hovered_node: None,
+            pointer_hits: Vec::new(),
 
             #[cfg(feature = "accessibility")]
             a11y_adapter: None,
@@ -1460,6 +1464,7 @@ where
                 window.request_redraw();
             }
         }
+        self.context.apply_cursor(&self.pointer_hits);
     }
 
     fn process_pending_messages(&mut self) {
@@ -1952,6 +1957,7 @@ where
                     hit_nodes.insert(0, cap.node);
                 }
 
+                self.pointer_hits.clone_from(&hit_nodes);
                 let hit_top = hit_nodes.first().copied();
                 if self.hovered_node != hit_top {
                     self.hovered_node = hit_top;
@@ -2034,7 +2040,15 @@ where
                     self.dispatch_and_rebuild(stylus_event);
                 }
 
+                self.pointer_hits.clone_from(&hit_nodes);
                 if let Some(mouse_btn) = button.mouse_button() {
+                    if pressed {
+                        self.context.register_press(
+                            mouse_btn,
+                            self.cursor_pos,
+                            std::time::Instant::now(),
+                        );
+                    }
                     let mtk_event = Event::MouseInput {
                         button: mouse_btn,
                         pressed,
@@ -2047,6 +2061,7 @@ where
             }
             WindowEvent::PointerLeft { .. } => {
                 self.hovered_node = None;
+                self.pointer_hits.clear();
                 if let Some(tx) = &self.debug_tx {
                     let _ = tx.send(crate::debugger::DebugEvent::HoveredNode(None));
                 }

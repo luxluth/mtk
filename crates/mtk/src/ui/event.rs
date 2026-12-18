@@ -19,6 +19,10 @@ pub enum EventKind {
     MiddleClick,
     /// Triggered on any mouse button release while the cursor is over the view.
     ClickAny,
+    /// Triggered on the primary (left) button release that ends a double
+    /// click: the second of two quick presses at the same place
+    /// ([`Context::click_count`] is 2).
+    DoubleClick,
     /// Triggered when the mouse cursor enters the view's layout bounds.
     HoverIn,
     /// Triggered when the mouse cursor exits the view's layout bounds.
@@ -189,6 +193,7 @@ where
                             EventKind::Release
                                 | EventKind::ReleaseAny
                                 | EventKind::Click
+                                | EventKind::DoubleClick
                                 | EventKind::RightClick
                                 | EventKind::MiddleClick
                                 | EventKind::ClickAny
@@ -285,6 +290,10 @@ where
                                     *button == winit::event::MouseButton::Middle
                                 }
                                 EventKind::ClickAny => true,
+                                EventKind::DoubleClick => {
+                                    *button == winit::event::MouseButton::Left
+                                        && ctx.click_count() == 2
+                                }
                                 EventKind::Release => *button == winit::event::MouseButton::Left,
                                 EventKind::ReleaseAny => true,
                                 _ => false,
@@ -357,6 +366,10 @@ pub struct MouseEventContext {
     pub y: f32,
     /// Active keyboard modifier state (Shift, Ctrl, Alt, Super).
     pub modifiers: winit::keyboard::ModifiersState,
+    /// The press's place in a series of quick presses at the same place: 1
+    /// for a single click, 2 for a double click, and so on
+    /// ([`Context::click_count`]).
+    pub click_count: u32,
 }
 
 impl MouseEventContext {
@@ -420,6 +433,8 @@ pub enum MouseActionKind {
     MiddleClick,
     /// Any mouse button click.
     ClickAny,
+    /// Primary (left) button double click, on the release of its second press.
+    DoubleClick,
     /// Any mouse button pressed down.
     Down,
     /// Any mouse button released.
@@ -567,6 +582,7 @@ where
                 x: *x,
                 y: *y,
                 modifiers: ctx.modifiers,
+                click_count: ctx.click_count(),
             };
 
             if *pressed {
@@ -599,6 +615,9 @@ where
                                 *button == winit::event::MouseButton::Middle
                             }
                             MouseActionKind::ClickAny => true,
+                            MouseActionKind::DoubleClick => {
+                                *button == winit::event::MouseButton::Left && ctx.click_count() == 2
+                            }
                             MouseActionKind::Up => true,
                             MouseActionKind::Down => false,
                         };
@@ -656,6 +675,15 @@ pub trait ViewEventExt<State>: View<State> + Sized {
 
     /// Attaches a click listener triggered by any mouse button receiving current state and mouse context.
     fn on_click_any<F>(self, handler: F) -> MouseHandler<State, Self, F>
+    where
+        F: Fn(&State, MouseEventContext) -> Option<Self::Message> + 'static;
+
+    /// Attaches a double-click listener (primary button) receiving current
+    /// state and mouse context. It fires on the release of the second of two
+    /// presses less than [`MULTI_CLICK_INTERVAL`](crate::MULTI_CLICK_INTERVAL)
+    /// apart at the same place. Both clicks still reach `on_click`
+    /// listeners, as in CSS.
+    fn on_double_click<F>(self, handler: F) -> MouseHandler<State, Self, F>
     where
         F: Fn(&State, MouseEventContext) -> Option<Self::Message> + 'static;
 
@@ -794,6 +822,18 @@ impl<State, V: View<State>> ViewEventExt<State> for V {
         MouseHandler {
             inner: self,
             action: MouseActionKind::ClickAny,
+            handler: Rc::new(handler),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn on_double_click<F>(self, handler: F) -> MouseHandler<State, Self, F>
+    where
+        F: Fn(&State, MouseEventContext) -> Option<Self::Message> + 'static,
+    {
+        MouseHandler {
+            inner: self,
+            action: MouseActionKind::DoubleClick,
             handler: Rc::new(handler),
             _marker: std::marker::PhantomData,
         }
@@ -2732,6 +2772,7 @@ mod tests {
             x: 100.0,
             y: 200.0,
             modifiers: winit::keyboard::ModifiersState::SHIFT,
+            click_count: 1,
         };
 
         assert!(!mouse.is_left());
@@ -2742,6 +2783,80 @@ mod tests {
         assert!(!mouse.control());
         assert!(!mouse.alt());
         assert!(!mouse.super_key());
+    }
+
+    /// Presses of the same button, close in time and place, count up; any
+    /// other press starts a new series.
+    #[test]
+    fn test_click_count() {
+        use std::time::Duration;
+        use winit::event::MouseButton::{Left, Right};
+        let mut ctx = Context::new();
+        let t0 = std::time::Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+
+        assert_eq!(ctx.click_count(), 1);
+        assert_eq!(ctx.register_press(Left, (10.0, 10.0), ms(0)), 1);
+        assert_eq!(ctx.register_press(Left, (12.0, 11.0), ms(200)), 2);
+        assert_eq!(ctx.register_press(Left, (12.0, 11.0), ms(400)), 3);
+        assert_eq!(ctx.click_count(), 3);
+        // Too late
+        assert_eq!(ctx.register_press(Left, (12.0, 11.0), ms(1000)), 1);
+        // Too far
+        assert_eq!(ctx.register_press(Left, (30.0, 11.0), ms(1100)), 1);
+        // Another button
+        assert_eq!(ctx.register_press(Right, (30.0, 11.0), ms(1200)), 1);
+        assert_eq!(ctx.register_press(Left, (30.0, 11.0), ms(1300)), 1);
+    }
+
+    /// `on_double_click` and `EventKind::DoubleClick` fire on the release of
+    /// the second quick press, not on the first or the third.
+    #[test]
+    fn test_double_click() {
+        use winit::event::MouseButton::Left;
+        #[derive(Clone, Debug, PartialEq)]
+        enum M {
+            Double(u32),
+            Kind,
+        }
+        fn run<V: View<(), Message = M>>(view: V) -> Vec<Option<M>> {
+            let mut ctx = Context::new();
+            let mut el = view.build(&mut ctx);
+            let node = view.get_node(&el);
+            let t0 = std::time::Instant::now();
+            let mut out = Vec::new();
+            for i in 0..3u64 {
+                ctx.register_press(
+                    Left,
+                    (5.0, 5.0),
+                    t0 + std::time::Duration::from_millis(i * 150),
+                );
+                for pressed in [true, false] {
+                    let ev = Event::MouseInput {
+                        button: Left,
+                        pressed,
+                        x: 5.0,
+                        y: 5.0,
+                        hit_nodes: vec![node],
+                    };
+                    let (_, msg) = view.handle_event(&mut el, &(), ev, &mut ctx);
+                    if !pressed {
+                        out.push(msg);
+                    }
+                }
+            }
+            view.teardown(&mut ctx, &mut el);
+            out
+        }
+
+        assert_eq!(
+            run(text::<_, M>("a").on_double_click(|_, m| Some(M::Double(m.click_count)))),
+            vec![None, Some(M::Double(2)), None]
+        );
+        assert_eq!(
+            run(text::<_, M>("b").on_event(EventKind::DoubleClick, |_| Some(M::Kind))),
+            vec![None, Some(M::Kind), None]
+        );
     }
 
     #[test]

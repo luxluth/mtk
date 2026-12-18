@@ -150,6 +150,14 @@ pub struct Context {
     pub scale_factor: f32,
     pub safe_area: Edges,
     pub captured_pointer: Option<PointerCapture>,
+    /// Pointer shapes set by styles (`Style::cursor`), by node.
+    pub node_cursors: HashMap<Node, CursorIcon>,
+    /// A pointer shape that wins over every style (`set_cursor_icon`).
+    pub cursor_override: Option<CursorIcon>,
+    /// The shape last given to the window.
+    applied_cursor: CursorIcon,
+    /// The last press of a series of quick presses, to count clicks.
+    last_press: Option<LastPress>,
     pub theme: Option<Theme>,
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
@@ -177,6 +185,21 @@ pub enum CursorGrabPolicy {
     Normal,
     /// Cursor is hidden and locked to its position for infinite relative delta dragging.
     Locked,
+}
+
+/// The time between two presses, and the distance in logical pixels between
+/// them, under which they count as one series (a double click).
+pub const MULTI_CLICK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+/// See [`MULTI_CLICK_INTERVAL`].
+pub const MULTI_CLICK_DISTANCE: f32 = 4.0;
+
+/// The last press of a series, to count clicks.
+#[derive(Clone, Copy, Debug)]
+struct LastPress {
+    button: ::winit::event::MouseButton,
+    pos: (f32, f32),
+    at: std::time::Instant,
+    count: u32,
 }
 
 /// Active pointer capture metadata tracking which node owns the pointer stream.
@@ -221,6 +244,10 @@ impl Context {
             scale_factor: 1.0,
             safe_area: Edges::all(0.0),
             captured_pointer: None,
+            node_cursors: HashMap::new(),
+            cursor_override: None,
+            applied_cursor: CursorIcon::Default,
+            last_press: None,
             theme: None,
             close_requested: false,
             window_tiled_override: None,
@@ -680,11 +707,92 @@ impl Context {
         }
     }
 
-    /// Sets the mouse cursor icon for the application window.
-    pub fn set_cursor_icon(&self, icon: ::winit::cursor::CursorIcon) {
-        if let Some(window) = self.window.as_ref() {
-            window.set_cursor(::winit::cursor::Cursor::Icon(icon));
+    /// Sets a pointer shape for the whole window, over any shape styles set
+    /// (`Style::cursor`); `None` hands the pointer back to the styles. The
+    /// window applies it after the current event.
+    pub fn set_cursor_icon(&mut self, icon: Option<CursorIcon>) {
+        self.cursor_override = icon;
+    }
+
+    /// Sets the pointer shape `node` asks for while the pointer is over it,
+    /// or clears it. Styles call this for [`Style::cursor`](crate::style::Style::cursor).
+    pub fn set_node_cursor(&mut self, node: Node, icon: Option<CursorIcon>) {
+        match icon {
+            Some(icon) => self.node_cursors.insert(node, icon),
+            None => self.node_cursors.remove(&node),
+        };
+    }
+
+    /// The pointer shape for the pointer over `hit_nodes` (topmost first):
+    /// the override if one is set; else, while a node holds pointer
+    /// capture, the shape of that node or its closest ancestor that sets
+    /// one; else the shape of the topmost hit node that sets one; else the
+    /// default arrow.
+    pub fn resolve_cursor(&self, hit_nodes: &[Node]) -> CursorIcon {
+        if let Some(icon) = self.cursor_override {
+            return icon;
         }
+        if let Some(cap) = &self.captured_pointer {
+            let mut node = Some(cap.node);
+            while let Some(n) = node {
+                if let Some(icon) = self.node_cursors.get(&n) {
+                    return *icon;
+                }
+                node = n.parent(self);
+            }
+            return CursorIcon::Default;
+        }
+        hit_nodes
+            .iter()
+            .find_map(|n| self.node_cursors.get(n).copied())
+            .unwrap_or_default()
+    }
+
+    /// Gives the window the pointer shape for `hit_nodes`, if it changed.
+    pub(crate) fn apply_cursor(&mut self, hit_nodes: &[Node]) {
+        let icon = self.resolve_cursor(hit_nodes);
+        if icon != self.applied_cursor {
+            self.applied_cursor = icon;
+            if let Some(window) = self.window.as_ref() {
+                window.set_cursor(::winit::cursor::Cursor::Icon(icon));
+            }
+        }
+    }
+
+    /// Records a press of `button` at `pos` and returns its click count:
+    /// 1, or one more than the previous press when that one was of the same
+    /// button, less than [`MULTI_CLICK_INTERVAL`] before and within
+    /// [`MULTI_CLICK_DISTANCE`] of it.
+    pub(crate) fn register_press(
+        &mut self,
+        button: ::winit::event::MouseButton,
+        pos: (f32, f32),
+        at: std::time::Instant,
+    ) -> u32 {
+        let count = match self.last_press {
+            Some(p)
+                if p.button == button
+                    && at.saturating_duration_since(p.at) < MULTI_CLICK_INTERVAL
+                    && (p.pos.0 - pos.0).hypot(p.pos.1 - pos.1) <= MULTI_CLICK_DISTANCE =>
+            {
+                p.count + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some(LastPress {
+            button,
+            pos,
+            at,
+            count,
+        });
+        count
+    }
+
+    /// The click count of the current (or last) press: 1 for a single
+    /// click, 2 for the second press of a double click, and so on. The
+    /// release that ends a press reports the same count.
+    pub fn click_count(&self) -> u32 {
+        self.last_press.map_or(1, |p| p.count)
     }
 
     /// Minimizes the application window to the taskbar/dock.
@@ -827,6 +935,7 @@ impl Context {
         let scrollbars = &mut self.scrollbars;
         let ensure_visible_requests = &mut self.ensure_visible_requests;
         let node_sources = &mut self.node_sources;
+        let node_cursors = &mut self.node_cursors;
         let focused_node = &mut self.focused_node;
         let focusable_nodes = &mut self.focusable_nodes;
         let highlight_node = &mut self.highlight_node;
@@ -847,6 +956,7 @@ impl Context {
             scrollbars.remove(&n);
             ensure_visible_requests.remove(&n);
             node_sources.remove(&n);
+            node_cursors.remove(&n);
             morph_suppressed_nodes.remove(&n);
             if let Some(info) = morph_registry.remove(&n)
                 && let Some(list) = morph_nodes_by_id.get_mut(&info.id)

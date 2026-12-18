@@ -26,7 +26,6 @@ pub struct OsDraggable<State, V> {
 /// Persistent DOM element state for an [`OsDraggable`] widget.
 pub struct OsDraggableElement<VEl> {
     pub(crate) inner_element: VEl,
-    pub(crate) last_click_instant: Option<std::time::Instant>,
 }
 
 /// Creates a new `OsDraggable` widget wrapping `inner`.
@@ -89,10 +88,7 @@ impl<State, V: View<State>> View<State> for OsDraggable<State, V> {
             let node = self.inner.get_node(&inner_element);
             ctx.set_node_source(node, loc);
         }
-        OsDraggableElement {
-            inner_element,
-            last_click_instant: None,
-        }
+        OsDraggableElement { inner_element }
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
@@ -156,16 +152,9 @@ impl<State, V: View<State>> View<State> for OsDraggable<State, V> {
             } = &event
             && hit_nodes.contains(&self_node)
         {
-            if self.double_click_maximize {
-                let now = std::time::Instant::now();
-                if let Some(prev) = element.last_click_instant
-                    && now.duration_since(prev) < std::time::Duration::from_millis(350)
-                {
-                    element.last_click_instant = None;
-                    ctx.toggle_maximize_window();
-                    return (EventResult::Handled, None);
-                }
-                element.last_click_instant = Some(now);
+            if self.double_click_maximize && ctx.click_count() == 2 {
+                ctx.toggle_maximize_window();
+                return (EventResult::Handled, None);
             }
             let _ = ctx.drag_window();
             return (EventResult::Handled, None);
@@ -326,7 +315,12 @@ mod tests {
         let mut element = view.build(&mut ctx);
         let node = view.get_node(&element);
 
-        // First click
+        // First click (the window counts presses before dispatching them)
+        let now = std::time::Instant::now();
+        assert_eq!(
+            ctx.register_press(winit::event::MouseButton::Left, (0.0, 0.0), now),
+            1
+        );
         let (res1, _) = view.handle_event(
             &mut element,
             &(),
@@ -340,9 +334,13 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(res1, EventResult::Handled);
-        assert!(element.last_click_instant.is_some());
 
-        // Second click within 350ms triggers toggle_maximize
+        // A second press right after makes a double click: toggle_maximize
+        let later = now + std::time::Duration::from_millis(100);
+        assert_eq!(
+            ctx.register_press(winit::event::MouseButton::Left, (0.0, 0.0), later),
+            2
+        );
         let (res2, _) = view.handle_event(
             &mut element,
             &(),
@@ -356,7 +354,6 @@ mod tests {
             &mut ctx,
         );
         assert_eq!(res2, EventResult::Handled);
-        assert!(element.last_click_instant.is_none());
 
         view.teardown(&mut ctx, &mut element);
     }
