@@ -44,6 +44,8 @@ impl<Outer, Inner, OuterMsg, L, M, V> View<Outer> for Adapt<Outer, Inner, OuterM
 where
     L: Lens<Outer, Inner>,
     V: View<Inner>,
+    V::Message: 'static,
+    OuterMsg: 'static,
     M: Fn(V::Message) -> OuterMsg,
 {
     type Element = V::Element;
@@ -88,7 +90,9 @@ where
         let inner_state = self.lens.get(state);
 
         // 2 - Pass the event to the child view
+        let extra_start = ctx.extra_messages_len();
         let (result, inner_msg) = self.view.handle_event(element, inner_state, event, ctx);
+        ctx.map_extra_messages_from::<V::Message, OuterMsg>(extra_start, &self.mapper);
 
         // 3 - Map the message up using the closure (if the child emitted one)
         let outer_msg = inner_msg.map(&self.mapper);

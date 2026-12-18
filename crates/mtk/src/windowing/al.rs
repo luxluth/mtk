@@ -962,9 +962,14 @@ where
             }
 
             if let Some(ref focus_ev) = focus_lost_event {
-                let (_focus_res, focus_msg) =
-                    view.handle_event(element, &self.state, focus_ev.clone(), &mut self.context);
-                if let Some(msg) = focus_msg {
+                let (_focus_res, focus_msgs) = dispatch_pass(
+                    view,
+                    element,
+                    &self.state,
+                    focus_ev.clone(),
+                    &mut self.context,
+                );
+                for msg in focus_msgs {
                     let cmd = update_fn(&mut self.state, msg);
                     Self::execute_command_inner(
                         &mut self.context,
@@ -977,18 +982,21 @@ where
             }
 
             // Pass 1 - READONLY state down
-            let (result, mut optional_msg) =
-                view.handle_event(element, &self.state, mtk_event.clone(), &mut self.context);
+            let (result, mut pending_msgs) = dispatch_pass(
+                view,
+                element,
+                &self.state,
+                mtk_event.clone(),
+                &mut self.context,
+            );
             if was_content_drag {
-                optional_msg = None;
+                pending_msgs.clear();
             }
 
             if let Some(thumb_ev) = thumb_scroll_event {
-                let (_thumb_res, thumb_msg) =
-                    view.handle_event(element, &self.state, thumb_ev, &mut self.context);
-                if thumb_msg.is_some() {
-                    optional_msg = thumb_msg;
-                }
+                let (_thumb_res, thumb_msgs) =
+                    dispatch_pass(view, element, &self.state, thumb_ev, &mut self.context);
+                pending_msgs.extend(thumb_msgs);
             }
 
             if result == EventResult::Ignored {
@@ -1008,13 +1016,14 @@ where
                     if let Some(prev) = prev_focus
                         && self.context.focused_node() != Some(prev)
                     {
-                        let (_tab_res, tab_msg) = view.handle_event(
+                        let (_tab_res, tab_msgs) = dispatch_pass(
+                            view,
                             element,
                             &self.state,
                             Event::FocusLost { node: prev },
                             &mut self.context,
                         );
-                        if let Some(msg) = tab_msg {
+                        for msg in tab_msgs {
                             let cmd = update_fn(&mut self.state, msg);
                             Self::execute_command_inner(
                                 &mut self.context,
@@ -1411,9 +1420,9 @@ where
             }
 
             for scroll_ev in scroll_events {
-                let (_scroll_res, scroll_msg) =
-                    view.handle_event(element, &self.state, scroll_ev, &mut self.context);
-                if let Some(msg) = scroll_msg {
+                let (_scroll_res, scroll_msgs) =
+                    dispatch_pass(view, element, &self.state, scroll_ev, &mut self.context);
+                for msg in scroll_msgs {
                     let cmd = update_fn(&mut self.state, msg);
                     Self::execute_command_inner(
                         &mut self.context,
@@ -1425,8 +1434,8 @@ where
                 }
             }
 
-            // Pass 2 - we check if a logical message bubbled up to the root
-            if let Some(msg) = optional_msg {
+            // Pass 2 - apply the messages that bubbled up to the root
+            for msg in pending_msgs {
                 let cmd = update_fn(&mut self.state, msg);
                 Self::execute_command_inner(
                     &mut self.context,
@@ -2297,6 +2306,38 @@ where
             event_loop.exit();
         }
     }
+}
+
+/// Runs one event pass through the view and returns every message it
+/// produced, in order: the one `handle_event` returned (the innermost
+/// handler's), then those that stacked handlers queued on the context.
+/// Each pass starts afresh: no handled node, no queued messages.
+fn dispatch_pass<S, V>(
+    view: &V,
+    element: &mut V::Element,
+    state: &S,
+    event: Event,
+    ctx: &mut Context,
+) -> (EventResult, Vec<V::Message>)
+where
+    V: View<S>,
+    V::Message: 'static,
+{
+    ctx.event_handled_node = None;
+    ctx.clear_extra_messages();
+    let (result, msg) = view.handle_event(element, state, event, ctx);
+    let mut msgs: Vec<V::Message> = msg.into_iter().collect();
+    msgs.extend(ctx.drain_extra_messages::<V::Message>());
+    // Anything left is of another message type, which no `update` can take:
+    // a view that maps its child's messages did not map the queued ones
+    // (see `Adapt::handle_event` and `Context::map_extra_messages_from`).
+    debug_assert_eq!(
+        ctx.extra_messages_len(),
+        0,
+        "queued event messages of a foreign type: a message-mapping view must map them too"
+    );
+    ctx.clear_extra_messages();
+    (result, msgs)
 }
 
 #[cfg(test)]

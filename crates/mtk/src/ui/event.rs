@@ -8,6 +8,21 @@ use super::{Event, View};
 use crate::{Context, Node, style::Rect};
 use std::rc::Rc;
 
+fn merge_messages<Msg: 'static>(
+    inner_msg: Option<Msg>,
+    outer_msg: Option<Msg>,
+    ctx: &mut Context,
+) -> Option<Msg> {
+    match (inner_msg, outer_msg) {
+        (Some(inner), Some(outer)) => {
+            ctx.push_extra_message(outer);
+            Some(inner)
+        }
+        (Some(inner), None) => Some(inner),
+        (None, outer) => outer,
+    }
+}
+
 /// Categorizes high-level user interaction gesture triggers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EventKind {
@@ -86,6 +101,7 @@ pub struct EventElement<VEl> {
 
 impl<State, V: View<State>, F> View<State> for EventHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State) -> Option<V::Message> + 'static,
 {
     type Element = EventElement<V::Element>;
@@ -159,8 +175,8 @@ where
             self.inner
                 .handle_event(&mut element.inner_element, state, event.clone(), ctx);
 
-        // If an inner child already produced a message, prioritize child and avoid duplicate parent actions
-        if inner_msg.is_some() {
+        // If a descendant child (different node) already produced a message, prioritize child and avoid duplicate parent actions
+        if inner_msg.is_some() && ctx.event_handled_node != Some(self_node) {
             if let Event::MouseInput {
                 pressed: false,
                 button,
@@ -341,7 +357,13 @@ where
             _ => {}
         }
 
-        (handled.or(inner_res), inner_msg.or(emitted_msg))
+        if inner_msg.is_none() && emitted_msg.is_some() {
+            ctx.event_handled_node = Some(self_node);
+        }
+        (
+            handled.or(inner_res),
+            merge_messages(inner_msg, emitted_msg, ctx),
+        )
     }
 
     fn on_layout(
@@ -460,6 +482,7 @@ pub struct MouseElement<VEl> {
 
 impl<State, V: View<State>, F> View<State> for MouseHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, MouseEventContext) -> Option<V::Message> + 'static,
 {
     type Element = MouseElement<V::Element>;
@@ -528,7 +551,7 @@ where
             self.inner
                 .handle_event(&mut element.inner_element, state, event.clone(), ctx);
 
-        if inner_msg.is_some() {
+        if inner_msg.is_some() && ctx.event_handled_node != Some(self_node) {
             if let Event::MouseInput {
                 pressed: false,
                 button,
@@ -633,7 +656,13 @@ where
             }
         }
 
-        (handled.or(inner_res), inner_msg.or(emitted_msg))
+        if inner_msg.is_none() && emitted_msg.is_some() {
+            ctx.event_handled_node = Some(self_node);
+        }
+        (
+            handled.or(inner_res),
+            merge_messages(inner_msg, emitted_msg, ctx),
+        )
     }
 
     fn on_layout(
@@ -1029,6 +1058,7 @@ pub struct ThumbScrollHandler<State, V, F> {
 
 impl<State, V: View<State>, F> View<State> for ThumbScrollHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, ThumbScrollContext) -> Option<V::Message> + 'static,
 {
     type Element = V::Element;
@@ -1070,19 +1100,22 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         let (inner_res, inner_msg) = self.inner.handle_event(element, state, event.clone(), ctx);
-        if inner_msg.is_some() {
+        let self_node = self.get_node(element);
+        if inner_msg.is_some() && ctx.event_handled_node != Some(self_node) {
             return (inner_res, inner_msg);
         }
 
-        let self_node = self.get_node(element);
         if let Event::ThumbScroll { node, context } = event
             && node == self_node
         {
             let msg = (self.handler)(state, context);
-            return (EventResult::Handled, msg);
+            if inner_msg.is_none() && msg.is_some() {
+                ctx.event_handled_node = Some(self_node);
+            }
+            return (EventResult::Handled, merge_messages(inner_msg, msg, ctx));
         }
 
-        (inner_res, None)
+        (inner_res, inner_msg)
     }
 
     fn on_layout(
@@ -1238,6 +1271,7 @@ pub struct ScrollHandler<State, V, F> {
 
 impl<State, V: View<State>, F> View<State> for ScrollHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, ScrollContext) -> Option<V::Message> + 'static,
 {
     type Element = V::Element;
@@ -1279,19 +1313,22 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         let (inner_res, inner_msg) = self.inner.handle_event(element, state, event.clone(), ctx);
-        if inner_msg.is_some() {
+        let self_node = self.get_node(element);
+        if inner_msg.is_some() && ctx.event_handled_node != Some(self_node) {
             return (inner_res, inner_msg);
         }
 
-        let self_node = self.get_node(element);
         if let Event::Scroll { node, context } = event
             && node == self_node
         {
             let msg = (self.handler)(state, context);
-            return (EventResult::Handled, msg);
+            if inner_msg.is_none() && msg.is_some() {
+                ctx.event_handled_node = Some(self_node);
+            }
+            return (EventResult::Handled, merge_messages(inner_msg, msg, ctx));
         }
 
-        (inner_res, None)
+        (inner_res, inner_msg)
     }
 
     fn on_layout(
@@ -1313,6 +1350,7 @@ pub struct TickHandler<State, V, F> {
 
 impl<State, V: View<State>, F> View<State> for TickHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, f32) -> Option<V::Message> + 'static,
 {
     type Element = V::Element;
@@ -1354,17 +1392,20 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         let (inner_res, inner_msg) = self.inner.handle_event(element, state, event.clone(), ctx);
-        if inner_msg.is_some() {
-            return (inner_res, inner_msg);
-        }
 
         if let Event::Tick { dt } = event
             && let Some(msg) = (self.handler)(state, dt)
         {
-            return (EventResult::Handled, Some(msg));
+            if inner_msg.is_none() {
+                ctx.event_handled_node = Some(self.get_node(element));
+            }
+            return (
+                EventResult::Handled,
+                merge_messages(inner_msg, Some(msg), ctx),
+            );
         }
 
-        (inner_res, None)
+        (inner_res, inner_msg)
     }
 
     fn on_layout(
@@ -1386,6 +1427,7 @@ pub struct ThemeHandler<State, V, F> {
 
 impl<State, V: View<State>, F> View<State> for ThemeHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, ::winit::window::Theme) -> Option<V::Message> + 'static,
 {
     type Element = V::Element;
@@ -1427,17 +1469,20 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         let (inner_res, inner_msg) = self.inner.handle_event(element, state, event.clone(), ctx);
-        if inner_msg.is_some() {
-            return (inner_res, inner_msg);
-        }
 
         if let Event::ThemeChanged(theme) = event
             && let Some(msg) = (self.handler)(state, theme)
         {
-            return (EventResult::Handled, Some(msg));
+            if inner_msg.is_none() {
+                ctx.event_handled_node = Some(self.get_node(element));
+            }
+            return (
+                EventResult::Handled,
+                merge_messages(inner_msg, Some(msg), ctx),
+            );
         }
 
-        (inner_res, None)
+        (inner_res, inner_msg)
     }
 
     fn on_layout(
@@ -1497,6 +1542,7 @@ pub struct DragElement<VEl> {
 
 impl<State, V: View<State>, F> View<State> for DragHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, DragContext) -> Option<V::Message> + 'static,
 {
     type Element = DragElement<V::Element>;
@@ -1558,7 +1604,19 @@ where
         let (inner_res, inner_msg) =
             self.inner
                 .handle_event(&mut element.inner_element, state, event.clone(), ctx);
-        if inner_msg.is_some() {
+        let bypass_for_active_drag = element.is_dragging
+            && matches!(
+                &event,
+                Event::MouseInput {
+                    button: winit::event::MouseButton::Left,
+                    pressed: false,
+                    ..
+                } | Event::CursorMoved { .. }
+            );
+        if inner_msg.is_some()
+            && ctx.event_handled_node != Some(self_node)
+            && !bypass_for_active_drag
+        {
             return (inner_res, inner_msg);
         }
 
@@ -1644,7 +1702,13 @@ where
             _ => {}
         }
 
-        (handled.or(inner_res), inner_msg.or(emitted_msg))
+        if inner_msg.is_none() && emitted_msg.is_some() {
+            ctx.event_handled_node = Some(self_node);
+        }
+        (
+            handled.or(inner_res),
+            merge_messages(inner_msg, emitted_msg, ctx),
+        )
     }
 
     fn on_layout(
@@ -1762,6 +1826,7 @@ pub struct KeyHandler<State, V, F> {
 
 impl<State, V: View<State>, F> View<State> for KeyHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, KeyEventContext) -> Option<V::Message> + 'static,
 {
     type Element = V::Element;
@@ -1803,7 +1868,8 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         let (inner_res, inner_msg) = self.inner.handle_event(element, state, event.clone(), ctx);
-        if inner_msg.is_some() {
+        let self_node = self.get_node(element);
+        if inner_msg.is_some() && ctx.event_handled_node != Some(self_node) {
             return (inner_res, inner_msg);
         }
 
@@ -1840,7 +1906,13 @@ where
             }
         }
 
-        (handled.or(inner_res), inner_msg.or(emitted_msg))
+        if inner_msg.is_none() && emitted_msg.is_some() {
+            ctx.event_handled_node = Some(self_node);
+        }
+        (
+            handled.or(inner_res),
+            merge_messages(inner_msg, emitted_msg, ctx),
+        )
     }
 
     fn on_layout(
@@ -2954,6 +3026,7 @@ pub struct ResizeHandler<State, V, F> {
 
 impl<State, V: View<State>, F> View<State> for ResizeHandler<State, V, F>
 where
+    V::Message: 'static,
     F: Fn(&State, crate::layout::Computed) -> Option<V::Message> + 'static,
 {
     type Element = ResizeElement<V::Element>;
@@ -3009,10 +3082,16 @@ where
             && let Some(computed) = element.pending_computed.take()
             && let Some(msg) = (self.handler)(state, computed)
         {
-            let _ = self
-                .inner
-                .handle_event(&mut element.inner_element, state, event, ctx);
-            return (EventResult::Handled, Some(msg));
+            let (_inner_res, inner_msg) =
+                self.inner
+                    .handle_event(&mut element.inner_element, state, event, ctx);
+            if inner_msg.is_none() {
+                ctx.event_handled_node = Some(self.get_node(element));
+            }
+            return (
+                EventResult::Handled,
+                merge_messages(inner_msg, Some(msg), ctx),
+            );
         }
         self.inner
             .handle_event(&mut element.inner_element, state, event, ctx)
@@ -3173,5 +3252,95 @@ mod resize_tests {
         for (name, msg) in cases {
             assert_eq!(msg, Some(100.0), "{name}");
         }
+    }
+
+    #[test]
+    fn test_stacked_double_click_and_drag_emit_both_and_release_capture() {
+        use crate::style::Style;
+        use crate::ui::style::ViewStyleExt;
+        use crate::ui::widgets::text;
+        use mtk_layout::Size;
+
+        fn dispatch<V: View<(), Message = &'static str>>(
+            view: &V,
+            el: &mut V::Element,
+            ctx: &mut Context,
+            event: Event,
+        ) -> Vec<&'static str> {
+            ctx.event_handled_node = None;
+            let (_, primary) = view.handle_event(el, &(), event, ctx);
+            let mut msgs = Vec::new();
+            if let Some(m) = primary {
+                msgs.push(m);
+            }
+            msgs.extend(ctx.drain_extra_messages::<&'static str>());
+            msgs
+        }
+
+        fn run_case<V: View<(), Message = &'static str>>(view: V) -> Vec<&'static str> {
+            let mut ctx = Context::new();
+            let mut el = view.build(&mut ctx);
+            let node = view.get_node(&el);
+            let t0 = std::time::Instant::now();
+
+            let press = |ctx: &mut Context, offset_ms: u64| {
+                ctx.register_press(
+                    winit::event::MouseButton::Left,
+                    (20.0, 20.0),
+                    t0 + std::time::Duration::from_millis(offset_ms),
+                );
+                Event::MouseInput {
+                    button: winit::event::MouseButton::Left,
+                    pressed: true,
+                    x: 20.0,
+                    y: 20.0,
+                    hit_nodes: vec![node],
+                }
+            };
+            let release = Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: false,
+                x: 20.0,
+                y: 20.0,
+                hit_nodes: vec![node],
+            };
+
+            let ev1 = press(&mut ctx, 0);
+            let _ = dispatch(&view, &mut el, &mut ctx, ev1);
+            let _ = dispatch(&view, &mut el, &mut ctx, release.clone());
+            assert!(!ctx.has_pointer_capture());
+
+            let ev2 = press(&mut ctx, 150);
+            let _ = dispatch(&view, &mut el, &mut ctx, ev2);
+            let second_release_msgs = dispatch(&view, &mut el, &mut ctx, release);
+            assert!(
+                !ctx.has_pointer_capture(),
+                "pointer capture must be released after second release"
+            );
+
+            view.teardown(&mut ctx, &mut el);
+            second_release_msgs
+        }
+
+        let sized = || {
+            text::<_, &'static str>("tile")
+                .style(Style::new().width(Size::px(100.)).height(Size::px(100.)))
+        };
+
+        let msgs_a = run_case(
+            sized()
+                .on_double_click(|_, _| Some("double"))
+                .on_drag(|_, d| (d.phase == DragPhase::End).then_some("end")),
+        );
+        assert!(msgs_a.contains(&"double"), "msgs_a={msgs_a:?}");
+        assert!(msgs_a.contains(&"end"), "msgs_a={msgs_a:?}");
+
+        let msgs_b = run_case(
+            sized()
+                .on_drag(|_, d| (d.phase == DragPhase::End).then_some("end"))
+                .on_double_click(|_, _| Some("double")),
+        );
+        assert!(msgs_b.contains(&"double"), "msgs_b={msgs_b:?}");
+        assert!(msgs_b.contains(&"end"), "msgs_b={msgs_b:?}");
     }
 }

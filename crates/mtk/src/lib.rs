@@ -158,6 +158,10 @@ pub struct Context {
     applied_cursor: CursorIcon,
     /// The last press of a series of quick presses, to count clicks.
     last_press: Option<LastPress>,
+    /// Extra messages emitted by stacked event handlers during a single `handle_event` pass.
+    extra_messages: Vec<Box<dyn std::any::Any>>,
+    /// The node whose handler produced the inner message during the current `handle_event` pass.
+    pub(crate) event_handled_node: Option<Node>,
     pub theme: Option<Theme>,
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
@@ -248,6 +252,8 @@ impl Context {
             cursor_override: None,
             applied_cursor: CursorIcon::Default,
             last_press: None,
+            extra_messages: Vec::new(),
+            event_handled_node: None,
             theme: None,
             close_requested: false,
             window_tiled_override: None,
@@ -263,6 +269,56 @@ impl Context {
             modal_layer: InternalLayer::new(false),
             active_layer: ActiveLayerId::Base,
             viewport_size: (800.0, 600.0),
+        }
+    }
+
+    /// Queues an additional message emitted during `View::handle_event`, for
+    /// when a view has a message of its own besides the one it returns
+    /// (stacked handlers on one node both answering an event). The window
+    /// applies queued messages right after the returned one.
+    ///
+    /// A view that maps its child's messages to another type must map the
+    /// queued ones too, with `map_extra_messages_from`, as `Adapt` does.
+    pub fn push_extra_message<M: 'static>(&mut self, msg: M) {
+        self.extra_messages.push(Box::new(msg));
+    }
+
+    /// Drains all queued extra messages of type `M` in FIFO order.
+    pub fn drain_extra_messages<M: 'static>(&mut self) -> Vec<M> {
+        let mut out = Vec::new();
+        let mut remaining = Vec::new();
+        for item in self.extra_messages.drain(..) {
+            match item.downcast::<M>() {
+                Ok(m) => out.push(*m),
+                Err(other) => remaining.push(other),
+            }
+        }
+        self.extra_messages = remaining;
+        out
+    }
+
+    /// Discards all queued extra messages.
+    pub fn clear_extra_messages(&mut self) {
+        self.extra_messages.clear();
+    }
+
+    pub(crate) fn extra_messages_len(&self) -> usize {
+        self.extra_messages.len()
+    }
+
+    pub(crate) fn map_extra_messages_from<InnerMsg: 'static, OuterMsg: 'static>(
+        &mut self,
+        start: usize,
+        mapper: impl Fn(InnerMsg) -> OuterMsg,
+    ) {
+        for slot in self.extra_messages.iter_mut().skip(start) {
+            if slot.is::<InnerMsg>() {
+                let placeholder: Box<dyn std::any::Any> = Box::new(());
+                let boxed = std::mem::replace(slot, placeholder);
+                if let Ok(inner) = boxed.downcast::<InnerMsg>() {
+                    *slot = Box::new(mapper(*inner));
+                }
+            }
         }
     }
 
