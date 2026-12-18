@@ -220,6 +220,26 @@ impl WindowAttributes {
     }
 
     attr_fn_string!(with_app_id, app_id);
+
+    /// The size the window opens at: `size`, kept within `min_size` and
+    /// `max_size`. A compositor that lets the app pick its first size (as
+    /// GNOME does) does not apply them; it only does once the user resizes.
+    fn initial_size(&self) -> WindowDimension {
+        let mut size = self.size;
+        if let Some(max) = self.max_size {
+            if max.width > 0 {
+                size.width = size.width.min(max.width);
+            }
+            if max.height > 0 {
+                size.height = size.height.min(max.height);
+            }
+        }
+        if let Some(min) = self.min_size {
+            size.width = size.width.max(min.width);
+            size.height = size.height.max(min.height);
+        }
+        size
+    }
 }
 
 impl Default for WindowAttributes {
@@ -1598,13 +1618,14 @@ where
         }
 
         let attr = self.attr.clone();
+        let initial_size = attr.initial_size();
         let mut window_attributes = WinitWindowAttributes::default()
             .with_title(attr.title)
             .with_decorations(attr.decorations)
             .with_transparent(attr.transparent)
             .with_blur(attr.blur)
             .with_resizable(attr.resizable)
-            .with_surface_size(attr.size);
+            .with_surface_size(initial_size);
 
         #[cfg(any(
             target_os = "linux",
@@ -2371,6 +2392,30 @@ where
 mod tests {
     use super::*;
     use crate::ui::widgets::text;
+
+    /// A window opens within its min and max sizes: one asked to be
+    /// 600 × 600 with a 970 × 630 minimum opens at 970 × 630, not at a size
+    /// the compositor only corrects once the user resizes it.
+    #[test]
+    fn test_initial_size_respects_min_and_max() {
+        let size = |attr: WindowAttributes| {
+            let d = attr.initial_size();
+            (d.width, d.height)
+        };
+        let base = || WindowAttributes::default().with_size((600, 600).into());
+        assert_eq!(size(base()), (600, 600));
+        assert_eq!(size(base().with_min_size(Some((970, 630).into()))), (970, 630));
+        assert_eq!(size(base().with_max_size(Some((800, 400).into()))), (600, 400));
+        // The minimum wins over a smaller maximum, as compositors do.
+        assert_eq!(
+            size(
+                base()
+                    .with_min_size(Some((700, 0).into()))
+                    .with_max_size(Some((650, 0).into()))
+            ),
+            (700, 600)
+        );
+    }
 
     /// Window sizes are logical pixels, like layout: at a scale factor of
     /// 1.25 a 680 × 440 window covers 850 × 550 device pixels, it does not
