@@ -1604,11 +1604,13 @@ fn prepare_command_slice<'a, I>(
                     },
                 });
             } else if svg_textures.contains_key(&node) {
+                let (svg_pos, svg_size, svg_world) =
+                    svg_quad(scaled_x, scaled_y, scaled_w, scaled_h, &world);
                 let immediate = ImmediateData {
                     color: [1.0, 1.0, 1.0, 1.0],
-                    pos: [scaled_x, scaled_y],
+                    pos: svg_pos,
                     screen_size: [screen_w_f32, screen_h_f32],
-                    quad_size: [scaled_w, scaled_h],
+                    quad_size: svg_size,
                     alpha: effective_alpha,
                     _pad0: 0.0,
                     border_radii,
@@ -1629,7 +1631,7 @@ fn prepare_command_slice<'a, I>(
                     clip_rect,
                     clip_radii,
                 };
-                let immediate = immediate.with_transform(&world);
+                let immediate = immediate.with_transform(&svg_world);
                 draw_batches.push(DrawBatch::SvgTexture {
                     node,
                     immediate,
@@ -3545,6 +3547,32 @@ mod tests {
     }
 }
 
+/// Where an SVG's quad goes, as its position, its size and the transform it
+/// is drawn through, from its box in physical layout space (`x`, `y`, `w`,
+/// `h`) and the node's world transform. The SVG is rasterized at its box's
+/// size rounded to device pixels (`update_svg_textures`). A node that is
+/// only moved is drawn at that size, its move folded into its position and
+/// rounded to a whole device pixel, so each texel covers one pixel: the
+/// texture pipeline's linear sampler would blur it anywhere in between.
+/// A scaled or turned SVG is resampled anyway and keeps its exact box.
+fn svg_quad(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    world: &mtk_layout::Affine,
+) -> ([f32; 2], [f32; 2], mtk_layout::Affine) {
+    if world.is_translation() {
+        (
+            [(x + world.e).round(), (y + world.f).round()],
+            [w.round().max(1.0), h.round().max(1.0)],
+            mtk_layout::Affine::IDENTITY,
+        )
+    } else {
+        ([x, y], [w, h], *world)
+    }
+}
+
 /// Where an image of `img_w` x `img_h` lands inside a `box_w` x `box_h` box
 /// for `fit`, as `[x, y, w, h]` from the box's top-left, like CSS
 /// `object-fit` (centred). May extend past the box (`Cover`, `None`).
@@ -3569,6 +3597,45 @@ fn object_fit_rect(
     };
     let (w, h) = (img_w * scale, img_h * scale);
     [(box_w - w) * 0.5, (box_h - h) * 0.5, w, h]
+}
+
+#[cfg(test)]
+mod svg_quad_tests {
+    use super::svg_quad;
+    use mtk_layout::Affine;
+
+    /// A 14 px icon centred in a 25 px box starts at 5.5 px, and a scroll
+    /// or a `translate` can move it by a fraction too: its quad lands on a
+    /// whole pixel, at the size it was rasterized at, so it is not blurred.
+    #[test]
+    fn test_moved_svg_quads_land_on_whole_pixels() {
+        for (x, e) in [(5.5, 0.0), (5.0, 0.3), (6.0, -12.7), (5.5, 100.25)] {
+            let (pos, size, world) = svg_quad(x, 5.5, 14.0, 14.4, &Affine::translate(e, 0.4));
+            assert_eq!(pos, [(x + e).round(), 6.0], "x {x}, moved by {e}");
+            assert_eq!(size, [14.0, 14.0]);
+            assert_eq!(world, Affine::IDENTITY);
+        }
+        // At a fractional scale factor (1.2), the raster's size in device
+        // pixels: `update_svg_textures` rounds the same product.
+        let w = 14.0_f32 * 1.2;
+        let (_, size, _) = svg_quad(0.0, 0.0, w, w, &Affine::IDENTITY);
+        assert_eq!(size[0], ((w.round() as u32).max(1)) as f32);
+    }
+
+    /// A scaled SVG is resampled anyway: it keeps its exact box and its
+    /// transform, so it scales smoothly.
+    #[test]
+    fn test_transformed_svg_quads_keep_their_box() {
+        let world = Affine {
+            a: 1.5,
+            d: 1.5,
+            e: 3.3,
+            ..Affine::IDENTITY
+        };
+        let (pos, size, w) = svg_quad(5.5, 5.5, 14.4, 14.4, &world);
+        assert_eq!((pos, size), ([5.5, 5.5], [14.4, 14.4]));
+        assert_eq!(w, world);
+    }
 }
 
 #[cfg(test)]
