@@ -496,6 +496,15 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
 
         (res, inner_msg)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(&mut element.inner_el, computed, ctx);
+    }
 }
 
 impl<V> Tooltip<V> {

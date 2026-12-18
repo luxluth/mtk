@@ -936,6 +936,21 @@ impl<State, V: View<State>> View<State> for MorphScope<V> {
 
         (result, msg)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        _computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        // The child has a node of its own: hand it its own box.
+        let child = self
+            .view
+            .get_node(&element.inner_el)
+            .get_computed(ctx)
+            .unwrap_or_default();
+        self.view.on_layout(&mut element.inner_el, child, ctx);
+    }
 }
 
 impl<V, State, Msg> ViewSequence<State> for MorphScope<V>

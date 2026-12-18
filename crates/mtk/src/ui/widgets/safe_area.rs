@@ -138,4 +138,19 @@ impl<State, Child: View<State>> View<State> for SafeArea<Child> {
     ) -> (EventResult, Option<Self::Message>) {
         self.child.handle_event(&mut element.1, state, event, ctx)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        _computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        // The child has a node of its own: hand it its own box.
+        let child = self
+            .child
+            .get_node(&element.1)
+            .get_computed(ctx)
+            .unwrap_or_default();
+        self.child.on_layout(&mut element.1, child, ctx);
+    }
 }

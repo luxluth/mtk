@@ -334,6 +334,16 @@ where
 
         (handled.or(inner_res), inner_msg.or(emitted_msg))
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner
+            .on_layout(&mut element.inner_element, computed, ctx);
+    }
 }
 
 /// Contextual mouse event payload delivered to mouse click and button interaction listeners.
@@ -605,6 +615,16 @@ where
         }
 
         (handled.or(inner_res), inner_msg.or(emitted_msg))
+    }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner
+            .on_layout(&mut element.inner_element, computed, ctx);
     }
 }
 
@@ -1024,6 +1044,15 @@ where
 
         (inner_res, None)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(element, computed, ctx);
+    }
 }
 
 /// Describes the input origin that initiated or sustained a scroll action.
@@ -1224,6 +1253,15 @@ where
 
         (inner_res, None)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(element, computed, ctx);
+    }
 }
 
 /// A wrapper view that attaches a frame tick listener to an inner view.
@@ -1288,6 +1326,15 @@ where
 
         (inner_res, None)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(element, computed, ctx);
+    }
 }
 
 /// A wrapper view that attaches an OS theme change listener to an inner view.
@@ -1351,6 +1398,15 @@ where
         }
 
         (inner_res, None)
+    }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(element, computed, ctx);
     }
 }
 
@@ -1550,6 +1606,16 @@ where
 
         (handled.or(inner_res), inner_msg.or(emitted_msg))
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner
+            .on_layout(&mut element.inner_element, computed, ctx);
+    }
 }
 
 /// Contextual payload passed to keyboard event listeners.
@@ -1735,6 +1801,15 @@ where
         }
 
         (handled.or(inner_res), inner_msg.or(emitted_msg))
+    }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(element, computed, ctx);
     }
 }
 
@@ -2884,5 +2959,104 @@ mod resize_tests {
             view.handle_event(&mut element, &(), Event::Tick { dt: 0.016 }, &mut ctx);
         assert_eq!(res2, EventResult::Ignored);
         assert_eq!(msg2, None);
+    }
+
+    /// A 100 × 50 spacer that reports its width when resized.
+    fn sized_target() -> impl View<(), Message = f32> {
+        use crate::style::{Size, Style};
+        use crate::ui::style::ViewStyleExt;
+        crate::ui::widgets::spacer::<f32>()
+            .style(Style::new().width(Size::px(100.)).height(Size::px(50.)))
+            .on_resize(|_, c| Some(c.w))
+    }
+
+    /// Lays `view` out as the root, runs the layout callbacks and one tick,
+    /// and returns the message the tick produced.
+    fn resize_message<V: View<(), Message = f32>>(view: V) -> Option<f32> {
+        let mut ctx = Context::new();
+        let mut element = view.build(&mut ctx);
+        let node = view.get_node(&element);
+        ctx.root_attach(node);
+        ctx.compute_layout(300.0, 300.0);
+        let comp = node.get_computed(&ctx).unwrap();
+        view.on_layout(&mut element, comp, &mut ctx);
+        let (_, msg) = view.handle_event(&mut element, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        view.teardown(&mut ctx, &mut element);
+        msg
+    }
+
+    /// Every wrapper passes layout results on to its child, so an
+    /// `on_resize` under it still fires.
+    #[test]
+    fn test_wrappers_forward_on_layout() {
+        use crate::ui::morph::morph_scope;
+        use crate::ui::widgets::{container, csd_frame, safe_area, scroll_view, tooltip};
+
+        let wrap = |v| container((v,));
+        let cases: Vec<(&str, Option<f32>)> = vec![
+            ("bare", resize_message(wrap(sized_target()))),
+            (
+                "on_click",
+                resize_message(wrap(sized_target()).on_click(|_, _| None)),
+            ),
+            (
+                "on_event",
+                resize_message(wrap(sized_target()).on_event(EventKind::Click, |_| None)),
+            ),
+            (
+                "on_drag",
+                resize_message(wrap(sized_target()).on_drag(|_, _| None)),
+            ),
+            (
+                "on_key_down",
+                resize_message(wrap(sized_target()).on_key_down(|_, _| None)),
+            ),
+            (
+                "on_global_key_down",
+                resize_message(wrap(sized_target()).on_global_key_down(|_, _| None)),
+            ),
+            (
+                "on_tick",
+                resize_message(wrap(sized_target()).on_tick(|_, _| None)),
+            ),
+            (
+                "on_scroll",
+                resize_message(wrap(sized_target()).on_scroll(|_, _| None)),
+            ),
+            (
+                "on_thumb_scroll",
+                resize_message(wrap(sized_target()).on_thumb_scroll(|_, _| None)),
+            ),
+            (
+                "on_theme_changed",
+                resize_message(wrap(sized_target()).on_theme_changed(|_, _| None)),
+            ),
+            (
+                "accessible_label",
+                resize_message(
+                    crate::accessibility::view_ext::AccessibleViewExt::accessible_label(
+                        wrap(sized_target()),
+                        "target",
+                    ),
+                ),
+            ),
+            (
+                "tooltip",
+                resize_message(tooltip(wrap(sized_target()), "tip")),
+            ),
+            (
+                "morph_scope",
+                resize_message(morph_scope(wrap(sized_target()))),
+            ),
+            (
+                "scroll_view",
+                resize_message(scroll_view(wrap(sized_target()))),
+            ),
+            ("safe_area", resize_message(safe_area(wrap(sized_target())))),
+            ("csd_frame", resize_message(csd_frame(wrap(sized_target())))),
+        ];
+        for (name, msg) in cases {
+            assert_eq!(msg, Some(100.0), "{name}");
+        }
     }
 }

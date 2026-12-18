@@ -776,6 +776,21 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
         self.inner
             .handle_event(&mut element.inner_element, state, event, ctx)
     }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        _computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        // The child has a node of its own: hand it its own box.
+        let child = self
+            .inner
+            .get_node(&element.inner_element)
+            .get_computed(ctx)
+            .unwrap_or_default();
+        self.inner.on_layout(&mut element.inner_element, child, ctx);
+    }
 }
 
 impl<V> CsdFrame<V> {
