@@ -157,12 +157,21 @@ impl Renderer {
             .unwrap();
 
         let mut cap = surface.get_capabilities(&adapter);
-        let surface_format = cap
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.has_srgb_suffix())
-            .unwrap_or(cap.formats[0]);
+        // Draw through a non-sRGB view of the surface: colors reach the GPU
+        // sRGB-encoded and are blended as such, as in CSS. An sRGB view
+        // would blend in linear light (white at 3 % over `#101010` would
+        // come out as `#363636` instead of `#171717`). `surface_format` is
+        // the format of that view, and of every pipeline and offscreen
+        // target; the surface itself may still be sRGB when it offers no
+        // plain format, the view then reinterprets it.
+        let texture_format = match cap.formats.iter().copied().find(|f| f.has_srgb_suffix()) {
+            Some(srgb) if cap.formats.contains(&srgb.remove_srgb_suffix()) => {
+                srgb.remove_srgb_suffix()
+            }
+            Some(srgb) => srgb,
+            None => cap.formats[0],
+        };
+        let surface_format = texture_format.remove_srgb_suffix();
 
         cap.alpha_modes.sort_by_key(|mode| match mode {
             wgpu::CompositeAlphaMode::PreMultiplied => 0,
@@ -175,10 +184,12 @@ impl Renderer {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .unwrap();
-        config.view_formats.push(surface_format.add_srgb_suffix());
         config.alpha_mode = cap.alpha_modes[0];
         config.desired_maximum_frame_latency = 2;
-        config.format = surface_format;
+        config.format = texture_format;
+        if texture_format != surface_format {
+            config.view_formats.push(surface_format);
+        }
 
         if cap.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
             config.present_mode = wgpu::PresentMode::AutoVsync;
@@ -190,7 +201,13 @@ impl Renderer {
 
         surface.configure(&device, &config);
 
-        let pipelines = Pipelines::new(&device, &config);
+        let pipelines = Pipelines::new(
+            &device,
+            &wgpu::SurfaceConfiguration {
+                format: surface_format,
+                ..config.clone()
+            },
+        );
         let atlas = Atlas::new(&device);
         let blur = BlurPipeline::new(&device, size.width, size.height);
         let scene = SceneTarget::new(
@@ -298,7 +315,7 @@ impl Renderer {
         let view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.surface_format.add_srgb_suffix()),
+                format: Some(self.surface_format),
                 ..Default::default()
             });
 
@@ -661,11 +678,18 @@ impl Renderer {
                         usage: wgpu::TextureUsages::TEXTURE_BINDING
                             | wgpu::TextureUsages::RENDER_ATTACHMENT
                             | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
+                        view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
                         texture_binding_view_dimension: None,
                     });
 
+                    // Painters draw linear colors into the sRGB view, which
+                    // stores them encoded; the renderer samples the encoded
+                    // values through a plain view, like every other texture.
                     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                        ..Default::default()
+                    });
 
                     let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("Canvas Bind Group"),
@@ -673,7 +697,7 @@ impl Renderer {
                         entries: &[
                             wgpu::BindGroupEntry {
                                 binding: 0,
-                                resource: wgpu::BindingResource::TextureView(&view),
+                                resource: wgpu::BindingResource::TextureView(&sample_view),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
@@ -824,7 +848,7 @@ impl Renderer {
                     mip_level_count,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                     texture_binding_view_dimension: None,
@@ -954,7 +978,7 @@ impl Renderer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
             texture_binding_view_dimension: None,
@@ -2463,14 +2487,14 @@ mod tests {
             .height(Size::px(14.0))
             .corner_radius(7.)
             .overflow(Overflow::Hidden)
-            .bg_color(crate::Color::new(128, 128, 128, 255))
+            .bg_color(crate::Color::from_rgba8(128, 128, 128, 255))
             .apply_to_node(ctx, track);
         let fill = ctx.create_node();
         crate::Style::new()
             .position(PositionStrategy::absolute().top(0.).left(0.))
             .width(Size::px(296.0))
             .height(Size::px(14.0))
-            .bg_color(crate::Color::new(255, 255, 255, 255))
+            .bg_color(crate::Color::from_rgba8(255, 255, 255, 255))
             .apply_to_node(ctx, fill);
         track.append(ctx, fill);
         track
@@ -2507,7 +2531,7 @@ mod tests {
         let mut ctx = Context::new();
         let track = progress_track(
             &mut ctx,
-            crate::Style::new().border(2.0, crate::Color::new(0, 0, 0, 255)),
+            crate::Style::new().border(2.0, crate::Color::from_rgba8(0, 0, 0, 255)),
         );
         ctx.root_attach(track);
         let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
@@ -3347,8 +3371,8 @@ mod tests {
         root.append(&mut ctx, linear_node);
         root.append(&mut ctx, radial_node);
 
-        let red = Color::new(255, 0, 0, 255);
-        let blue = Color::new(0, 0, 255, 255);
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
 
         Style::new()
             .width(Size::px(100.0))
@@ -3434,8 +3458,8 @@ mod tests {
             .width(Size::px(100.0))
             .height(Size::px(100.0))
             .padding(Edges::all(8.0))
-            .border(2.0, Color::new(255, 255, 255, 128))
-            .bg_color(Color::new(255, 0, 0, 255))
+            .border(2.0, Color::from_rgba8(255, 255, 255, 128))
+            .bg_color(Color::from_rgba8(255, 0, 0, 255))
             .bg_clip(BackgroundClip::BorderBox)
             .apply_to_node(&mut ctx, border_box_node);
 
@@ -3443,8 +3467,8 @@ mod tests {
             .width(Size::px(100.0))
             .height(Size::px(100.0))
             .padding(Edges::all(8.0))
-            .border(2.0, Color::new(255, 255, 255, 128))
-            .bg_color(Color::new(0, 255, 0, 255))
+            .border(2.0, Color::from_rgba8(255, 255, 255, 128))
+            .bg_color(Color::from_rgba8(0, 255, 0, 255))
             .bg_clip(BackgroundClip::PaddingBox)
             .apply_to_node(&mut ctx, padding_box_node);
 
@@ -3452,8 +3476,8 @@ mod tests {
             .width(Size::px(100.0))
             .height(Size::px(100.0))
             .padding(Edges::symmetric(12.0, 16.0))
-            .border(4.0, Color::new(255, 255, 255, 128))
-            .bg_color(Color::new(0, 0, 255, 255))
+            .border(4.0, Color::from_rgba8(255, 255, 255, 128))
+            .bg_color(Color::from_rgba8(0, 0, 255, 255))
             .bg_clip(BackgroundClip::ContentBox)
             .apply_to_node(&mut ctx, content_box_node);
 
@@ -3461,8 +3485,8 @@ mod tests {
             .width(Size::px(100.0))
             .height(Size::px(100.0))
             .bg_gradient(crate::colors::LinearGradient::horizontal(
-                Color::new(30, 144, 255, 255),
-                Color::new(0, 128, 0, 255),
+                Color::from_rgba8(30, 144, 255, 255),
+                Color::from_rgba8(0, 128, 0, 255),
             ))
             .bg_clip(BackgroundClip::Text)
             .apply_to_node(&mut ctx, text_box_node);

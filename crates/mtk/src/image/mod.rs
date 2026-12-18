@@ -202,13 +202,13 @@ impl SvgStyle {
         self
     }
 
-    /// Sets `fill` color. Use `Color::new(0, 0, 0, 0)` for `fill: none`.
+    /// Sets `fill` color. Use `Color::from_rgba8(0, 0, 0, 0)` for `fill: none`.
     pub fn fill(mut self, fill: Color) -> Self {
         self.fill = Some(fill);
         self
     }
 
-    /// Sets `stroke` color. Use `Color::new(0, 0, 0, 0)` for `stroke: none`.
+    /// Sets `stroke` color. Use `Color::from_rgba8(0, 0, 0, 0)` for `stroke: none`.
     pub fn stroke(mut self, stroke: Color) -> Self {
         self.stroke = Some(stroke);
         self
@@ -231,40 +231,28 @@ impl SvgStyle {
         let mut rules = String::new();
 
         if let Some(c) = self.color {
+            let [r, g, b, _]: [u8; 4] = c.into();
             rules.push_str(&format!(
                 "svg {{ color: rgba({}, {}, {}, {}); }}\n",
-                c.r,
-                c.g,
-                c.b,
-                c.a as f32 / 255.0
+                r, g, b, c.a
             ));
         }
 
         let mut elem_rules = String::new();
         if let Some(f) = self.fill {
-            if f.a == 0 {
+            if f.is_transparent() {
                 elem_rules.push_str("fill: none;\n");
             } else {
-                elem_rules.push_str(&format!(
-                    "fill: rgba({}, {}, {}, {});\n",
-                    f.r,
-                    f.g,
-                    f.b,
-                    f.a as f32 / 255.0
-                ));
+                let [r, g, b, _]: [u8; 4] = f.into();
+                elem_rules.push_str(&format!("fill: rgba({}, {}, {}, {});\n", r, g, b, f.a));
             }
         }
         if let Some(s) = self.stroke {
-            if s.a == 0 {
+            if s.is_transparent() {
                 elem_rules.push_str("stroke: none;\n");
             } else {
-                elem_rules.push_str(&format!(
-                    "stroke: rgba({}, {}, {}, {});\n",
-                    s.r,
-                    s.g,
-                    s.b,
-                    s.a as f32 / 255.0
-                ));
+                let [r, g, b, _]: [u8; 4] = s.into();
+                elem_rules.push_str(&format!("stroke: rgba({}, {}, {}, {});\n", r, g, b, s.a));
             }
         }
         if let Some(w) = self.stroke_width {
@@ -585,8 +573,8 @@ mod tests {
         let svg_raw = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
             <rect width="100" height="100" fill="currentColor" />
         </svg>"#;
-        let svg_red =
-            SvgData::from_str_with_color(svg_raw, Color::new(255, 0, 0, 255)).expect("Valid SVG");
+        let svg_red = SvgData::from_str_with_color(svg_raw, Color::from_rgba8(255, 0, 0, 255))
+            .expect("Valid SVG");
         let pixmap_red = svg_red
             .render_to_pixmap(100, 100, ObjectFit::Contain)
             .expect("Render");
@@ -601,7 +589,7 @@ mod tests {
         );
 
         let svg_blue = svg_red
-            .with_color(Color::new(0, 0, 255, 255))
+            .with_color(Color::from_rgba8(0, 0, 255, 255))
             .expect("Recolor");
         let pixmap_blue = svg_blue
             .render_to_pixmap(100, 100, ObjectFit::Contain)
@@ -621,7 +609,7 @@ mod tests {
             <rect x="0" y="0" width="50" height="100" fill="#00ff00" />
             <rect x="50" y="0" width="50" height="100" fill="currentColor" />
         </svg>"##;
-        let svg = SvgData::from_str_with_color(multi_color_svg, Color::new(255, 0, 0, 255))
+        let svg = SvgData::from_str_with_color(multi_color_svg, Color::from_rgba8(255, 0, 0, 255))
             .expect("Valid SVG");
         let pixmap = svg
             .render_to_pixmap(100, 100, ObjectFit::Fill)
@@ -725,7 +713,7 @@ mod tests {
         </svg>"#;
 
         // 1. Test fill override
-        let red = Color::new(255, 0, 0, 255);
+        let red = Color::from_rgba8(255, 0, 0, 255);
         let svg_fill = SvgData::from_str(svg_raw).unwrap().with_fill(red).unwrap();
         let pixmap = svg_fill
             .render_to_pixmap(100, 100, ObjectFit::Fill)
@@ -737,10 +725,10 @@ mod tests {
         );
 
         // 2. Test stroke override with stroke width
-        let blue = Color::new(0, 0, 255, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
         let svg_stroke = SvgData::from_str(svg_raw)
             .unwrap()
-            .with_fill(Color::new(0, 0, 0, 0))
+            .with_fill(Color::from_rgba8(0, 0, 0, 0))
             .unwrap()
             .with_stroke(blue, 10.0)
             .unwrap();
@@ -759,8 +747,8 @@ mod tests {
 
         // 3. Test comprehensive SvgStyle builder
         let style = SvgStyle::new()
-            .fill(Color::new(0, 255, 0, 255))
-            .stroke(Color::new(255, 255, 0, 255))
+            .fill(Color::from_rgba8(0, 255, 0, 255))
+            .stroke(Color::from_rgba8(255, 255, 0, 255))
             .stroke_width(4.0);
         let svg_styled = SvgData::from_str_with_style(svg_raw, &style).unwrap();
         let pixmap_styled = svg_styled

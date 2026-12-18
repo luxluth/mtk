@@ -652,7 +652,7 @@ fn build_glyphs(
                 }
 
                 let color: [f32; 4] = if info.is_color {
-                    [1.0, 1.0, 1.0, brush.a as f32 / 255.0]
+                    [1.0, 1.0, 1.0, brush.a]
                 } else if let Some((effects, text_w, text_h)) = clip_text {
                     let uv_x = if text_w > 0.0 {
                         (glyph.x / text_w).clamp(0.0, 1.0)

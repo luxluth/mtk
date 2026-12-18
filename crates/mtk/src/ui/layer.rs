@@ -210,7 +210,7 @@ where
         let initial_alpha = if self.dim_background && self.is_active {
             self.scrim_color.a
         } else {
-            0
+            0.0
         };
 
         Style::new()
@@ -396,8 +396,7 @@ where
             if element.is_mounted {
                 // Update Scrim alpha
                 if self.dim_background {
-                    let target_a = self.scrim_color.a as f32;
-                    let current_a = (target_a * progress.clamp(0.0, 1.0)) as u8;
+                    let current_a = self.scrim_color.a * progress.clamp(0.0, 1.0);
                     element.scrim_node.update_effects(ctx, |eff| {
                         eff.background = Color::new(
                             self.scrim_color.r,

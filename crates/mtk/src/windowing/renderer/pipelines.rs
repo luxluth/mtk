@@ -364,7 +364,7 @@ mod tests {
             .expect("device");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format: wgpu::TextureFormat::Bgra8UnormSrgb,
+            format: wgpu::TextureFormat::Bgra8Unorm,
             width: 64,
             height: 64,
             present_mode: wgpu::PresentMode::Fifo,
@@ -383,6 +383,12 @@ mod tests {
     /// target and reads back each pixel's alpha (0..=255), row by row.
     /// `None` without a GPU.
     fn render_solid_alpha(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<u8>> {
+        let rgba = render_solid_rgba(quads, w, h)?;
+        Some(rgba.into_iter().map(|p| p[3]).collect())
+    }
+
+    /// Like [`render_solid_alpha`], with every channel of each pixel.
+    fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
         use wgpu::util::DeviceExt;
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
@@ -478,19 +484,32 @@ mod tests {
         readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
         let data = readback.slice(..).get_mapped_range().ok()?;
-        let mut alpha = Vec::with_capacity((w * h) as usize);
+        let mut pixels = Vec::with_capacity((w * h) as usize);
         for y in 0..h {
             let row = &data[(y * bytes_per_row) as usize..];
-            alpha.extend((0..w).map(|x| row[(x * 4 + 3) as usize]));
+            pixels.extend((0..w).map(|x| {
+                let i = (x * 4) as usize;
+                [row[i], row[i + 1], row[i + 2], row[i + 3]]
+            }));
         }
-        Some(alpha)
+        Some(pixels)
     }
 
     fn white_box(pos: [f32; 2], size: [f32; 2], radii: [f32; 4], clip: [f32; 4]) -> QuadInstance {
+        color_box(pos, size, [1.0; 4], radii, clip)
+    }
+
+    fn color_box(
+        pos: [f32; 2],
+        size: [f32; 2],
+        color: [f32; 4],
+        radii: [f32; 4],
+        clip: [f32; 4],
+    ) -> QuadInstance {
         QuadInstance::solid(
             pos,
             size,
-            [1.0; 4],
+            color,
             radii,
             [0.0; 4],
             [0.0; 4],
@@ -536,5 +555,36 @@ mod tests {
         assert!(at(310, 1) < 100, "corner too small: {}", at(310, 1));
         assert_eq!(at(311, 7), 255);
         assert_eq!(at(312, 1), 255, "square right corner");
+    }
+
+    /// Translucent colors blend like CSS, on sRGB-encoded values: white at
+    /// alpha 8 over `#101010` gives about `#171717`, not the `#363636` that
+    /// blending in linear light gives.
+    #[test]
+    fn test_translucent_colors_blend_like_css() {
+        use crate::Color;
+        let unclipped = [-1.0; 4];
+        let backdrop = color_box(
+            [0.0, 0.0],
+            [8.0, 8.0],
+            Color::from_rgba8(0x10, 0x10, 0x10, 255).into(),
+            [0.0; 4],
+            unclipped,
+        );
+        let tint = color_box(
+            [0.0, 0.0],
+            [8.0, 8.0],
+            Color::white.with_alpha(8).into(),
+            [0.0; 4],
+            unclipped,
+        );
+        let Some(pixels) = render_solid_rgba(&[backdrop, tint], 8, 8) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        // 16 × (1 − 8/255) + 255 × 8/255 = 23.5
+        let [r, g, b, a] = pixels[4 * 8 + 4];
+        assert!((23..=24).contains(&r), "r = {r}");
+        assert_eq!((r, r, 255), (g, b, a));
     }
 }

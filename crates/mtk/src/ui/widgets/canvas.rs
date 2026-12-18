@@ -235,8 +235,8 @@ impl<'a> PixelBuffer<'a> {
     /// Blits a rectangular slice of [`Color`] onto the canvas at `(dst_x, dst_y)`.
     #[inline]
     pub fn blit_colors(&mut self, src: &[Color], src_w: u32, src_h: u32, dst_x: i32, dst_y: i32) {
-        let src_u32 = bytemuck::cast_slice::<Color, u32>(src);
-        self.blit(src_u32, src_w, src_h, dst_x, dst_y);
+        let src_u32: Vec<u32> = src.iter().map(Color::to_rgba_u32).collect();
+        self.blit(&src_u32, src_w, src_h, dst_x, dst_y);
     }
 
     /// Blits raw RGBA byte slices onto the canvas at `(dst_x, dst_y)`.
@@ -246,16 +246,14 @@ impl<'a> PixelBuffer<'a> {
         self.blit(src_u32, src_w, src_h, dst_x, dst_y);
     }
 
-    /// Reinterprets the underlying pixel buffer as a slice of [`Color`].
+    /// Converts the underlying pixel buffer into a vector of [`Color`] values.
     #[inline]
-    pub fn as_colors(&self) -> &[Color] {
-        bytemuck::cast_slice(self.pixels)
-    }
-
-    /// Reinterprets the underlying pixel buffer as a mutable slice of [`Color`].
-    #[inline]
-    pub fn as_colors_mut(&mut self) -> &mut [Color] {
-        bytemuck::cast_slice_mut(self.pixels)
+    pub fn as_colors(&self) -> Vec<Color> {
+        self.pixels
+            .iter()
+            .copied()
+            .map(Color::from_rgba_u32)
+            .collect()
     }
 
     /// Reinterprets the underlying pixel buffer as raw RGBA bytes.
@@ -641,9 +639,9 @@ mod tests {
         let frame_requested = Cell::new(false);
         let mut buf = PixelBuffer::new(10, 10, 1.0, &mut data, &frame_requested);
 
-        let red = Color::new(255, 0, 0, 255);
-        let blue = Color::new(0, 0, 255, 255);
-        let green = Color::new(0, 255, 0, 255);
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
+        let green = Color::from_rgba8(0, 255, 0, 255);
 
         buf.fill_with_color(red);
         assert_eq!(buf.get_pixel_by_color(0, 0), Some(red));

@@ -228,7 +228,7 @@ fn main() {
                             let g = ((val + 50) % 255) as u8;
                             let b = ((255 - val) % 255) as u8;
 
-                            buf.set_pixel_with_color(x, y, Color::new(r, g, b, 255));
+                            buf.set_pixel_with_color(x, y, Color::from_rgba8(r, g, b, 255));
                         }
                     }
 

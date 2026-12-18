@@ -2,42 +2,56 @@
 
 use bytemuck::{Pod, Zeroable};
 
-/// RGBA defined color values (8 bits per channel: Red, Green, Blue, Alpha).
+/// RGBA defined color values (normalized `f32` channels in `0.0..=1.0`, sRGB-encoded RGB and linear alpha).
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct Color {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub a: u8,
-}
-
-impl std::fmt::Debug for Color {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "rgba({}, {}, {}, {})", self.r, self.g, self.b, self.a)
-    }
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
 }
 
 impl Color {
-    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+    /// Creates a new `Color` from normalized `f32` channels (`0.0..=1.0`).
+    #[inline]
+    pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
         Self { r, g, b, a }
+    }
+
+    /// Creates a new `Color` from 8-bit sRGB channels (`0..=255`).
+    #[inline]
+    pub const fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: a as f32 / 255.0,
+        }
+    }
+
+    /// Creates an opaque `Color` from 8-bit sRGB channels (`0..=255`).
+    #[inline]
+    pub const fn from_rgb8(r: u8, g: u8, b: u8) -> Self {
+        Self::from_rgba8(r, g, b, 255)
     }
 
     /// Encodes this color into a 32-bit integer matching the native RGBA8 memory layout (`[R, G, B, A]`).
     #[inline]
-    pub const fn to_rgba_u32(&self) -> u32 {
-        u32::from_ne_bytes([self.r, self.g, self.b, self.a])
+    pub fn to_rgba_u32(&self) -> u32 {
+        let [r, g, b, a]: [u8; 4] = (*self).into();
+        u32::from_ne_bytes([r, g, b, a])
     }
 
     /// Decodes a 32-bit RGBA8 value into a `Color`.
     #[inline]
     pub const fn from_rgba_u32(val: u32) -> Self {
         let [r, g, b, a] = val.to_ne_bytes();
-        Self { r, g, b, a }
+        Self::from_rgba8(r, g, b, a)
     }
 
     #[inline]
-    pub const fn as_u32(&self) -> u32 {
+    pub fn as_u32(&self) -> u32 {
         self.to_rgba_u32()
     }
 
@@ -64,18 +78,19 @@ impl Color {
     /// let white = Color::white;
     /// let mid_gray = black.lerp(&white, 0.5);
     ///
-    /// assert_eq!(mid_gray.r, 128);
-    /// assert_eq!(mid_gray.g, 128);
-    /// assert_eq!(mid_gray.b, 128);
+    /// assert!((mid_gray.r - 0.5).abs() < 1e-6);
+    /// assert!((mid_gray.g - 0.5).abs() < 1e-6);
+    /// assert!((mid_gray.b - 0.5).abs() < 1e-6);
     /// ```
+    #[inline]
     pub fn lerp(&self, target: &Color, t: f64) -> Color {
         let t_f = t.clamp(0.0, 1.0) as f32;
-        let r = (self.r as f32 + (target.r as f32 - self.r as f32) * t_f).round() as u8;
-        let g = (self.g as f32 + (target.g as f32 - self.g as f32) * t_f).round() as u8;
-        let b = (self.b as f32 + (target.b as f32 - self.b as f32) * t_f).round() as u8;
-        let a = (self.a as f32 + (target.a as f32 - self.a as f32) * t_f).round() as u8;
-
-        Color { r, g, b, a }
+        Color {
+            r: self.r + (target.r - self.r) * t_f,
+            g: self.g + (target.g - self.g) * t_f,
+            b: self.b + (target.b - self.b) * t_f,
+            a: self.a + (target.a - self.a) * t_f,
+        }
     }
 
     /// Computes the relative luminance of the color according to the WCAG 2.1 standard.
@@ -117,8 +132,8 @@ impl Color {
     /// assert_eq!(Color::white.relative_luminance(), 1.0);
     /// ```
     pub fn relative_luminance(&self) -> f64 {
-        let to_linear = |channel: u8| -> f64 {
-            let c = channel as f64 / 255.0;
+        let to_linear = |c: f32| -> f64 {
+            let c = (c as f64).clamp(0.0, 1.0);
             if c <= 0.04045 {
                 c / 12.92
             } else {
@@ -275,23 +290,21 @@ impl Color {
 impl Color {
     /// Composites this color over an opaque backdrop using standard alpha blending.
     pub fn over(&self, backdrop: &Color) -> Color {
-        if self.a == 255 {
+        if self.a >= 1.0 {
             return *self;
         }
-        if self.a == 0 {
+        if self.a <= 0.0 {
             return *backdrop;
         }
 
-        let alpha = self.a as f32 / 255.0;
-        let blend = |fg: u8, bg: u8| -> u8 {
-            ((fg as f32 * alpha) + (bg as f32 * (1.0 - alpha))).round() as u8
-        };
+        let alpha = self.a.clamp(0.0, 1.0);
+        let inv = 1.0 - alpha;
 
         Color {
-            r: blend(self.r, backdrop.r),
-            g: blend(self.g, backdrop.g),
-            b: blend(self.b, backdrop.b),
-            a: 255,
+            r: self.r * alpha + backdrop.r * inv,
+            g: self.g * alpha + backdrop.g * inv,
+            b: self.b * alpha + backdrop.b * inv,
+            a: 1.0,
         }
     }
 }
@@ -322,7 +335,7 @@ impl Color {
         for step in (0..=steps).rev() {
             let current_tint = (step as f64 / steps as f64) * max_tint;
             let mut candidate = base_text.lerp(&effective_bg, current_tint);
-            candidate.a = 255;
+            candidate.a = 1.0;
 
             if effective_bg.contrast_ratio(&candidate) >= min_contrast {
                 return candidate;
@@ -338,9 +351,9 @@ impl Color {
     #[inline]
     pub const fn invert(&self) -> Color {
         Color {
-            r: 255 - self.r,
-            g: 255 - self.g,
-            b: 255 - self.b,
+            r: 1.0 - self.r,
+            g: 1.0 - self.g,
+            b: 1.0 - self.b,
             a: self.a,
         }
     }
@@ -356,10 +369,10 @@ impl Color {
     /// ```rust
     /// use mtk::Color;
     ///
-    /// let red = Color::new(255, 0, 0, 255);
+    /// let red = Color::new(1.0, 0.0, 0.0, 1.0);
     /// let darker_red = red.darker(0.2);
     /// assert_eq!(darker_red, red.darker(20.0));
-    /// assert_eq!(darker_red.r, 204);
+    /// assert!((darker_red.r - 0.8).abs() < 1e-6);
     /// ```
     pub const fn darker(&self, by_percent: f32) -> Color {
         let factor = if by_percent.is_nan() || by_percent <= 0.0 {
@@ -371,9 +384,9 @@ impl Color {
         };
         let scale = 1.0 - factor;
         Color {
-            r: ((self.r as f32) * scale).round() as u8,
-            g: ((self.g as f32) * scale).round() as u8,
-            b: ((self.b as f32) * scale).round() as u8,
+            r: self.r * scale,
+            g: self.g * scale,
+            b: self.b * scale,
             a: self.a,
         }
     }
@@ -392,7 +405,7 @@ impl Color {
     /// let black = Color::black;
     /// let lightened = black.lighter(0.2);
     /// assert_eq!(lightened, black.lighter(20.0));
-    /// assert_eq!(lightened.r, 51);
+    /// assert!((lightened.r - 0.2).abs() < 1e-6);
     /// ```
     pub const fn lighter(&self, by_percent: f32) -> Color {
         let factor = if by_percent.is_nan() || by_percent <= 0.0 {
@@ -403,9 +416,9 @@ impl Color {
             by_percent
         };
         Color {
-            r: ((self.r as f32) + (255.0 - self.r as f32) * factor).round() as u8,
-            g: ((self.g as f32) + (255.0 - self.g as f32) * factor).round() as u8,
-            b: ((self.b as f32) + (255.0 - self.b as f32) * factor).round() as u8,
+            r: self.r + (1.0 - self.r) * factor,
+            g: self.g + (1.0 - self.g) * factor,
+            b: self.b + (1.0 - self.b) * factor,
             a: self.a,
         }
     }
@@ -423,15 +436,14 @@ impl Color {
             r: self.r,
             g: self.g,
             b: self.b,
-            a: ((self.a as f32) * f).round() as u8,
+            a: self.a * f,
         }
     }
 
     /// Converts this color to grayscale using standard ITU-R BT.709 luminance weights.
     /// The alpha channel is preserved.
     pub const fn grayscale(&self) -> Color {
-        let gray = (0.2126 * self.r as f32 + 0.7152 * self.g as f32 + 0.0722 * self.b as f32)
-            .round() as u8;
+        let gray = 0.2126 * self.r + 0.7152 * self.g + 0.0722 * self.b;
         Color {
             r: gray,
             g: gray,
@@ -469,76 +481,31 @@ impl From<u32> for Color {
 
 impl Color {
     /// Red color
-    pub const red: Color = Color {
-        r: 255,
-        g: 0,
-        b: 0,
-        a: 255,
-    };
+    pub const red: Color = Color::from_rgb8(255, 0, 0);
 
     /// Green color
-    pub const green: Color = Color {
-        r: 0,
-        g: 255,
-        b: 0,
-        a: 255,
-    };
+    pub const green: Color = Color::from_rgb8(0, 255, 0);
 
     /// Blue color
-    pub const blue: Color = Color {
-        r: 0,
-        g: 0,
-        b: 255,
-        a: 255,
-    };
+    pub const blue: Color = Color::from_rgb8(0, 0, 255);
 
     /// White color
-    pub const white: Color = Color {
-        r: 255,
-        g: 255,
-        b: 255,
-        a: 255,
-    };
+    pub const white: Color = Color::from_rgb8(255, 255, 255);
 
     /// Black color
-    pub const black: Color = Color {
-        r: 0,
-        g: 0,
-        b: 0,
-        a: 255,
-    };
+    pub const black: Color = Color::from_rgb8(0, 0, 0);
 
     // Off Black Color
-    pub const off_black: Color = Color {
-        r: 18,
-        g: 18,
-        b: 24,
-        a: 255,
-    };
+    pub const off_black: Color = Color::from_rgb8(18, 18, 24);
 
     // Off White Color
-    pub const off_white: Color = Color {
-        r: 248,
-        g: 249,
-        b: 250,
-        a: 255,
-    };
+    pub const off_white: Color = Color::from_rgb8(248, 249, 250);
 
     /// Transparent color
-    pub const transparent: Color = Color {
-        r: 0,
-        g: 0,
-        b: 0,
-        a: 0,
-    };
+    pub const transparent: Color = Color::new(0.0, 0.0, 0.0, 0.0);
 
     /// Dodger Blue - a nice color
-    pub const dodger_blue: Color = Color {
-        r: 30,
-        g: 144,
-        b: 255,
-        a: 255,
-    };
+    pub const dodger_blue: Color = Color::from_rgb8(30, 144, 255);
 
     /// LL Blue - I like this one a lot
     pub const ll_blue: Color = Color::Hex(0x4455eeff);
@@ -547,68 +514,28 @@ impl Color {
     pub const firefox_blue: Color = Color::Hex(0x3584e4ff);
 
     /// Mid Gray color
-    pub const gray: Color = Color {
-        r: 128,
-        g: 128,
-        b: 128,
-        a: 255,
-    };
+    pub const gray: Color = Color::from_rgb8(128, 128, 128);
 
     /// Light Gray color
-    pub const light_gray: Color = Color {
-        r: 211,
-        g: 211,
-        b: 211,
-        a: 255,
-    };
+    pub const light_gray: Color = Color::from_rgb8(211, 211, 211);
 
     /// Dark Gray color
-    pub const dark_gray: Color = Color {
-        r: 80,
-        g: 80,
-        b: 80,
-        a: 255,
-    };
+    pub const dark_gray: Color = Color::from_rgb8(80, 80, 80);
 
     /// Yellow color
-    pub const yellow: Color = Color {
-        r: 255,
-        g: 255,
-        b: 0,
-        a: 255,
-    };
+    pub const yellow: Color = Color::from_rgb8(255, 255, 0);
 
     /// Orange color
-    pub const orange: Color = Color {
-        r: 255,
-        g: 165,
-        b: 0,
-        a: 255,
-    };
+    pub const orange: Color = Color::from_rgb8(255, 165, 0);
 
     /// Purple color
-    pub const purple: Color = Color {
-        r: 128,
-        g: 0,
-        b: 128,
-        a: 255,
-    };
+    pub const purple: Color = Color::from_rgb8(128, 0, 128);
 
     /// Cyan color
-    pub const cyan: Color = Color {
-        r: 0,
-        g: 255,
-        b: 255,
-        a: 255,
-    };
+    pub const cyan: Color = Color::from_rgb8(0, 255, 255);
 
     /// Magenta color
-    pub const magenta: Color = Color {
-        r: 255,
-        g: 0,
-        b: 255,
-        a: 255,
-    };
+    pub const magenta: Color = Color::from_rgb8(255, 0, 255);
 
     /// Transform raw hex into RGBA componnent
     /// **FORMAT: RRGGBBAA**
@@ -619,13 +546,13 @@ impl Color {
         let b = ((hex >> 8) & 0xFF) as u8;
         let a = (hex & 0xFF) as u8;
 
-        Color { r, g, b, a }
+        Color::from_rgba8(r, g, b, a)
     }
 
     /// Set an alpha value for the color (0-255).
     #[inline]
     pub const fn with_alpha(mut self, value: u8) -> Self {
-        self.a = value;
+        self.a = value as f32 / 255.0;
         self
     }
 
@@ -638,7 +565,7 @@ impl Color {
     /// use mtk::Color;
     ///
     /// let c = Color::white.with_alphaf(0.5);
-    /// assert_eq!(c.a, 128);
+    /// assert_eq!(c.a, 0.5);
     /// ```
     #[inline]
     pub fn with_alphaf(mut self, alpha: f32) -> Self {
@@ -649,47 +576,47 @@ impl Color {
         } else {
             alpha
         };
-        self.a = (a * 255.0).round() as u8;
+        self.a = a;
         self
     }
 
     /// Returns the alpha channel normalized to `[0.0, 1.0]`.
     #[inline]
     pub const fn alpha_f32(&self) -> f32 {
-        self.a as f32 / 255.0
+        self.a
     }
 
-    /// Returns a copy with the red channel replaced.
+    /// Returns a copy with the red channel replaced (0-255).
     #[inline]
     pub const fn with_red(mut self, r: u8) -> Self {
-        self.r = r;
+        self.r = r as f32 / 255.0;
         self
     }
 
-    /// Returns a copy with the green channel replaced.
+    /// Returns a copy with the green channel replaced (0-255).
     #[inline]
     pub const fn with_green(mut self, g: u8) -> Self {
-        self.g = g;
+        self.g = g as f32 / 255.0;
         self
     }
 
-    /// Returns a copy with the blue channel replaced.
+    /// Returns a copy with the blue channel replaced (0-255).
     #[inline]
     pub const fn with_blue(mut self, b: u8) -> Self {
-        self.b = b;
+        self.b = b as f32 / 255.0;
         self
     }
 
-    /// Returns `true` if this color is completely transparent (`a == 0`).
+    /// Returns `true` if this color is completely transparent (`a <= 0.0`).
     #[inline]
     pub const fn is_transparent(&self) -> bool {
-        self.a == 0
+        self.a <= 0.0
     }
 
-    /// Returns `true` if this color is completely opaque (`a == 255`).
+    /// Returns `true` if this color is completely opaque (`a >= 1.0`).
     #[inline]
     pub const fn is_opaque(&self) -> bool {
-        self.a == 255
+        self.a >= 1.0
     }
 }
 
@@ -729,17 +656,17 @@ impl Color {
         };
 
         Self {
-            r: (r * 255.0).round() as u8,
-            g: (g * 255.0).round() as u8,
-            b: (b * 255.0).round() as u8,
-            a: 255, // Default opaque
+            r: r.clamp(0.0, 1.0),
+            g: g.clamp(0.0, 1.0),
+            b: b.clamp(0.0, 1.0),
+            a: 1.0,
         }
     }
 
     /// Same as from_hsl, but with an alpha channel (0.0 - 1.0)
     pub const fn from_hsla(h: f32, s: f32, l: f32, a: f32) -> Self {
         let mut color = Self::from_hsl(h, s, l);
-        color.a = (a * 255.0).round() as u8;
+        color.a = a.clamp(0.0, 1.0);
         color
     }
 
@@ -749,9 +676,9 @@ impl Color {
     /// * `s` - Saturation `[0.0, 1.0]`
     /// * `l` - Lightness `[0.0, 1.0]`
     pub const fn to_hsl(&self) -> (f32, f32, f32) {
-        let r = self.r as f32 / 255.0;
-        let g = self.g as f32 / 255.0;
-        let b = self.b as f32 / 255.0;
+        let r = self.r;
+        let g = self.g;
+        let b = self.b;
 
         let max = r.max(g.max(b));
         let min = r.min(g.min(b));
@@ -862,43 +789,115 @@ impl Default for Color {
     }
 }
 
-fn srgb_to_linear(c: u8) -> f32 {
-    let f = c as f32 / 255.0;
-    if f <= 0.04045 {
-        f / 12.92
+#[inline]
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
     } else {
-        ((f + 0.055) / 1.055).powf(2.4)
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_channel_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
     }
 }
 
 impl Color {
-    /// Converts the sRGB color to linear RGB (often required for GPU shaders).
+    /// Converts the sRGB color to linear RGB.
+    #[inline]
     pub fn to_linear_rgba_f32(&self) -> [f32; 4] {
         [
-            srgb_to_linear(self.r),
-            srgb_to_linear(self.g),
-            srgb_to_linear(self.b),
-            self.a as f32 / 255.0,
+            srgb_channel_to_linear(self.r),
+            srgb_channel_to_linear(self.g),
+            srgb_channel_to_linear(self.b),
+            self.a,
         ]
+    }
+
+    /// Creates a `Color` from Oklab perceptual color coordinates (`L` in `[0, 1]`, `a`, `b`, `alpha` in `[0, 1]`).
+    #[inline]
+    pub fn from_oklab(l: f32, a: f32, b: f32, alpha: f32) -> Self {
+        let l_ = l + 0.396_337_78 * a + 0.215_803_76 * b;
+        let m_ = l - 0.105_561_346 * a - 0.063_854_17 * b;
+        let s_ = l - 0.089_484_18 * a - 1.291_485_5 * b;
+
+        let l3 = l_ * l_ * l_;
+        let m3 = m_ * m_ * m_;
+        let s3 = s_ * s_ * s_;
+
+        let r_lin = 4.076_741_7 * l3 - 3.307_711_6 * m3 + 0.230_969_93 * s3;
+        let g_lin = -1.268_438 * l3 + 2.609_757_4 * m3 - 0.341_319_4 * s3;
+        let b_lin = -0.004_196_086_3 * l3 - 0.703_418_6 * m3 + 1.707_614_7 * s3;
+
+        Self {
+            r: linear_channel_to_srgb(r_lin).clamp(0.0, 1.0),
+            g: linear_channel_to_srgb(g_lin).clamp(0.0, 1.0),
+            b: linear_channel_to_srgb(b_lin).clamp(0.0, 1.0),
+            a: alpha.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Converts this `Color` into Oklab coordinates `(L, a, b, alpha)`.
+    #[inline]
+    pub fn to_oklab(&self) -> (f32, f32, f32, f32) {
+        let r = srgb_channel_to_linear(self.r);
+        let g = srgb_channel_to_linear(self.g);
+        let b = srgb_channel_to_linear(self.b);
+
+        let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+
+        (
+            0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+            1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+            0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+            self.a,
+        )
+    }
+
+    /// Creates a `Color` from Oklch cylindrical coordinates (`L` in `[0, 1]`, chroma `C >= 0`, hue `h_deg` in degrees, `alpha` in `[0, 1]`).
+    #[inline]
+    pub fn from_oklch(l: f32, c: f32, h_deg: f32, alpha: f32) -> Self {
+        let h_rad = h_deg.to_radians();
+        Self::from_oklab(l, c * h_rad.cos(), c * h_rad.sin(), alpha)
+    }
+
+    /// Converts this `Color` into Oklch coordinates `(L, C, h_deg, alpha)`.
+    #[inline]
+    pub fn to_oklch(&self) -> (f32, f32, f32, f32) {
+        let (l, a, b, alpha) = self.to_oklab();
+        let c = (a * a + b * b).sqrt();
+        let mut h = b.atan2(a).to_degrees();
+        if h < 0.0 {
+            h += 360.0;
+        }
+        (l, c, h, alpha)
     }
 
     /// Creates a new `Color` from normalized floating-point channels in `[0.0, 1.0]`.
     /// Values outside `[0.0, 1.0]` or NaN are clamped safely.
+    #[inline]
     pub fn from_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
-        let clamp_byte = |v: f32| -> u8 {
+        let clamp = |v: f32| -> f32 {
             if v.is_nan() || v <= 0.0 {
-                0
+                0.0
             } else if v >= 1.0 {
-                255
+                1.0
             } else {
-                (v * 255.0).round() as u8
+                v
             }
         };
         Self {
-            r: clamp_byte(r),
-            g: clamp_byte(g),
-            b: clamp_byte(b),
-            a: clamp_byte(a),
+            r: clamp(r),
+            g: clamp(g),
+            b: clamp(b),
+            a: clamp(a),
         }
     }
 
@@ -911,24 +910,39 @@ impl Color {
     /// Returns the RGBA channels as normalized floats in `[0.0, 1.0]`.
     #[inline]
     pub const fn to_rgba_f32(&self) -> [f32; 4] {
-        [
-            self.r as f32 / 255.0,
-            self.g as f32 / 255.0,
-            self.b as f32 / 255.0,
-            self.a as f32 / 255.0,
-        ]
+        [self.r, self.g, self.b, self.a]
     }
 }
 
+/// The channels as the renderer sends them to the GPU: sRGB-encoded, as
+/// stored. The renderer blends encoded values, like CSS, so a translucent
+/// color over another mixes the way it does in a browser. Use
+/// [`Color::to_linear_rgba_f32`] for linear light.
 impl From<Color> for [f32; 4] {
+    #[inline]
     fn from(color: Color) -> Self {
-        color.to_linear_rgba_f32()
+        color.to_rgba_f32()
     }
 }
 
 impl From<Color> for [u8; 4] {
+    #[inline]
     fn from(color: Color) -> Self {
-        [color.r, color.g, color.b, color.a]
+        let to_u8 = |v: f32| -> u8 {
+            if v.is_nan() || v <= 0.0 {
+                0
+            } else if v >= 1.0 {
+                255
+            } else {
+                (v * 255.0).round() as u8
+            }
+        };
+        [
+            to_u8(color.r),
+            to_u8(color.g),
+            to_u8(color.b),
+            to_u8(color.a),
+        ]
     }
 }
 
@@ -989,7 +1003,7 @@ impl Color {
                 let r = parse_nibble(chars.next().unwrap())?;
                 let g = parse_nibble(chars.next().unwrap())?;
                 let b = parse_nibble(chars.next().unwrap())?;
-                Ok(Color::new(r * 17, g * 17, b * 17, 255))
+                Ok(Color::from_rgba8(r * 17, g * 17, b * 17, 255))
             }
             4 => {
                 let mut chars = s.chars();
@@ -997,14 +1011,14 @@ impl Color {
                 let g = parse_nibble(chars.next().unwrap())?;
                 let b = parse_nibble(chars.next().unwrap())?;
                 let a = parse_nibble(chars.next().unwrap())?;
-                Ok(Color::new(r * 17, g * 17, b * 17, a * 17))
+                Ok(Color::from_rgba8(r * 17, g * 17, b * 17, a * 17))
             }
             6 => {
                 let bytes = s.as_bytes();
                 let r = hex_pair(bytes[0], bytes[1])?;
                 let g = hex_pair(bytes[2], bytes[3])?;
                 let b = hex_pair(bytes[4], bytes[5])?;
-                Ok(Color::new(r, g, b, 255))
+                Ok(Color::from_rgba8(r, g, b, 255))
             }
             8 => {
                 let bytes = s.as_bytes();
@@ -1012,7 +1026,7 @@ impl Color {
                 let g = hex_pair(bytes[2], bytes[3])?;
                 let b = hex_pair(bytes[4], bytes[5])?;
                 let a = hex_pair(bytes[6], bytes[7])?;
-                Ok(Color::new(r, g, b, a))
+                Ok(Color::from_rgba8(r, g, b, a))
             }
             _ => Err(ParseColorError::InvalidLength),
         }
@@ -1020,12 +1034,14 @@ impl Color {
 
     /// Formats the color as an 8-character hex string prefixed with `#` (`#rrggbbaa`).
     pub fn to_hex_string(&self) -> String {
-        format!("#{:02x}{:02x}{:02x}{:02x}", self.r, self.g, self.b, self.a)
+        let [r, g, b, a]: [u8; 4] = (*self).into();
+        format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
     }
 
     /// Formats the RGB channels as a 6-character hex string prefixed with `#` (`#rrggbb`).
     pub fn to_hex_rgb(&self) -> String {
-        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+        let [r, g, b, _]: [u8; 4] = (*self).into();
+        format!("#{r:02x}{g:02x}{b:02x}")
     }
 }
 
@@ -1089,12 +1105,7 @@ pub mod macros {
     #[macro_export]
     macro_rules! rgb {
         ($r:expr, $g:expr, $b:expr) => {
-            $crate::colors::Color {
-                r: $r,
-                g: $g,
-                b: $b,
-                a: 255,
-            }
+            $crate::colors::Color::from_rgb8($r, $g, $b)
         };
     }
 
@@ -1112,12 +1123,7 @@ pub mod macros {
     #[macro_export]
     macro_rules! rgba {
         ($r:expr, $g:expr, $b:expr, $a:expr) => {
-            $crate::colors::Color {
-                r: $r,
-                g: $g,
-                b: $b,
-                a: $a,
-            }
+            $crate::colors::Color::from_rgba8($r, $g, $b, $a)
         };
     }
 
@@ -1158,6 +1164,28 @@ pub mod macros {
     macro_rules! hsla {
         ($h:expr, $s:expr, $l:expr, $a:expr) => {
             $crate::colors::Color::from_hsla($h as f32, $s as f32, $l as f32, $a as f32)
+        };
+    }
+
+    /// Creates an opaque color from Oklab coordinates (`L`, `a`, `b`).
+    #[macro_export]
+    macro_rules! oklab {
+        ($l:expr, $a:expr, $b:expr) => {
+            $crate::colors::Color::from_oklab($l as f32, $a as f32, $b as f32, 1.0)
+        };
+        ($l:expr, $a:expr, $b:expr, $alpha:expr) => {
+            $crate::colors::Color::from_oklab($l as f32, $a as f32, $b as f32, $alpha as f32)
+        };
+    }
+
+    /// Creates a color from Oklch cylindrical coordinates (`L`, `C`, `h_deg`).
+    #[macro_export]
+    macro_rules! oklch {
+        ($l:expr, $c:expr, $h:expr) => {
+            $crate::colors::Color::from_oklch($l as f32, $c as f32, $h as f32, 1.0)
+        };
+        ($l:expr, $c:expr, $h:expr, $alpha:expr) => {
+            $crate::colors::Color::from_oklch($l as f32, $c as f32, $h as f32, $alpha as f32)
         };
     }
 }
@@ -1330,9 +1358,13 @@ impl Background {
     /// Returns `true` if the background is completely transparent or empty.
     pub fn is_transparent(&self) -> bool {
         match self {
-            Background::Color(c) => c.a == 0,
-            Background::Linear(l) => l.stops.is_empty() || l.stops.iter().all(|s| s.color.a == 0),
-            Background::Radial(r) => r.stops.is_empty() || r.stops.iter().all(|s| s.color.a == 0),
+            Background::Color(c) => c.is_transparent(),
+            Background::Linear(l) => {
+                l.stops.is_empty() || l.stops.iter().all(|s| s.color.is_transparent())
+            }
+            Background::Radial(r) => {
+                r.stops.is_empty() || r.stops.iter().all(|s| s.color.is_transparent())
+            }
         }
     }
 
@@ -1397,32 +1429,32 @@ mod tests {
         assert!(Color::black.prefers_white_text());
         assert!(!Color::white.prefers_white_text());
 
-        let dark_slate = Color::new(30, 41, 59, 255);
+        let dark_slate = Color::from_rgb8(30, 41, 59);
         assert!(dark_slate.prefers_white_text());
 
-        let light_gray = Color::new(226, 232, 240, 255);
+        let light_gray = Color::from_rgb8(226, 232, 240);
         assert!(!light_gray.prefers_white_text());
 
         // Saturated colors that human eyes prefer with white text
         assert!(Color::dodger_blue.prefers_white_text());
 
-        let red_500 = Color::new(239, 68, 68, 255);
+        let red_500 = Color::from_rgb8(239, 68, 68);
         assert!(red_500.prefers_white_text());
 
-        let purple_500 = Color::new(168, 85, 247, 255);
+        let purple_500 = Color::from_rgb8(168, 85, 247);
         assert!(purple_500.prefers_white_text());
 
-        let orange_500 = Color::new(249, 115, 22, 255);
+        let orange_500 = Color::from_rgb8(249, 115, 22);
         assert!(orange_500.prefers_white_text());
 
-        let pure_red = Color::new(255, 0, 0, 255);
+        let pure_red = Color::from_rgb8(255, 0, 0);
         assert!(pure_red.prefers_white_text());
 
         // High-luminance saturated colors that still require black text
-        let yellow = Color::new(255, 255, 0, 255);
+        let yellow = Color::from_rgb8(255, 255, 0);
         assert!(!yellow.prefers_white_text());
 
-        let amber_400 = Color::new(251, 191, 36, 255);
+        let amber_400 = Color::from_rgb8(251, 191, 36);
         assert!(!amber_400.prefers_white_text());
     }
 
@@ -1432,11 +1464,11 @@ mod tests {
         assert_eq!(Color::white.get_contrast_text(), Color::black);
         assert_eq!(Color::dodger_blue.get_contrast_text(), Color::white);
         assert_eq!(
-            Color::new(239, 68, 68, 255).get_contrast_text(),
+            Color::from_rgb8(239, 68, 68).get_contrast_text(),
             Color::white
         );
         assert_eq!(
-            Color::new(255, 255, 0, 255).get_contrast_text(),
+            Color::from_rgb8(255, 255, 0).get_contrast_text(),
             Color::black
         );
     }
@@ -1454,8 +1486,8 @@ mod tests {
 
     #[test]
     fn test_gradient_and_background_primitives() {
-        let red = Color::new(255, 0, 0, 255);
-        let blue = Color::new(0, 0, 255, 255);
+        let red = Color::from_rgb8(255, 0, 0);
+        let blue = Color::from_rgb8(0, 0, 255);
 
         let linear = LinearGradient::vertical(red, blue);
         assert_eq!(linear.angle, 180.0);
@@ -1483,13 +1515,42 @@ mod tests {
 
         // Test gradient sampling
         let mid = bg_lin.sample_uv((0.5, 0.5));
-        assert_eq!(mid.r, 128);
-        assert_eq!(mid.b, 128);
+        assert!((mid.r - 0.5).abs() < 1e-6);
+        assert!((mid.b - 0.5).abs() < 1e-6);
 
         let top = bg_lin.sample_uv((0.5, 0.0));
-        assert_eq!(top, red);
+        assert!((top.r - red.r).abs() < 1e-5);
+        assert!((top.g - red.g).abs() < 1e-5);
+        assert!((top.b - red.b).abs() < 1e-5);
 
         let bottom = bg_lin.sample_uv((0.5, 1.0));
-        assert_eq!(bottom, blue);
+        assert!((bottom.r - blue.r).abs() < 1e-5);
+        assert!((bottom.g - blue.g).abs() < 1e-5);
+        assert!((bottom.b - blue.b).abs() < 1e-5);
+    }
+
+    #[test]
+    fn test_oklab_and_oklch_roundtrip() {
+        let samples = [
+            Color::red,
+            Color::green,
+            Color::blue,
+            Color::dodger_blue,
+            Color::white,
+        ];
+        for c in samples {
+            let (l, a, b, alpha) = c.to_oklab();
+            let rt = Color::from_oklab(l, a, b, alpha);
+            assert!((rt.r - c.r).abs() < 1e-4, "r mismatch for {c:?}: {rt:?}");
+            assert!((rt.g - c.g).abs() < 1e-4, "g mismatch for {c:?}: {rt:?}");
+            assert!((rt.b - c.b).abs() < 1e-4, "b mismatch for {c:?}: {rt:?}");
+            assert!((rt.a - c.a).abs() < 1e-4);
+
+            let (l2, ch, h, a2) = c.to_oklch();
+            let rt2 = Color::from_oklch(l2, ch, h, a2);
+            assert!((rt2.r - c.r).abs() < 1e-4, "r mismatch for {c:?}: {rt2:?}");
+            assert!((rt2.g - c.g).abs() < 1e-4, "g mismatch for {c:?}: {rt2:?}");
+            assert!((rt2.b - c.b).abs() < 1e-4, "b mismatch for {c:?}: {rt2:?}");
+        }
     }
 }

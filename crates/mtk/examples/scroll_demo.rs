@@ -11,7 +11,7 @@ struct AppState {
     rows: Vec<Rc<RowData>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 struct RowData {
     label: String,
     color: Color,

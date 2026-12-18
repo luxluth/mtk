@@ -578,8 +578,8 @@ impl Animatable for ScrollbarStyle {
             thumb_color: Color::interpolate(&start.thumb_color, &end.thumb_color, t),
             track_color: match (&start.track_color, &end.track_color) {
                 (Some(s), Some(e)) => Some(Color::interpolate(s, e, t)),
-                (Some(s), None) => Some(Color::interpolate(s, &Color::new(s.r, s.g, s.b, 0), t)),
-                (None, Some(e)) => Some(Color::interpolate(&Color::new(e.r, e.g, e.b, 0), e, t)),
+                (Some(s), None) => Some(Color::interpolate(s, &Color::new(s.r, s.g, s.b, 0.0), t)),
+                (None, Some(e)) => Some(Color::interpolate(&Color::new(e.r, e.g, e.b, 0.0), e, t)),
                 (None, None) => None,
             },
             radius: Radius::interpolate(&start.radius, &end.radius, t),
@@ -827,14 +827,14 @@ mod tests {
 
     #[test]
     fn test_color_animatable() {
-        let red = Color::new(255, 0, 0, 255);
-        let blue = Color::new(0, 0, 255, 255);
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 255, 255);
         let mid = Color::interpolate(&red, &blue, 0.5);
 
-        assert_eq!(mid.r, 128);
-        assert_eq!(mid.g, 0);
-        assert_eq!(mid.b, 128);
-        assert_eq!(mid.a, 255);
+        assert!((mid.r - 0.5).abs() < 1e-6);
+        assert_eq!(mid.g, 0.0);
+        assert!((mid.b - 0.5).abs() < 1e-6);
+        assert_eq!(mid.a, 1.0);
     }
 
     #[test]
@@ -982,38 +982,38 @@ mod tests {
         let start = ScrollbarStyle {
             width: 8.0,
             gap: 2.0,
-            thumb_color: Color::new(100, 100, 100, 255),
-            track_color: Some(Color::new(20, 20, 20, 200)),
+            thumb_color: Color::from_rgba8(100, 100, 100, 255),
+            track_color: Some(Color::from_rgba8(20, 20, 20, 200)),
             ..Default::default()
         };
         let end = ScrollbarStyle {
             width: 14.0,
             gap: 6.0,
-            thumb_color: Color::new(200, 200, 200, 255),
-            track_color: Some(Color::new(40, 40, 40, 200)),
+            thumb_color: Color::from_rgba8(200, 200, 200, 255),
+            track_color: Some(Color::from_rgba8(40, 40, 40, 200)),
             ..Default::default()
         };
 
         let mid = ScrollbarStyle::interpolate(&start, &end, 0.5);
         assert!((mid.width - 11.0).abs() < 1e-3);
         assert!((mid.gap - 4.0).abs() < 1e-3);
-        assert_eq!(mid.thumb_color.r, 150);
-        assert_eq!(mid.track_color.unwrap().r, 30);
+        assert!((mid.thumb_color.r - 150.0 / 255.0).abs() < 1e-5);
+        assert!((mid.track_color.unwrap().r - 30.0 / 255.0).abs() < 1e-5);
     }
 
     #[test]
     fn test_box_shadow_interpolation() {
-        let s1 = BoxShadow::new(Color::new(0, 0, 0, 100))
+        let s1 = BoxShadow::new(Color::from_rgba8(0, 0, 0, 100))
             .offset(0.0, 2.0)
             .blur(4.0)
             .spread(1.0);
-        let s2 = BoxShadow::new(Color::new(100, 100, 100, 200))
+        let s2 = BoxShadow::new(Color::from_rgba8(100, 100, 100, 200))
             .offset(10.0, 12.0)
             .blur(14.0)
             .spread(5.0);
 
         let mid = BoxShadow::interpolate(&s1, &s2, 0.5);
-        assert_eq!(mid.color, Color::new(50, 50, 50, 150));
+        assert_eq!(mid.color, Color::from_rgba8(50, 50, 50, 150));
         assert_eq!(mid.offset, [Length::Px(5.0), Length::Px(7.0)]);
         assert_eq!(mid.blur_radius, Length::Px(9.0));
         assert_eq!(mid.spread_radius, Length::Px(3.0));
@@ -1026,7 +1026,7 @@ mod tests {
         assert_eq!(half.resolve(10.0, 10.0, &units).blur_radius, 10.0);
         assert!(!mid.inset);
 
-        let inset_end = BoxShadow::inset(Color::new(0, 0, 0, 100));
+        let inset_end = BoxShadow::inset(Color::from_rgba8(0, 0, 0, 100));
         let early = BoxShadow::interpolate(&s1, &inset_end, 0.4);
         assert!(!early.inset);
         let late = BoxShadow::interpolate(&s1, &inset_end, 0.6);
@@ -1037,8 +1037,8 @@ mod tests {
     fn test_background_interpolation() {
         use crate::colors::LinearGradient;
 
-        let red = Color::new(200, 0, 0, 255);
-        let blue = Color::new(0, 0, 200, 255);
+        let red = Color::from_rgba8(200, 0, 0, 255);
+        let blue = Color::from_rgba8(0, 0, 200, 255);
 
         let g1 = Background::Linear(LinearGradient::vertical(red, blue));
         let g2 = Background::Linear(LinearGradient::angled(90.0, blue, red));
@@ -1047,7 +1047,7 @@ mod tests {
         if let Background::Linear(lin) = mid {
             assert_eq!(lin.angle, 135.0);
             assert_eq!(lin.stops.len(), 2);
-            assert_eq!(lin.stops[0].color, Color::new(100, 0, 100, 255));
+            assert_eq!(lin.stops[0].color, Color::from_rgba8(100, 0, 100, 255));
         } else {
             panic!("Expected linear gradient background");
         }

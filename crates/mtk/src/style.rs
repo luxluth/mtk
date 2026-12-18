@@ -369,7 +369,7 @@ impl Default for ScrollbarStyle {
             width: 4.0,
             margin: 2.0,
             gap: 2.0,
-            thumb_color: Color::new(102, 102, 102, 128),
+            thumb_color: Color::from_rgba8(102, 102, 102, 128),
             track_color: None,
             radius: Radius::all(2.0),
             min_thumb_len: 20.0,
@@ -393,7 +393,7 @@ impl ScrollbarStyle {
         if (other.gap - 2.0).abs() > 1e-4 {
             self.gap = other.gap;
         }
-        if other.thumb_color != Color::new(102, 102, 102, 128) {
+        if other.thumb_color != Color::from_rgba8(102, 102, 102, 128) {
             self.thumb_color = other.thumb_color;
         }
         if other.track_color.is_some() {
@@ -2285,7 +2285,7 @@ pub(crate) mod tests {
     #[test]
     fn test_style_flags_and_explicit_sentinel_overrides() {
         // Transparent color override (previously broken by magic sentinel comparisons)
-        let base = Style::new().bg_color(Color::new(255, 0, 0, 255));
+        let base = Style::new().bg_color(Color::from_rgba8(255, 0, 0, 255));
         let override_style = Style::new().bg_color(Color::transparent);
         let merged = base.merge(override_style);
         assert_eq!(
@@ -2312,16 +2312,16 @@ pub(crate) mod tests {
     #[test]
     fn test_style_interaction_consolidation() {
         let style = Style::new()
-            .bg_color(Color::new(10, 20, 30, 255))
-            .on_hover(|s| s.bg_color(Color::new(40, 50, 60, 255)))
+            .bg_color(Color::from_rgba8(10, 20, 30, 255))
+            .on_hover(|s| s.bg_color(Color::from_rgba8(40, 50, 60, 255)))
             .on_active(|s| s.scale(0.95))
-            .on_focus(|s| s.border(2.0, Color::new(0, 100, 200, 255)))
+            .on_focus(|s| s.border(2.0, Color::from_rgba8(0, 100, 200, 255)))
             .on_disabled(|s| s.opacity(0.5));
 
         assert!(style.interaction.is_some());
         assert_eq!(
             style.hover().unwrap().base_effects.background,
-            Background::Color(Color::new(40, 50, 60, 255))
+            Background::Color(Color::from_rgba8(40, 50, 60, 255))
         );
         assert_eq!(
             style.active().unwrap().base_effects.transform.scale[0],

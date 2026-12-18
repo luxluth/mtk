@@ -126,12 +126,12 @@ impl InputText {
         let (text_to_render, final_text_style) = if show_placeholder {
             let ph = self.placeholder.as_ref().unwrap();
             let mut ph_style = base_text_style.clone();
-            let base_alpha = if ph_style.color.a == 0 {
-                255
+            let base_alpha = if ph_style.color.a <= 0.0 {
+                1.0
             } else {
                 ph_style.color.a
             };
-            ph_style.color.a = (base_alpha as f32 * 0.45) as u8;
+            ph_style.color.a = base_alpha * 0.45;
             (ph.clone(), ph_style)
         } else {
             (display_text, base_text_style)

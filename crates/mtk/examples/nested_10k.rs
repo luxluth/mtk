@@ -30,9 +30,9 @@ fn app_view(_state: &AppState) -> impl View<AppState, Message = ()> {
                             })
                             // Create a checkerboard pattern just for fun
                             .bg_color(if (i + j) % 2 == 0 {
-                                Color::new(40, 40, 40, 255)
+                                Color::from_rgba8(40, 40, 40, 255)
                             } else {
-                                Color::new(60, 60, 60, 255)
+                                Color::from_rgba8(60, 60, 60, 255)
                             }),
                     )
                 })

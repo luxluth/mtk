@@ -211,9 +211,9 @@ where
             .unclipped(true)
             .apply_to_node(ctx, menu_node);
 
-        let is_dark = self.background.primary_color().r < 100
-            && self.background.primary_color().g < 100
-            && self.background.primary_color().b < 100;
+        let is_dark = self.background.primary_color().r < (100.0 / 255.0)
+            && self.background.primary_color().g < (100.0 / 255.0)
+            && self.background.primary_color().b < (100.0 / 255.0);
         let sel_bg = if is_dark {
             rgba!(59, 130, 246, 60)
         } else {
@@ -302,9 +302,9 @@ where
                 },
             );
 
-            let is_dark = self.background.primary_color().r < 100
-                && self.background.primary_color().g < 100
-                && self.background.primary_color().b < 100;
+            let is_dark = self.background.primary_color().r < (100.0 / 255.0)
+                && self.background.primary_color().g < (100.0 / 255.0)
+                && self.background.primary_color().b < (100.0 / 255.0);
             let sel_bg = if is_dark {
                 rgba!(59, 130, 246, 60)
             } else {
@@ -382,9 +382,9 @@ where
         match event {
             Event::CursorMoved { ref hit_nodes, .. } => {
                 if element.is_open {
-                    let is_dark = self.background.primary_color().r < 100
-                        && self.background.primary_color().g < 100
-                        && self.background.primary_color().b < 100;
+                    let is_dark = self.background.primary_color().r < (100.0 / 255.0)
+                        && self.background.primary_color().g < (100.0 / 255.0)
+                        && self.background.primary_color().b < (100.0 / 255.0);
                     let sel_bg = if is_dark {
                         rgba!(59, 130, 246, 60)
                     } else {

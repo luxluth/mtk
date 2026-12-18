@@ -235,21 +235,21 @@ impl BoxShadow {
 
     /// Small subtle elevation (0 1px 2px 0 rgba(0, 0, 0, 0.05)).
     pub fn sm() -> Self {
-        Self::drop(Color::new(0, 0, 0, 13))
+        Self::drop(Color::from_rgba8(0, 0, 0, 13))
             .offset(0.0, 1.0)
             .blur(2.0)
     }
 
     /// Standard elevation (0 1px 3px 0 rgba(0, 0, 0, 0.1)).
     pub fn base() -> Self {
-        Self::drop(Color::new(0, 0, 0, 26))
+        Self::drop(Color::from_rgba8(0, 0, 0, 26))
             .offset(0.0, 1.0)
             .blur(3.0)
     }
 
     /// Medium elevation for cards and tooltips (0 4px 6px -1px rgba(0, 0, 0, 0.1)).
     pub fn md() -> Self {
-        Self::drop(Color::new(0, 0, 0, 26))
+        Self::drop(Color::from_rgba8(0, 0, 0, 26))
             .offset(0.0, 4.0)
             .blur(6.0)
             .spread(-1.0)
@@ -257,7 +257,7 @@ impl BoxShadow {
 
     /// Large elevation for floating panels and menus (0 10px 15px -3px rgba(0, 0, 0, 0.1)).
     pub fn lg() -> Self {
-        Self::drop(Color::new(0, 0, 0, 26))
+        Self::drop(Color::from_rgba8(0, 0, 0, 26))
             .offset(0.0, 10.0)
             .blur(15.0)
             .spread(-3.0)
@@ -265,7 +265,7 @@ impl BoxShadow {
 
     /// Extra large elevation for modals and dialogs (0 20px 25px -5px rgba(0, 0, 0, 0.1)).
     pub fn xl() -> Self {
-        Self::drop(Color::new(0, 0, 0, 26))
+        Self::drop(Color::from_rgba8(0, 0, 0, 26))
             .offset(0.0, 20.0)
             .blur(25.0)
             .spread(-5.0)
@@ -593,19 +593,19 @@ mod tests {
 
     #[test]
     fn test_box_shadow_builder() {
-        let shadow = BoxShadow::new(Color::new(10, 20, 30, 200))
+        let shadow = BoxShadow::new(Color::from_rgba8(10, 20, 30, 200))
             .offset(4.0, 8.0)
             .blur(12.0)
             .spread(2.0)
             .is_inset(false);
 
-        assert_eq!(shadow.color, Color::new(10, 20, 30, 200));
+        assert_eq!(shadow.color, Color::from_rgba8(10, 20, 30, 200));
         assert_eq!(shadow.offset, [Length::Px(4.0), Length::Px(8.0)]);
         assert_eq!(shadow.blur_radius, Length::Px(12.0));
         assert_eq!(shadow.spread_radius, Length::Px(2.0));
         assert!(!shadow.inset);
 
-        let inset_shadow = BoxShadow::inset(Color::new(0, 0, 0, 100))
+        let inset_shadow = BoxShadow::inset(Color::from_rgba8(0, 0, 0, 100))
             .offset(0.0, 2.0)
             .blur(4.0);
         assert!(inset_shadow.inset);

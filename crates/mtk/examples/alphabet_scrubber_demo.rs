@@ -682,7 +682,7 @@ fn main() {
                         .bg_color(clr!(0x4f46e5ff))
                         .align_items(AlignItems::Center)
                         .justify_content(JustifyContent::Center)
-                        .box_shadow(BoxShadow::new(Color::new(79, 70, 229, 100)).blur(14.0)),
+                        .box_shadow(BoxShadow::new(Color::from_rgba8(79, 70, 229, 100)).blur(14.0)),
                 ),
             )
         } else {
