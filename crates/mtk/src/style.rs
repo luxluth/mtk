@@ -107,6 +107,10 @@ pub enum TransitionProperty {
     FontSize,
     Scrollbar,
     BackgroundClip,
+    /// The insets of an absolutely positioned box (`top`, `left`, `bottom`,
+    /// `right`). They move only between two absolute positions that set the
+    /// same sides; any other change jumps.
+    Position,
 }
 
 /// Backwards compatibility alias for [`TransitionProperty`].

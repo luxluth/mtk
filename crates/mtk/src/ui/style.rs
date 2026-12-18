@@ -315,6 +315,9 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
         TransitionProperty::BackgroundClip => {
             a.base_effects.background_clip != b.base_effects.background_clip
         }
+        TransitionProperty::Position => {
+            a.base_constraints.positioning != b.base_constraints.positioning
+        }
     }
 }
 
@@ -1250,6 +1253,36 @@ mod tests {
         } else {
             panic!("Expected pixel sizes during interpolation");
         }
+    }
+
+    /// A rebuild that moves an absolute box starts a transition of its
+    /// insets instead of jumping to the new place.
+    #[test]
+    fn test_absolute_position_transitions() {
+        let placed = |x: f32| {
+            crate::ui::widgets::spacer::<()>().style(
+                Style::new()
+                    .position(PositionStrategy::absolute().left(x).top(0.0))
+                    .transition(TransitionProperty::Position, 60_000.0, Curve::linear()),
+            )
+        };
+        let left = |ctx: &Context, node: Node| match node.get_constraints(ctx).unwrap().positioning
+        {
+            PositionStrategy::Absolute { left, .. } => left.as_px().unwrap(),
+            PositionStrategy::Inflow => panic!("in flow"),
+        };
+
+        let mut ctx = Context::new();
+        let a = placed(0.0);
+        let mut el = View::<()>::build(&a, &mut ctx);
+        let node = View::<()>::get_node(&a, &el);
+        assert_eq!(left(&ctx, node), 0.0);
+
+        let b = placed(100.0);
+        View::<()>::rebuild(&b, &a, &mut ctx, &mut el);
+        assert!(el.1.is_animating);
+        let x = left(&ctx, node);
+        assert!(x < 50.0, "left = {x}: the box jumped");
     }
 
     /// A view styled with `.style(...)` gets the style's grid template, which

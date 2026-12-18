@@ -3,7 +3,7 @@
 use crate::Vector2;
 use crate::colors::{Background, Color};
 use crate::effects::{BoxShadow, Effects, Radius};
-use crate::style::{Edges, Length, LengthEdges, ScrollbarStyle, Size, Style};
+use crate::style::{Edges, Length, LengthEdges, PositionStrategy, ScrollbarStyle, Size, Style};
 
 pub mod keyframes;
 pub mod math;
@@ -367,6 +367,63 @@ impl Animatable for Length {
     }
 }
 
+/// Absolute insets move from one value to the other when both boxes are
+/// absolute and set the same sides (`left` and `top` on both, say). Any
+/// other change (in or out of flow, or a side set on one end only) jumps
+/// to the end value, since there is no in-between place to give.
+impl Animatable for PositionStrategy {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        match (start, end) {
+            (
+                PositionStrategy::Absolute {
+                    top: t0,
+                    left: l0,
+                    bottom: b0,
+                    right: r0,
+                },
+                PositionStrategy::Absolute {
+                    top: t1,
+                    left: l1,
+                    bottom: b1,
+                    right: r1,
+                },
+            ) if [(t0, t1), (l0, l1), (b0, b1), (r0, r1)]
+                .iter()
+                .all(|(a, b)| a.is_auto() == b.is_auto()) =>
+            {
+                PositionStrategy::Absolute {
+                    top: Length::interpolate(t0, t1, t),
+                    left: Length::interpolate(l0, l1, t),
+                    bottom: Length::interpolate(b0, b1, t),
+                    right: Length::interpolate(r0, r1, t),
+                }
+            }
+            _ => end.clone(),
+        }
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        match (self, target) {
+            (
+                PositionStrategy::Absolute {
+                    top: t0,
+                    left: l0,
+                    bottom: b0,
+                    right: r0,
+                },
+                PositionStrategy::Absolute {
+                    top: t1,
+                    left: l1,
+                    bottom: b1,
+                    right: r1,
+                },
+            ) => {
+                t0.is_finished(t1) && l0.is_finished(l1) && b0.is_finished(b1) && r0.is_finished(r1)
+            }
+            _ => self == target,
+        }
+    }
+}
+
 /// The values of two lengths in the same single unit, and that unit.
 fn same_unit(a: &Length, b: &Length) -> Option<(f32, f32, fn(f32) -> Length)> {
     use crate::style::LengthKind as K;
@@ -580,6 +637,11 @@ impl Animatable for Style {
             &end.base_constraints.height,
             t,
         );
+        interpolated.base_constraints.positioning = PositionStrategy::interpolate(
+            &start.base_constraints.positioning,
+            &end.base_constraints.positioning,
+            t,
+        );
         interpolated.base_constraints.row_gap = Length::interpolate(
             &start.base_constraints.row_gap,
             &end.base_constraints.row_gap,
@@ -627,6 +689,10 @@ impl Animatable for Style {
                 .base_constraints
                 .height
                 .is_finished(&target.base_constraints.height)
+            && self
+                .base_constraints
+                .positioning
+                .is_finished(&target.base_constraints.positioning)
             && self
                 .base_constraints
                 .row_gap
@@ -867,6 +933,48 @@ mod tests {
         assert_eq!(mid.base_constraints.padding.top, Length::Px(15.0));
         assert!((mid.base_effects.transform.scale[0] - 1.5).abs() < 1e-3);
         assert!((mid.base_effects.opacity - 0.5).abs() < 1e-3);
+    }
+
+    /// Absolute insets move when both ends set the same sides, and jump
+    /// otherwise.
+    #[test]
+    fn test_position_interpolation() {
+        use crate::style::PositionStrategy as P;
+        let at = |x: f32, y: f32| Style::new().position(P::absolute().left(x).top(y));
+        let insets = |s: &Style| match &s.base_constraints.positioning {
+            P::Absolute {
+                top,
+                left,
+                bottom,
+                right,
+            } => (left.clone(), top.clone(), right.clone(), bottom.clone()),
+            P::Inflow => panic!("in flow"),
+        };
+
+        let mid = Style::interpolate(&at(0.0, 10.0), &at(100.0, 30.0), 0.25);
+        assert_eq!(
+            insets(&mid),
+            (
+                Length::Px(25.0),
+                Length::Px(15.0),
+                Length::Auto,
+                Length::Auto
+            )
+        );
+        assert!(!mid.is_finished(&at(100.0, 30.0)));
+        assert!(at(100.0, 30.0).is_finished(&at(100.0, 30.0)));
+
+        // Different sides: no in-between, the end value at once.
+        let right = Style::new().position(P::absolute().right(0.0).top(10.0));
+        let mid = Style::interpolate(&at(0.0, 10.0), &right, 0.25);
+        assert_eq!(
+            mid.base_constraints.positioning,
+            right.base_constraints.positioning
+        );
+
+        // Out of flow and back: the same.
+        let mid = Style::interpolate(&Style::new(), &at(100.0, 30.0), 0.25);
+        assert_eq!(insets(&mid).0, Length::Px(100.0));
     }
 
     #[test]
