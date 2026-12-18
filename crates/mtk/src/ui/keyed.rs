@@ -183,10 +183,19 @@ where
                 .zip(prev.items.iter())
                 .all(|(a, b)| a.key == b.key)
         {
-            for i in 0..n {
-                self.items[i]
-                    .view
-                    .rebuild(&prev.items[i].view, ctx, &mut elements[i].1);
+            let mut next_sibling = None;
+            for i in (0..n).rev() {
+                self.items[i].view.rebuild_with_parent(
+                    &prev.items[i].view,
+                    ctx,
+                    &mut elements[i].1,
+                    parent,
+                    next_sibling,
+                );
+                let node = self.items[i].view.get_node(&elements[i].1);
+                if node.is_valid() {
+                    next_sibling = Some(node);
+                }
             }
             return;
         }
@@ -198,10 +207,19 @@ where
                 .zip(prev.items.iter())
                 .all(|(a, b)| a.key == b.key)
         {
-            for i in 0..m {
-                self.items[i]
-                    .view
-                    .rebuild(&prev.items[i].view, ctx, &mut elements[i].1);
+            let mut next_sibling = None;
+            for i in (0..m).rev() {
+                self.items[i].view.rebuild_with_parent(
+                    &prev.items[i].view,
+                    ctx,
+                    &mut elements[i].1,
+                    parent,
+                    next_sibling,
+                );
+                let node = self.items[i].view.get_node(&elements[i].1);
+                if node.is_valid() {
+                    next_sibling = Some(node);
+                }
             }
             for item in &self.items[m..n] {
                 let el = item.view.build(ctx);
@@ -220,17 +238,26 @@ where
                 .zip(prev.items[0..n].iter())
                 .all(|(a, b)| a.key == b.key)
         {
-            for i in 0..n {
-                self.items[i]
-                    .view
-                    .rebuild(&prev.items[i].view, ctx, &mut elements[i].1);
-            }
             for i in n..m {
                 let node = prev.items[i].view.get_node(&elements[i].1);
                 node.remove(ctx);
                 prev.items[i].view.teardown(ctx, &mut elements[i].1);
             }
             elements.truncate(n);
+            let mut next_sibling = None;
+            for i in (0..n).rev() {
+                self.items[i].view.rebuild_with_parent(
+                    &prev.items[i].view,
+                    ctx,
+                    &mut elements[i].1,
+                    parent,
+                    next_sibling,
+                );
+                let node = self.items[i].view.get_node(&elements[i].1);
+                if node.is_valid() {
+                    next_sibling = Some(node);
+                }
+            }
             return;
         }
 
@@ -573,5 +600,38 @@ mod tests {
         }
 
         View::<()>::teardown(&seq_target, &mut ctx, &mut el);
+    }
+
+    #[test]
+    fn test_keyed_sequence_boxed_view_type_change() {
+        use crate::style::Style;
+        use crate::ui::boxed::BoxedViewExt;
+        use crate::ui::style::ViewStyleExt;
+        use crate::ui::widgets::{row, spacer, text};
+        use mtk_layout::Size;
+
+        let mut ctx = Context::new();
+
+        let seq_init = row(keyed_sequence([keyed(0, text::<_, ()>("a").boxed())]));
+        let mut el = View::<()>::build(&seq_init, &mut ctx);
+        let parent = View::<()>::get_node(&seq_init, &el);
+        let old_children = parent.children(&ctx);
+        assert_eq!(old_children.len(), 1);
+        let old_child = old_children[0];
+
+        let seq_next = row(keyed_sequence([keyed(
+            0,
+            spacer::<()>()
+                .style(Style::new().width(Size::px(40.)).height(Size::px(20.)))
+                .boxed(),
+        )]));
+        View::<()>::rebuild(&seq_next, &seq_init, &mut ctx, &mut el);
+
+        let new_children = parent.children(&ctx);
+        assert_eq!(new_children.len(), 1);
+        assert_ne!(new_children[0], old_child);
+        assert_eq!(new_children[0].parent(&ctx), Some(parent));
+
+        View::<()>::teardown(&seq_next, &mut ctx, &mut el);
     }
 }

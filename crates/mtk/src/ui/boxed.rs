@@ -102,9 +102,19 @@ where
             return;
         }
 
-        // View type changed: tear down previous element and construct new one
+        // View type changed: tear down previous element and replace its node in place
+        let old_node = element.node;
+        let parent = old_node.parent(ctx);
+        let next_sibling = old_node.next_sibling(ctx);
         prev.teardown_erased(ctx, element);
+        old_node.remove(ctx);
+
         *element = self.build_erased(ctx);
+        if let Some(sibling) = next_sibling {
+            element.node.put_before(ctx, sibling);
+        } else if let Some(parent) = parent {
+            parent.append(ctx, element.node);
+        }
     }
 
     fn rebuild_with_parent_erased(
