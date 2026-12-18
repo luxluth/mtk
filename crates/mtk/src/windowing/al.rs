@@ -1809,6 +1809,7 @@ where
                 device_id: _,
                 event,
                 is_synthetic,
+                ..
             } => {
                 let mtk_event = Event::KeyboardInput {
                     event: event.into(),
