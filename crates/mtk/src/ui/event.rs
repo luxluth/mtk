@@ -281,7 +281,22 @@ where
                         };
                         if matches_press {
                             emitted_msg = (self.handler)(state);
+                        }
+                        // A handler that answers this button's release takes
+                        // its press too: an ancestor (an `os_draggable` that
+                        // would move the window, losing the release) leaves it.
+                        let answers_release = match self.kind {
+                            EventKind::Click | EventKind::DoubleClick | EventKind::Release => {
+                                *button == winit::event::MouseButton::Left
+                            }
+                            EventKind::RightClick => *button == winit::event::MouseButton::Right,
+                            EventKind::MiddleClick => *button == winit::event::MouseButton::Middle,
+                            EventKind::ClickAny | EventKind::ReleaseAny => true,
+                            _ => false,
+                        };
+                        if matches_press || answers_release {
                             handled = EventResult::Handled;
+                            ctx.claim_press(self_node);
                         }
                     }
                 } else {
@@ -615,7 +630,24 @@ where
                     }
                     if self.action == MouseActionKind::Down {
                         emitted_msg = (self.handler)(state, mouse_ctx);
+                    }
+                    // A handler that answers this button's release takes its
+                    // press too (see `EventHandler`).
+                    let takes_press = match self.action {
+                        MouseActionKind::Click | MouseActionKind::DoubleClick => {
+                            *button == winit::event::MouseButton::Left
+                        }
+                        MouseActionKind::RightClick => *button == winit::event::MouseButton::Right,
+                        MouseActionKind::MiddleClick => {
+                            *button == winit::event::MouseButton::Middle
+                        }
+                        MouseActionKind::ClickAny
+                        | MouseActionKind::Up
+                        | MouseActionKind::Down => true,
+                    };
+                    if takes_press {
                         handled = EventResult::Handled;
+                        ctx.claim_press(self_node);
                     }
                 }
             } else {
@@ -1967,7 +1999,9 @@ mod tests {
             },
             &mut ctx,
         );
-        assert_eq!(res_down, EventResult::Ignored);
+        // The child's click handler takes the press (an `os_draggable` around
+        // them leaves it), but sends nothing yet.
+        assert_eq!(res_down, EventResult::Handled);
         assert_eq!(msg_down, None);
 
         // Release on child: child handler must fire, parent handler must NOT fire
@@ -2001,7 +2035,7 @@ mod tests {
             },
             &mut ctx,
         );
-        assert_eq!(p_down_res, EventResult::Ignored);
+        assert_eq!(p_down_res, EventResult::Handled);
         assert_eq!(p_down_msg, None);
 
         let (p_up_res, p_up_msg) = View::<()>::handle_event(
@@ -2590,7 +2624,8 @@ mod tests {
             },
             &mut ctx,
         );
-        assert_eq!(down_res, EventResult::Ignored);
+        // The right-click handler takes the press; nothing is sent yet.
+        assert_eq!(down_res, EventResult::Handled);
         assert_eq!(down_msg, None);
 
         let (up_res, up_msg) = View::<()>::handle_event(
@@ -2741,7 +2776,8 @@ mod tests {
             },
             &mut ctx,
         );
-        assert_eq!(d_res, EventResult::Ignored);
+        // The right-click handler takes the press; nothing is sent yet.
+        assert_eq!(d_res, EventResult::Handled);
         assert_eq!(d_msg, None);
 
         let (u_res, u_msg) = View::<()>::handle_event(

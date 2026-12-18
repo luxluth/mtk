@@ -242,7 +242,10 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
                 pressed, hit_nodes, ..
             } => {
                 let is_hit = hit_nodes.contains(&node);
-                let new_active = if inner_handled == EventResult::Handled {
+                // A press a child took (a button in a card) does not press
+                // the view; one its own handler took (`on_click` on it) does.
+                let own_press = ctx.press_claimed_by == Some(node);
+                let new_active = if inner_handled == EventResult::Handled && !own_press {
                     false
                 } else {
                     *pressed && is_hit
@@ -1057,6 +1060,35 @@ mod tests {
         let merged2 = base2.merge(active);
         assert_eq!(merged2.base_effects.opacity, 0.7);
         assert_eq!(merged2.base_effects.transform.scale[0], 0.95);
+    }
+
+    /// A view's pressed style shows when its own click handler takes the
+    /// press: `on_click` under `.style(..on_active..)` still looks pressed.
+    #[test]
+    fn test_own_click_handler_keeps_the_pressed_style() {
+        use crate::ui::event::{EventKind, ViewEventExt};
+        let mut ctx = Context::new();
+        let view = text::<_, ()>("Go")
+            .on_event(EventKind::Click, |_| None)
+            .style(Style::new().scale(1.0).on_active(|s| s.scale(0.9)));
+        let mut el = View::<()>::build(&view, &mut ctx);
+        let node = View::<()>::get_node(&view, &el);
+        let (res, _) = View::<()>::handle_event(
+            &view,
+            &mut el,
+            &(),
+            Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: true,
+                hit_nodes: vec![node],
+                x: 0.0,
+                y: 0.0,
+            },
+            &mut ctx,
+        );
+        assert_eq!(res, crate::ui::event::EventResult::Handled);
+        assert!(el.1.is_active);
+        View::<()>::teardown(&view, &mut ctx, &mut el);
     }
 
     #[test]

@@ -2372,6 +2372,7 @@ where
     V::Message: 'static,
 {
     ctx.event_handled_node = None;
+    ctx.press_claimed_by = None;
     ctx.clear_extra_messages();
     let (result, msg) = view.handle_event(element, state, event, ctx);
     let mut msgs: Vec<V::Message> = msg.into_iter().collect();

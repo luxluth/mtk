@@ -173,6 +173,10 @@ pub struct Context {
     extra_messages: Vec<Box<dyn std::any::Any>>,
     /// The node whose handler produced the inner message during the current `handle_event` pass.
     pub(crate) event_handled_node: Option<Node>,
+    /// The node whose handler claimed the current mouse press (one that
+    /// answers its release, or the press itself), reset for each event: a
+    /// styled view shows its pressed style when the press is its own.
+    pub(crate) press_claimed_by: Option<Node>,
     pub theme: Option<Theme>,
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
@@ -266,6 +270,7 @@ impl Context {
             last_press: None,
             extra_messages: Vec::new(),
             event_handled_node: None,
+            press_claimed_by: None,
             theme: None,
             close_requested: false,
             window_tiled_override: None,
@@ -789,6 +794,14 @@ impl Context {
             Some(icon) => self.node_cursors.insert(node, icon),
             None => self.node_cursors.remove(&node),
         };
+    }
+
+    /// Records that `node`'s handler takes the current mouse press, unless a
+    /// handler deeper in the tree took it first.
+    pub(crate) fn claim_press(&mut self, node: Node) {
+        if self.press_claimed_by.is_none() {
+            self.press_claimed_by = Some(node);
+        }
     }
 
     /// Sets the pointer shape a widget gives its own `node`, or clears it:

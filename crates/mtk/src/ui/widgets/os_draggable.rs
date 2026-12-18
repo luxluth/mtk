@@ -169,6 +169,68 @@ mod tests {
     use super::*;
     use crate::ui::widgets::{button, text};
 
+    fn mouse(pressed: bool, button: winit::event::MouseButton, hit_nodes: Vec<Node>) -> Event {
+        Event::MouseInput {
+            button,
+            pressed,
+            x: 0.0,
+            y: 0.0,
+            hit_nodes,
+        }
+    }
+
+    /// A plain view made clickable inside a title bar takes its press, so the
+    /// bar does not move the window (the compositor would then keep the
+    /// release), and its release sends the message. A press beside it still
+    /// moves the window.
+    #[test]
+    fn test_os_draggable_leaves_clicks_to_clickable_children() {
+        use crate::ui::event::{EventKind, ViewEventExt};
+        use crate::ui::widgets::row;
+        use winit::event::MouseButton::{Left, Right};
+
+        #[derive(Clone, Debug, PartialEq)]
+        enum Msg {
+            Go,
+            Menu,
+        }
+        let mut ctx = Context::new();
+        let view = os_draggable::<(), _>(row((
+            text::<_, Msg>("Title"),
+            text::<_, Msg>("Go")
+                .on_event(EventKind::Click, |_| Some(Msg::Go))
+                .on_right_click(|_, _| Some(Msg::Menu)),
+        )));
+        let mut el = view.build(&mut ctx);
+        let bar = view.get_node(&el);
+        let go = bar.children(&ctx)[1];
+
+        // On "Go": the click handler takes the press (no window move).
+        let (res, msg) =
+            view.handle_event(&mut el, &(), mouse(true, Left, vec![go, bar]), &mut ctx);
+        assert_eq!((res, msg), (EventResult::Handled, None));
+        assert_eq!(ctx.press_claimed_by, Some(go));
+        let (_, msg) =
+            view.handle_event(&mut el, &(), mouse(false, Left, vec![go, bar]), &mut ctx);
+        assert_eq!(msg, Some(Msg::Go));
+
+        // `.on_right_click` (a `MouseHandler`) takes its button's press too.
+        ctx.press_claimed_by = None;
+        view.handle_event(&mut el, &(), mouse(true, Right, vec![go, bar]), &mut ctx);
+        assert_eq!(ctx.press_claimed_by, Some(go));
+        let (_, msg) =
+            view.handle_event(&mut el, &(), mouse(false, Right, vec![go, bar]), &mut ctx);
+        assert_eq!(msg, Some(Msg::Menu));
+
+        // On the title: nothing takes the press, the bar moves the window.
+        ctx.press_claimed_by = None;
+        let (res, _) = view.handle_event(&mut el, &(), mouse(true, Left, vec![bar]), &mut ctx);
+        assert_eq!(res, EventResult::Handled);
+        assert_eq!(ctx.press_claimed_by, None);
+
+        view.teardown(&mut ctx, &mut el);
+    }
+
     #[test]
     fn test_os_draggable_handles_mouse_press() {
         let mut ctx = Context::new();
