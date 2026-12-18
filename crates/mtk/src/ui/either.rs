@@ -215,54 +215,7 @@ where
                     new_b.rebuild_with_parent(old_b, ctx, el_b, parent, next_sibling);
                 }
             }
-            (Either::Right(new_b), Either::Left(old_a)) => {
-                let actual_sibling = if let Either::Left(old_el) = element {
-                    let old_node = old_a.get_node(old_el);
-                    old_node.next_sibling(ctx)
-                } else {
-                    None
-                };
-                let sibling_to_use = next_sibling.or(actual_sibling);
-                if let Either::Left(mut old_el) =
-                    std::mem::replace(element, Either::Right(new_b.build(ctx)))
-                {
-                    let old_node = old_a.get_node(&old_el);
-                    old_node.remove(ctx);
-                    old_a.teardown(ctx, &mut old_el);
-                }
-                if let Either::Right(new_el) = element {
-                    let new_node = new_b.get_node(new_el);
-                    if let Some(sibling) = sibling_to_use {
-                        new_node.put_before(ctx, sibling);
-                    } else {
-                        parent.append(ctx, new_node);
-                    }
-                }
-            }
-            (Either::Left(new_a), Either::Right(old_b)) => {
-                let actual_sibling = if let Either::Right(old_el) = element {
-                    let old_node = old_b.get_node(old_el);
-                    old_node.next_sibling(ctx)
-                } else {
-                    None
-                };
-                let sibling_to_use = next_sibling.or(actual_sibling);
-                if let Either::Right(mut old_el) =
-                    std::mem::replace(element, Either::Left(new_a.build(ctx)))
-                {
-                    let old_node = old_b.get_node(&old_el);
-                    old_node.remove(ctx);
-                    old_b.teardown(ctx, &mut old_el);
-                }
-                if let Either::Left(new_el) = element {
-                    let new_node = new_a.get_node(new_el);
-                    if let Some(sibling) = sibling_to_use {
-                        new_node.put_before(ctx, sibling);
-                    } else {
-                        parent.append(ctx, new_node);
-                    }
-                }
-            }
+            _ => switch_side(self, prev, ctx, element, Some(parent), next_sibling),
         }
     }
 
@@ -278,54 +231,7 @@ where
                     new_b.rebuild(old_b, ctx, el_b);
                 }
             }
-            (Either::Right(new_b), Either::Left(old_a)) => {
-                if let Either::Left(mut old_el) =
-                    std::mem::replace(element, Either::Right(new_b.build(ctx)))
-                {
-                    let old_node = old_a.get_node(&old_el);
-                    let is_root = ctx.layout.root == Some(old_node.0);
-                    let parent = old_node.parent(ctx);
-                    let next_sibling = old_node.next_sibling(ctx);
-                    old_node.remove(ctx);
-                    old_a.teardown(ctx, &mut old_el);
-                    if let Either::Right(new_el) = element {
-                        let new_node = new_b.get_node(new_el);
-                        if is_root {
-                            ctx.root_attach(new_node);
-                        } else if let Some(parent) = parent {
-                            if let Some(sibling) = next_sibling {
-                                new_node.put_before(ctx, sibling);
-                            } else {
-                                parent.append(ctx, new_node);
-                            }
-                        }
-                    }
-                }
-            }
-            (Either::Left(new_a), Either::Right(old_b)) => {
-                if let Either::Right(mut old_el) =
-                    std::mem::replace(element, Either::Left(new_a.build(ctx)))
-                {
-                    let old_node = old_b.get_node(&old_el);
-                    let is_root = ctx.layout.root == Some(old_node.0);
-                    let parent = old_node.parent(ctx);
-                    let next_sibling = old_node.next_sibling(ctx);
-                    old_node.remove(ctx);
-                    old_b.teardown(ctx, &mut old_el);
-                    if let Either::Left(new_el) = element {
-                        let new_node = new_a.get_node(new_el);
-                        if is_root {
-                            ctx.root_attach(new_node);
-                        } else if let Some(parent) = parent {
-                            if let Some(sibling) = next_sibling {
-                                new_node.put_before(ctx, sibling);
-                            } else {
-                                parent.append(ctx, new_node);
-                            }
-                        }
-                    }
-                }
-            }
+            _ => switch_side(self, prev, ctx, element, None, None),
         }
     }
 
@@ -373,6 +279,51 @@ where
     }
 }
 
+/// Replaces `element`, built from `prev`, with one built from `new`, the
+/// other side, in the old node's place: before `next_sibling` (the old
+/// node's next sibling by default) in `parent` (its parent by default, or
+/// the root when it was the root).
+///
+/// Out of line on purpose: its locals hold whole elements (the new one, the
+/// old one), as large as the tree below. Inline in `rebuild`, a debug build
+/// reserves room for them in the frame of every `Either` a rebuild passes
+/// through, and nested `switch!`es overflow the main thread's stack.
+#[inline(never)]
+fn switch_side<State, Msg, A, B>(
+    new: &Either<A, B>,
+    prev: &Either<A, B>,
+    ctx: &mut Context,
+    element: &mut Either<A::Element, B::Element>,
+    parent: Option<Node>,
+    next_sibling: Option<Node>,
+) where
+    A: View<State, Message = Msg>,
+    B: View<State, Message = Msg>,
+{
+    let old_node = View::<State>::get_node(prev, element);
+    if !old_node.is_valid() {
+        return;
+    }
+    let is_root = parent.is_none() && ctx.layout.root == Some(old_node.0);
+    let parent = parent.or_else(|| old_node.parent(ctx));
+    let next_sibling = next_sibling.or_else(|| old_node.next_sibling(ctx));
+
+    let mut old_el = std::mem::replace(element, View::<State>::build(new, ctx));
+    old_node.remove(ctx);
+    View::<State>::teardown(prev, ctx, &mut old_el);
+
+    let new_node = View::<State>::get_node(new, element);
+    if is_root {
+        ctx.root_attach(new_node);
+    } else if let Some(parent) = parent {
+        if let Some(sibling) = next_sibling {
+            new_node.put_before(ctx, sibling);
+        } else {
+            parent.append(ctx, new_node);
+        }
+    }
+}
+
 impl<State, Msg, A, B> ViewSequence<State> for Either<A, B>
 where
     A: View<State, Message = Msg>,
@@ -408,42 +359,7 @@ where
                     new_b.rebuild_with_parent(old_b, ctx, el_b, parent, None);
                 }
             }
-            (Either::Right(new_b), Either::Left(old_a)) => {
-                if let Either::Left(mut old_el) =
-                    std::mem::replace(elements, Either::Right(new_b.build(ctx)))
-                {
-                    let old_node = old_a.get_node(&old_el);
-                    let next_sibling = old_node.next_sibling(ctx);
-                    old_node.remove(ctx);
-                    old_a.teardown(ctx, &mut old_el);
-                    if let Either::Right(new_el) = elements {
-                        let new_node = new_b.get_node(new_el);
-                        if let Some(sibling) = next_sibling {
-                            new_node.put_before(ctx, sibling);
-                        } else {
-                            parent.append(ctx, new_node);
-                        }
-                    }
-                }
-            }
-            (Either::Left(new_a), Either::Right(old_b)) => {
-                if let Either::Right(mut old_el) =
-                    std::mem::replace(elements, Either::Left(new_a.build(ctx)))
-                {
-                    let old_node = old_b.get_node(&old_el);
-                    let next_sibling = old_node.next_sibling(ctx);
-                    old_node.remove(ctx);
-                    old_b.teardown(ctx, &mut old_el);
-                    if let Either::Left(new_el) = elements {
-                        let new_node = new_a.get_node(new_el);
-                        if let Some(sibling) = next_sibling {
-                            new_node.put_before(ctx, sibling);
-                        } else {
-                            parent.append(ctx, new_node);
-                        }
-                    }
-                }
-            }
+            _ => switch_side(self, prev, ctx, elements, Some(parent), None),
         }
     }
 
@@ -626,6 +542,85 @@ macro_rules! switch {
 mod tests {
     use super::*;
     use crate::ui::widgets::{button, column, text};
+
+    std::thread_local! {
+        static PROBE_ADDR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// A leaf that records how deep the stack is when a rebuild reaches it.
+    struct Probe;
+    impl View<()> for Probe {
+        type Element = Node;
+        type Message = ();
+        fn build(&self, ctx: &mut Context) -> Node {
+            ctx.create_node()
+        }
+        fn rebuild(&self, _: &Self, _: &mut Context, _: &mut Node) {
+            let here = 0u8;
+            PROBE_ADDR.with(|a| a.set(std::hint::black_box(&here) as *const u8 as usize));
+        }
+        fn teardown(&self, _: &mut Context, _: &mut Node) {}
+        fn get_node(&self, el: &Node) -> Node {
+            *el
+        }
+        fn handle_event(
+            &self,
+            _: &mut Node,
+            _: &(),
+            _: Event,
+            _: &mut Context,
+        ) -> (EventResult, Option<()>) {
+            (EventResult::Ignored, None)
+        }
+    }
+
+    /// A view whose element is large, like a page of a real app.
+    struct Fat;
+    impl View<()> for Fat {
+        type Element = (Node, [u8; 64 * 1024]);
+        type Message = ();
+        fn build(&self, ctx: &mut Context) -> Self::Element {
+            (ctx.create_node(), [0; 64 * 1024])
+        }
+        fn rebuild(&self, _: &Self, _: &mut Context, _: &mut Self::Element) {}
+        fn teardown(&self, _: &mut Context, _: &mut Self::Element) {}
+        fn get_node(&self, el: &Self::Element) -> Node {
+            el.0
+        }
+        fn handle_event(
+            &self,
+            _: &mut Self::Element,
+            _: &(),
+            _: Event,
+            _: &mut Context,
+        ) -> (EventResult, Option<()>) {
+            (EventResult::Ignored, None)
+        }
+    }
+
+    /// A rebuild that keeps every side only passes through each `Either`:
+    /// its frame must not hold room for the elements the side-switching
+    /// code builds and drops, or a debug build of a tree of `switch!`es
+    /// overflows the main thread's stack (hundreds of KB per level).
+    #[test]
+    fn test_either_rebuild_frames_stay_small() {
+        type T = Either<Either<Either<Either<Probe, Fat>, Fat>, Fat>, Fat>;
+        let v: T = Either::Left(Either::Left(Either::Left(Either::Left(Probe))));
+        let mut ctx = Context::new();
+        let mut el = Box::new(View::<()>::build(&v, &mut ctx));
+        // Measured from a frame of its own: the test's frame holds the
+        // built element.
+        #[inline(never)]
+        fn stack_used(v: &T, ctx: &mut Context, el: &mut <T as View<()>>::Element) -> usize {
+            let top = 0u8;
+            let top_addr = std::hint::black_box(&top) as *const u8 as usize;
+            View::<()>::rebuild(v, v, ctx, el);
+            top_addr - PROBE_ADDR.with(|a| a.get())
+        }
+        let used = stack_used(&v, &mut ctx, &mut el);
+        assert!(used < 16 * 1024, "4 levels of Either used {used} bytes of stack");
+        View::<()>::teardown(&v, &mut ctx, &mut el);
+    }
 
     #[test]
     fn test_either_left_and_right_render() {

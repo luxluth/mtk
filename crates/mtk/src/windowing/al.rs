@@ -87,8 +87,12 @@ where
     app_view_fn: Option<Box<dyn FnMut(&S) -> V>>,
     update_fn: Option<Box<dyn FnMut(&mut S, V::Message) -> Command<V::Message>>>,
 
-    view: Option<V>,
-    element: Option<V::Element>,
+    // Boxed: a view's type, and its element's, are as large as the whole
+    // tree. Inline, they make the window as large, and a debug build copies
+    // it on every move (`present`, `run_app`) until the main thread's stack
+    // overflows.
+    view: Option<Box<V>>,
+    element: Option<Box<V::Element>>,
     attr: WindowAttributes,
     cursor_pos: (f32, f32),
     last_frame_time: Instant,
@@ -306,9 +310,9 @@ where
             state,
             app_view_fn: Some(Box::new(view_fn)),
             update_fn: Some(Box::new(move |s, msg| update_fn(s, msg).into_command())),
-            view: Some(view),
+            view: Some(Box::new(view)),
             attr: WindowAttributes::default(),
-            element: Some(element),
+            element: Some(Box::new(element)),
             cursor_pos: (0.0, 0.0),
             last_frame_time: Instant::now(),
             frame_stats: super::frame_stats::FrameStats::from_env(),
@@ -438,8 +442,8 @@ where
 
     fn dispatch_and_rebuild(&mut self, mtk_event: Event) {
         if let (Some(view), Some(element), Some(app_view_fn), Some(update_fn)) = (
-            &self.view,
-            &mut self.element,
+            self.view.as_deref(),
+            self.element.as_deref_mut(),
             &mut self.app_view_fn,
             &mut self.update_fn,
         ) {
@@ -1462,7 +1466,9 @@ where
             if state_changed {
                 let new_view = app_view_fn(&self.state);
                 new_view.rebuild(view, &mut self.context, element);
-                self.view = Some(new_view);
+                if let Some(v) = &mut self.view {
+                    **v = new_view;
+                }
             }
 
             if let Some(window) = &self.window
@@ -1478,8 +1484,8 @@ where
 
     fn process_pending_messages(&mut self) {
         if let (Some(view), Some(element), Some(app_view_fn), Some(update_fn)) = (
-            &self.view,
-            &mut self.element,
+            self.view.as_deref(),
+            self.element.as_deref_mut(),
             &mut self.app_view_fn,
             &mut self.update_fn,
         ) {
@@ -1498,7 +1504,9 @@ where
             if state_changed {
                 let new_view = app_view_fn(&self.state);
                 new_view.rebuild(view, &mut self.context, element);
-                self.view = Some(new_view);
+                if let Some(v) = &mut self.view {
+                    **v = new_view;
+                }
 
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -1689,11 +1697,13 @@ where
         }
 
         if let (Some(view), Some(element), Some(app_view_fn)) =
-            (&self.view, &mut self.element, &mut self.app_view_fn)
+            (self.view.as_deref(), self.element.as_deref_mut(), &mut self.app_view_fn)
         {
             let new_view = app_view_fn(&self.state);
             new_view.rebuild(view, &mut self.context, element);
-            self.view = Some(new_view);
+            if let Some(v) = &mut self.view {
+                    **v = new_view;
+                }
         }
 
         if let Some(theme) = self.context.theme {
@@ -1832,7 +1842,7 @@ where
                             right: (size.width as i32 - content.right).max(0) as f32 / s,
                         };
                     }
-                    if let (Some(view), Some(element)) = (&self.view, &self.element) {
+                    if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
                         let root = view.get_node(element);
                         root.set_dirty(&mut self.context);
                     }
@@ -1841,7 +1851,7 @@ where
             }
             WindowEvent::Occluded(occluded) => {
                 if !occluded {
-                    if let (Some(view), Some(element)) = (&self.view, &self.element) {
+                    if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
                         let root = view.get_node(element);
                         root.set_dirty(&mut self.context);
                     }
@@ -1850,7 +1860,7 @@ where
             }
             WindowEvent::ThemeChanged(theme) => {
                 self.context.theme = Some(theme);
-                if let (Some(view), Some(element)) = (&self.view, &self.element) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
                     let root = view.get_node(element);
                     root.set_dirty(&mut self.context);
                 }
@@ -1860,7 +1870,7 @@ where
             }
             WindowEvent::Tiled(edges) => {
                 self.context.window_tiled_edges = edges;
-                if let (Some(view), Some(element)) = (&self.view, &self.element) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
                     let root = view.get_node(element);
                     root.set_dirty(&mut self.context);
                 }
@@ -1900,11 +1910,13 @@ where
                 }
 
                 if let (Some(view), Some(element), Some(app_view_fn)) =
-                    (&self.view, &mut self.element, &mut self.app_view_fn)
+                    (self.view.as_deref(), self.element.as_deref_mut(), &mut self.app_view_fn)
                 {
                     let new_view = app_view_fn(&self.state);
                     new_view.rebuild(view, &mut self.context, element);
-                    self.view = Some(new_view);
+                    if let Some(v) = &mut self.view {
+                    **v = new_view;
+                }
                 }
 
                 let logical_w = (size.width as f32 / scale_factor).round() as u32;
@@ -1934,7 +1946,7 @@ where
                     };
                 }
 
-                if let (Some(view), Some(element)) = (&self.view, &self.element) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref()) {
                     let root = view.get_node(element);
                     root.set_dirty(&mut self.context);
                 }
@@ -2185,11 +2197,13 @@ where
                         if self.context.safe_area != new_safe_area {
                             self.context.safe_area = new_safe_area;
                             if let (Some(view), Some(element), Some(app_view_fn)) =
-                                (&self.view, &mut self.element, &mut self.app_view_fn)
+                                (self.view.as_deref(), self.element.as_deref_mut(), &mut self.app_view_fn)
                             {
                                 let new_view = app_view_fn(&self.state);
                                 new_view.rebuild(view, &mut self.context, element);
-                                self.view = Some(new_view);
+                                if let Some(v) = &mut self.view {
+                    **v = new_view;
+                }
                             }
                         }
                     }
@@ -2202,7 +2216,7 @@ where
                 let mut post_layout_time = std::time::Duration::ZERO;
                 // Post-layout hook: notify views of their resolved geometry (adaptive, on_resize, etc.).
                 // A second stabilization pass runs if any adaptive view mutated the layout tree.
-                if let (Some(view), Some(element)) = (&self.view, &mut self.element) {
+                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref_mut()) {
                     let root_comp = self
                         .context
                         .layout
@@ -2344,6 +2358,35 @@ where
 mod tests {
     use super::*;
     use crate::ui::widgets::text;
+
+    fn window_size<V>(_: fn() -> V) -> usize
+    where
+        V: View<()> + 'static,
+        V::Message: Send + 'static,
+    {
+        std::mem::size_of::<Window<(), V>>()
+    }
+
+    /// The window holds its view and element boxed: a large view tree does
+    /// not make the window larger, so moving it (`present`, `run_app`) stays
+    /// cheap, and a debug build does not overflow the main thread's stack.
+    #[test]
+    fn test_window_size_does_not_follow_the_view() {
+        use crate::ui::{ViewStyleExt as _, widgets::container};
+        use crate::Style;
+        fn big() -> impl View<(), Message = ()> {
+            let s = || text::<_, ()>("a").style(Style::new()).style(Style::new());
+            container((
+                container((s(), s(), s(), s(), s(), s(), s(), s())),
+                container((s(), s(), s(), s(), s(), s(), s(), s())),
+                container((s(), s(), s(), s(), s(), s(), s(), s())),
+                container((s(), s(), s(), s(), s(), s(), s(), s())),
+            ))
+        }
+        let big_view = std::mem::size_of_val(&big());
+        assert!(big_view > 16 * 1024, "the view is only {big_view} bytes");
+        assert_eq!(window_size(big), window_size(|| text::<_, ()>("a")));
+    }
 
     #[test]
     fn test_window_handle_send_across_threads() {
