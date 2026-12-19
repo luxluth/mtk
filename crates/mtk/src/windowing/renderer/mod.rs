@@ -80,6 +80,7 @@ pub struct Renderer {
     pub(crate) svg_requested_sizes: HashMap<crate::Node, (u64, u32, u32, crate::image::ObjectFit)>,
     pub(crate) next_svg_gen: u64,
     next_resource_rev: u64,
+    no_cache: bool,
     pub(crate) scratch_quad_instances: Vec<QuadInstance>,
     scratch_items: Vec<Item>,
     scratch_group_batches: Vec<Vec<DrawBatch>>,
@@ -306,6 +307,7 @@ impl Renderer {
             svg_requested_sizes: HashMap::new(),
             next_svg_gen: 0,
             next_resource_rev: 1,
+            no_cache: crate::windowing::frame_stats::no_cache_enabled(),
             scratch_quad_instances: Vec::with_capacity(1024),
             scratch_items: Vec::with_capacity(256),
             scratch_group_batches: Vec::new(),
@@ -361,6 +363,7 @@ impl Renderer {
             &mut self.atlas,
             &self.pipelines.text_bind_group_layout,
             context,
+            self.no_cache,
         );
 
         self.timings.text = t_text.elapsed();
@@ -523,7 +526,7 @@ impl Renderer {
                 &self.content_blur.slots,
             );
 
-            if self.scene_signature == Some(bg_sig) {
+            if !self.no_cache && self.scene_signature == Some(bg_sig) {
                 self.timings.backdrop_cached = true;
             } else {
                 // Pass 1: Render background scene into offscreen scene target
@@ -762,6 +765,7 @@ impl Renderer {
             &self.pipelines.texture_sampler,
             &mut self.canvas_textures,
             &mut self.next_resource_rev,
+            self.no_cache,
             context,
             encoder,
         );
@@ -2257,6 +2261,7 @@ fn sync_canvas_textures(
     texture_sampler: &wgpu::Sampler,
     canvas_textures: &mut HashMap<crate::Node, CanvasGpuResource>,
     next_resource_rev: &mut u64,
+    no_cache: bool,
     context: &crate::Context,
     encoder: &mut wgpu::CommandEncoder,
 ) -> (u32, bool) {
@@ -2361,7 +2366,7 @@ fn sync_canvas_textures(
             }
         }
 
-        if !canvas_data.dirty && canvas_data.initialized {
+        if !no_cache && !canvas_data.dirty && canvas_data.initialized {
             continue;
         }
 
@@ -2618,6 +2623,7 @@ impl Renderer {
                 quad_instances,
                 &self.text_batch.scratch_instances,
                 self.atlas.generation,
+                self.no_cache,
                 self.size.width,
                 self.size.height,
                 &self.pipelines,
@@ -2646,6 +2652,7 @@ fn encode_blur_groups(
     quad_instances: &[QuadInstance],
     text_instances: &[self::text_batch::TextInstance],
     atlas_generation: u64,
+    no_cache: bool,
     screen_width: u32,
     screen_height: u32,
     pipelines: &Pipelines,
@@ -2694,7 +2701,7 @@ fn encode_blur_groups(
             &content_blur.slots,
         );
 
-        if content_blur.slots[slot_idx].signature == Some(sig) {
+        if !no_cache && content_blur.slots[slot_idx].signature == Some(sig) {
             cached += 1;
             continue;
         }
@@ -4347,6 +4354,7 @@ mod content_blur_tests {
                 &quads,
                 &text_batch.scratch_instances,
                 atlas.generation,
+                false,
                 w,
                 h,
                 &pipelines,
@@ -4792,6 +4800,7 @@ mod dirty_caching_tests {
                 &pipelines.texture_sampler,
                 &mut canvas_textures,
                 &mut next_rev,
+                false,
                 ctx,
                 &mut encoder,
             );
@@ -5003,6 +5012,7 @@ mod dirty_caching_tests {
                 &quads,
                 &text_batch.scratch_instances,
                 atlas.generation,
+                false,
                 w,
                 h,
                 &pipelines,
@@ -5188,5 +5198,728 @@ mod dirty_caching_tests {
 
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
+    }
+
+    struct OffscreenReferencePipe {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        w: u32,
+        h: u32,
+        pipelines: Pipelines,
+        atlas: Atlas,
+        text_batch: TextBatch,
+        quad_batch: QuadBatch,
+        content_blur: ContentBlur,
+        scene: SceneTarget,
+        blur: BlurPipeline,
+        scene_signature: Option<u64>,
+        canvas_textures: HashMap<Node, CanvasGpuResource>,
+        image_textures: HashMap<Node, ImageGpuResource>,
+        svg_textures: HashMap<Node, SvgGpuResource>,
+        next_rev: u64,
+        no_cache: bool,
+        target: wgpu::Texture,
+    }
+
+    impl OffscreenReferencePipe {
+        fn new(device: wgpu::Device, queue: wgpu::Queue, w: u32, h: u32, no_cache: bool) -> Self {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width: w,
+                height: h,
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+                view_formats: vec![],
+                color_space: Default::default(),
+            };
+            let pipelines = Pipelines::new(&device, &config);
+            let atlas = Atlas::new(&device);
+            let text_batch = TextBatch::new(
+                &device,
+                &pipelines.text_bind_group_layout,
+                &atlas.view,
+                &atlas.sampler,
+            );
+            let quad_batch = QuadBatch::new(&device);
+            let content_blur =
+                ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
+            let scene = SceneTarget::new(
+                &device,
+                &pipelines.texture_bind_group_layout,
+                &pipelines.texture_sampler,
+                format,
+                w,
+                h,
+            );
+            let mut blur = BlurPipeline::new(
+                &device,
+                &pipelines.solid_bind_group_layout,
+                &pipelines.texture_sampler,
+                w,
+                h,
+            );
+            blur.ensure_pass0_bind_group(&device, &scene.view, true);
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Reference Target"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            Self {
+                device,
+                queue,
+                w,
+                h,
+                pipelines,
+                atlas,
+                text_batch,
+                quad_batch,
+                content_blur,
+                scene,
+                blur,
+                scene_signature: None,
+                canvas_textures: HashMap::new(),
+                image_textures: HashMap::new(),
+                svg_textures: HashMap::new(),
+                next_rev: 1,
+                no_cache,
+                target,
+            }
+        }
+
+        fn render(&mut self, ctx: &mut Context) -> (Vec<[u8; 4]>, (u32, u32, u32, bool)) {
+            let (w, h) = (self.w, self.h);
+            ctx.compute_layout(w as f32, h as f32);
+            ctx.build_render_list(crate::style::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+            });
+
+            let (text_ranges, _) = self.text_batch.prepare(
+                &self.device,
+                &self.queue,
+                &mut self.atlas,
+                &self.pipelines.text_bind_group_layout,
+                ctx,
+                self.no_cache,
+            );
+
+            let view = self.target.create_view(&Default::default());
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+
+            let (canvases_painted, _) = sync_canvas_textures(
+                &self.device,
+                &self.queue,
+                &self.pipelines.texture_bind_group_layout,
+                &self.pipelines.texture_sampler,
+                &mut self.canvas_textures,
+                &mut self.next_rev,
+                self.no_cache,
+                ctx,
+                &mut encoder,
+            );
+
+            let cmds: Vec<_> = ctx.render_list().collect();
+            let plan = content_blur::plan(ctx, &cmds, w, h);
+            let all_items: Vec<Item>;
+            let top: &[Item] = match &plan {
+                Some(plan) => &plan.top,
+                None => {
+                    all_items = (0..cmds.len()).map(Item::Cmd).collect();
+                    &all_items
+                }
+            };
+            let first_vibrancy = top.iter().position(|item| match *item {
+                Item::Cmd(i) => has_backdrop_blur(ctx, &cmds[i]),
+                Item::Group(_) => false,
+            });
+
+            let mut quads = Vec::new();
+            let mut group_batches = Vec::new();
+            if let Some(plan) = &plan {
+                self.content_blur.prepare(
+                    &self.device,
+                    &self.pipelines.texture_bind_group_layout,
+                    &self.pipelines.texture_sampler,
+                    w,
+                    h,
+                    &plan.groups,
+                );
+                for group in &plan.groups {
+                    let mut b = Vec::new();
+                    if group.is_visible() {
+                        prepare_items(
+                            &group.items,
+                            group.unclip,
+                            &cmds,
+                            Some(plan),
+                            &self.content_blur,
+                            w,
+                            h,
+                            &text_ranges,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            ctx,
+                            &mut quads,
+                            &mut b,
+                        );
+                    }
+                    group_batches.push(b);
+                }
+            }
+
+            let mut blur_redrawn = 0;
+            let mut blur_cached = 0;
+            let mut backdrop_cached = false;
+
+            if let Some(split_idx) = first_vibrancy {
+                let mut pass1 = Vec::new();
+                let mut pass3 = Vec::new();
+                for (items, batches) in [
+                    (&top[..split_idx], &mut pass1),
+                    (&top[split_idx..], &mut pass3),
+                ] {
+                    prepare_items(
+                        items,
+                        None,
+                        &cmds,
+                        plan.as_ref(),
+                        &self.content_blur,
+                        w,
+                        h,
+                        &text_ranges,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        ctx,
+                        &mut quads,
+                        batches,
+                    );
+                }
+                self.quad_batch.ensure_capacity(&self.device, quads.len());
+                self.quad_batch.upload(&self.queue, &quads);
+                if let Some(plan) = &plan {
+                    (blur_redrawn, blur_cached) = encode_blur_groups(
+                        &mut encoder,
+                        plan,
+                        &group_batches,
+                        &quads,
+                        &self.text_batch.scratch_instances,
+                        self.atlas.generation,
+                        self.no_cache,
+                        w,
+                        h,
+                        &self.pipelines,
+                        &self.text_batch.bind_group,
+                        &self.quad_batch.buffer,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &mut self.content_blur,
+                        None,
+                    );
+                }
+
+                let bg_sig = batches_signature(
+                    (w as u64) << 32 | h as u64,
+                    &pass1,
+                    &quads,
+                    &self.text_batch.scratch_instances,
+                    self.atlas.generation,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &self.content_blur.slots,
+                );
+                if !self.no_cache && self.scene_signature == Some(bg_sig) {
+                    backdrop_cached = true;
+                } else {
+                    {
+                        let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.scene.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        execute_draw_batches(
+                            &mut sp,
+                            &pass1,
+                            w,
+                            h,
+                            &self.pipelines,
+                            &self.pipelines.dummy_solid_bind_group,
+                            &self.text_batch.bind_group,
+                            &self.quad_batch.buffer,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            &self.content_blur.slots,
+                            None,
+                        );
+                    }
+                    self.blur.execute(&mut encoder, w, h);
+                    self.scene_signature = Some(bg_sig);
+                }
+
+                let blurred_bg = self
+                    .blur
+                    .solid_bind_group()
+                    .unwrap_or(&self.pipelines.dummy_solid_bind_group);
+                let mut fp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                let blit = ImmediateData {
+                    color: [1.0; 4],
+                    pos: [0.0; 2],
+                    screen_size: [w as f32, h as f32],
+                    quad_size: [w as f32, h as f32],
+                    alpha: 1.0,
+                    premultiplied: 0.0,
+                    border_radii: [0.0; 4],
+                    border_color: [0.0; 4],
+                    shadow_color: [0.0; 4],
+                    border_widths: [0.0; 4],
+                    shadow_offset: [0.0; 2],
+                    shadow_blur: 0.0,
+                    shadow_spread: 0.0,
+                    shadow_inset: 0.0,
+                    vibrancy: 0.0,
+                    vibrancy_darkness: 0.0,
+                    passes: 0.0,
+                    image_rect: [0.0; 4],
+                    transform: [1.0, 0.0, 0.0, 1.0],
+                    translate: [0.0; 2],
+                    _pad1: [0.0; 2],
+                    clip_rect: [0.0; 4],
+                    clip_radii: [0.0; 4],
+                };
+                fp.set_scissor_rect(0, 0, w, h);
+                fp.set_pipeline(&self.pipelines.texture);
+                fp.set_bind_group(0, &self.scene.blit_bind_group, &[]);
+                fp.set_immediates(0, bytemuck::bytes_of(&blit));
+                fp.draw(0..6, 0..1);
+                execute_draw_batches(
+                    &mut fp,
+                    &pass3,
+                    w,
+                    h,
+                    &self.pipelines,
+                    blurred_bg,
+                    &self.text_batch.bind_group,
+                    &self.quad_batch.buffer,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &self.content_blur.slots,
+                    None,
+                );
+            } else {
+                let mut batches = Vec::new();
+                prepare_items(
+                    top,
+                    None,
+                    &cmds,
+                    plan.as_ref(),
+                    &self.content_blur,
+                    w,
+                    h,
+                    &text_ranges,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    ctx,
+                    &mut quads,
+                    &mut batches,
+                );
+                self.quad_batch.ensure_capacity(&self.device, quads.len());
+                self.quad_batch.upload(&self.queue, &quads);
+                if let Some(plan) = &plan {
+                    (blur_redrawn, blur_cached) = encode_blur_groups(
+                        &mut encoder,
+                        plan,
+                        &group_batches,
+                        &quads,
+                        &self.text_batch.scratch_instances,
+                        self.atlas.generation,
+                        self.no_cache,
+                        w,
+                        h,
+                        &self.pipelines,
+                        &self.text_batch.bind_group,
+                        &self.quad_batch.buffer,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &mut self.content_blur,
+                        None,
+                    );
+                }
+                let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                execute_draw_batches(
+                    &mut sp,
+                    &batches,
+                    w,
+                    h,
+                    &self.pipelines,
+                    &self.pipelines.dummy_solid_bind_group,
+                    &self.text_batch.bind_group,
+                    &self.quad_batch.buffer,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &self.content_blur.slots,
+                    None,
+                );
+            }
+
+            ctx.dirty_effects.clear();
+
+            let bytes_per_row = (w * 4).div_ceil(256) * 256;
+            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (bytes_per_row * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                self.target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.queue.submit([encoder.finish()]);
+            readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            let data = readback.slice(..).get_mapped_range().unwrap();
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                let row = &data[(y * bytes_per_row) as usize..];
+                pixels.extend((0..w).map(|x| {
+                    let i = (x * 4) as usize;
+                    [row[i], row[i + 1], row[i + 2], row[i + 3]]
+                }));
+            }
+            drop(data);
+            readback.unmap();
+            (
+                pixels,
+                (canvases_painted, blur_redrawn, blur_cached, backdrop_cached),
+            )
+        }
+    }
+
+    /// Reference test (§6 of `RENDERING-ROADMAP.md`): drives an identical scene
+    /// through move, fade, blur, text edit, scroll, resize, canvas repaint,
+    /// foreground-over-frosted-glass update, and node removal with caches ON
+    /// (`no_cache = false`) vs OFF (`MTK_NO_CACHE=1`), comparing every pixel.
+    #[test]
+    fn test_reference_scene_cached_matches_uncached_across_mutations() {
+        use crate::style::{Overflow, TextStyle};
+
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let (w, h) = (240u32, 180u32);
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+        struct SceneHandles {
+            ctx: Context,
+            scroll_box: Node,
+            blurred_a: Node,
+            blurred_b: Node,
+            label_node: Node,
+            canvas_node: Node,
+            fg_pill: Node,
+        }
+
+        let setup_scene = || -> SceneHandles {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(w as f32))
+                .height(Size::px(h as f32))
+                .bg_color(Color::from_rgba8(18, 20, 28, 255))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            let scroll_box = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(10.0))
+                .width(Size::px(140.0))
+                .height(Size::px(120.0))
+                .overflow(Overflow::Scroll)
+                .bg_color(Color::from_rgba8(30, 34, 48, 255))
+                .apply_to_node(&mut ctx, scroll_box);
+            root.append(&mut ctx, scroll_box);
+
+            let blurred_a = ctx.create_node();
+            Style::new()
+                .width(Size::px(110.0))
+                .height(Size::px(36.0))
+                .bg_color(Color::from_rgba8(220, 70, 90, 255))
+                .blur(3.5)
+                .apply_to_node(&mut ctx, blurred_a);
+            scroll_box.append(&mut ctx, blurred_a);
+
+            let label_node = ctx.create_node();
+            label_node.set_text_with_userdata(
+                &mut ctx,
+                "Chorus Line",
+                TextStyle {
+                    font_size: crate::style::Length::Px(14.0),
+                    color: Color::white,
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .width(Size::px(120.0))
+                .height(Size::px(24.0))
+                .apply_to_node(&mut ctx, label_node);
+            scroll_box.append(&mut ctx, label_node);
+
+            let blurred_b = ctx.create_node();
+            Style::new()
+                .width(Size::px(110.0))
+                .height(Size::px(44.0))
+                .bg_color(Color::from_rgba8(60, 150, 240, 255))
+                .blur(5.0)
+                .apply_to_node(&mut ctx, blurred_b);
+            scroll_box.append(&mut ctx, blurred_b);
+
+            let canvas_view = pixel_canvas::<_, (), ()>(|buf: &mut PixelBuffer| {
+                buf.fill(0xFF40_C080);
+            })
+            .style(
+                Style::new()
+                    .position(PositionStrategy::absolute().left(160.0).top(14.0))
+                    .width(Size::px(64.0))
+                    .height(Size::px(48.0)),
+            );
+            let canvas_el = canvas_view.build(&mut ctx);
+            let canvas_node = canvas_view.get_node(&canvas_el);
+            root.append(&mut ctx, canvas_node);
+
+            // Frosted-glass bar over the bottom half
+            let glass = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(8.0).top(100.0))
+                .width(Size::px(220.0))
+                .height(Size::px(68.0))
+                .bg_color(Color::from_rgba8(255, 255, 255, 35))
+                .backdrop_blur(0.8)
+                .apply_to_node(&mut ctx, glass);
+            root.append(&mut ctx, glass);
+
+            // Foreground pill above the frosted glass
+            let fg_pill = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(120.0))
+                .width(Size::px(50.0))
+                .height(Size::px(22.0))
+                .bg_color(Color::from_rgba8(250, 200, 60, 255))
+                .apply_to_node(&mut ctx, fg_pill);
+            root.append(&mut ctx, fg_pill);
+
+            SceneHandles {
+                ctx,
+                scroll_box,
+                blurred_a,
+                blurred_b,
+                label_node,
+                canvas_node,
+                fg_pill,
+            }
+        };
+
+        let mut s_cached = setup_scene();
+        let mut s_uncached = setup_scene();
+
+        type Mutator = Box<dyn Fn(&mut SceneHandles)>;
+        let steps: Vec<(&str, Mutator)> = vec![
+            ("initial", Box::new(|_| {})),
+            (
+                "foreground move over frosted glass",
+                Box::new(|s| {
+                    s.fg_pill.update_effects(&mut s.ctx, |e| {
+                        e.transform.translate = [
+                            crate::style::Length::Px(40.0),
+                            crate::style::Length::Px(0.0),
+                        ];
+                    });
+                }),
+            ),
+            (
+                "fade blurred group",
+                Box::new(|s| {
+                    s.blurred_a.update_effects(&mut s.ctx, |e| {
+                        e.opacity = 0.45;
+                    });
+                }),
+            ),
+            (
+                "change blur radius",
+                Box::new(|s| {
+                    s.blurred_b.update_effects(&mut s.ctx, |e| {
+                        e.blur = 2.0;
+                    });
+                    let ink = s.blurred_b.get_effects(&s.ctx).unwrap();
+                    s.blurred_b.set_effects(&mut s.ctx, ink);
+                }),
+            ),
+            (
+                "text edit",
+                Box::new(|s| {
+                    s.label_node.set_text_with_userdata(
+                        &mut s.ctx,
+                        "Next Verse!",
+                        TextStyle {
+                            font_size: crate::style::Length::Px(15.0),
+                            color: Color::from_rgba8(140, 230, 255, 255),
+                            ..Default::default()
+                        },
+                    );
+                }),
+            ),
+            (
+                "scroll container",
+                Box::new(|s| {
+                    s.scroll_box.update_constraints(&mut s.ctx, |c| {
+                        c.scroll.y = 18.0;
+                    });
+                }),
+            ),
+            (
+                "resize node",
+                Box::new(|s| {
+                    s.blurred_a.update_constraints(&mut s.ctx, |c| {
+                        c.width = Size::px(90.0);
+                    });
+                }),
+            ),
+            (
+                "canvas repaint",
+                Box::new(|s| {
+                    let mut canvases = s.ctx.canvases.borrow_mut();
+                    let cd = canvases.get_mut(&s.canvas_node).unwrap();
+                    cd.painter = crate::ui::widgets::CanvasPainterKind::Pixel(Box::new(
+                        |buf: &mut PixelBuffer| {
+                            buf.fill(0xFFE0_5090);
+                        },
+                    ));
+                    cd.dirty = true;
+                }),
+            ),
+            (
+                "remove blurred node",
+                Box::new(|s| {
+                    s.blurred_a.remove(&mut s.ctx);
+                    s.ctx.destroy_node(s.blurred_a);
+                }),
+            ),
+        ];
+
+        for (name, mutate) in &steps {
+            mutate(&mut s_cached);
+            mutate(&mut s_uncached);
+
+            let (px_c, stats_c) = pipe_cached.render(&mut s_cached.ctx);
+            let (px_u, _stats_u) = pipe_uncached.render(&mut s_uncached.ctx);
+            assert_eq!(
+                px_c, px_u,
+                "cached vs MTK_NO_CACHE pixel mismatch at step `{name}`"
+            );
+
+            if *name == "foreground move over frosted glass" {
+                // Canvas skipped (0), 0 blur groups redrawn, 2 cached, backdrop cached (true)!
+                assert_eq!(
+                    stats_c,
+                    (0, 0, 2, true),
+                    "expected full cache hit on `{name}`"
+                );
+            }
+        }
+
+        // Measure 20 foreground-animation frames: cached vs MTK_NO_CACHE=1.
+        let mut t_cached = std::time::Duration::ZERO;
+        let mut t_uncached = std::time::Duration::ZERO;
+        for f in 0..20 {
+            let dx = (f as f32) * 3.0;
+            for s in [&mut s_cached, &mut s_uncached] {
+                s.fg_pill.update_effects(&mut s.ctx, |e| {
+                    e.transform.translate =
+                        [crate::style::Length::Px(dx), crate::style::Length::Px(0.0)];
+                });
+            }
+            let t0 = std::time::Instant::now();
+            let (px_c, _) = pipe_cached.render(&mut s_cached.ctx);
+            t_cached += t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            let (px_u, _) = pipe_uncached.render(&mut s_uncached.ctx);
+            t_uncached += t1.elapsed();
+            assert_eq!(px_c, px_u);
+        }
+        eprintln!(
+            "[bench reference 20 frames] MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+            t_uncached.as_secs_f64() * 1000.0 / 20.0,
+            t_cached.as_secs_f64() * 1000.0 / 20.0,
+        );
     }
 }

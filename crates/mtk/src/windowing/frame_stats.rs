@@ -432,5 +432,12 @@ impl GpuTimer {
 }
 
 pub(crate) fn stats_enabled() -> bool {
-    std::env::var("MTK_FRAME_STATS").is_ok_and(|v| v != "0")
+    std::env::var("MTK_FRAME_STATS").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+/// Turns off renderer caches (`MTK_NO_CACHE=1`): blur groups, frosted-glass
+/// backdrop, canvases, text glyph instances and retained batches redraw fresh
+/// on every frame.
+pub(crate) fn no_cache_enabled() -> bool {
+    std::env::var("MTK_NO_CACHE").is_ok_and(|v| v != "0" && !v.is_empty())
 }

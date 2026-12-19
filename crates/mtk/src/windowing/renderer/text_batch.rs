@@ -115,6 +115,7 @@ impl TextBatch {
         atlas: &mut Atlas,
         text_bind_group_layout: &wgpu::BindGroupLayout,
         context: &crate::Context,
+        no_cache: bool,
     ) -> (HashMap<usize, RenderTextData>, Option<[f32; 4]>) {
         let mut text_instances = std::mem::take(&mut self.scratch_instances);
         text_instances.clear();
@@ -122,7 +123,7 @@ impl TextBatch {
         let mut focused_caret = None;
         let scale_factor = context.scale_factor.max(0.1);
         self.frame += 1;
-        if self.atlas_generation != atlas.generation {
+        if no_cache || self.atlas_generation != atlas.generation {
             self.node_glyphs.clear();
             self.atlas_generation = atlas.generation;
         }
@@ -771,7 +772,7 @@ mod tests {
             w: 400.0,
             h: 300.0,
         });
-        batch.prepare(&gpu.0, &gpu.1, atlas, &gpu.2, ctx);
+        batch.prepare(&gpu.0, &gpu.1, atlas, &gpu.2, ctx, false);
         batch
             .scratch_instances
             .iter()

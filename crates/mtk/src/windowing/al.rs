@@ -251,7 +251,7 @@ impl Default for WindowAttributes {
             min_size: None,
             max_size: None,
 
-            transparent: true,
+            transparent: false,
             blur: false,
             decorations: false,
 
@@ -2429,6 +2429,21 @@ mod tests {
             ),
             (700, 600)
         );
+    }
+
+    #[test]
+    fn test_window_attributes_default_is_opaque_and_csd_enables_transparency() {
+        let def = WindowAttributes::default();
+        assert!(!def.transparent);
+        assert!(!def.decorations);
+
+        let csd = WindowAttributes::new().with_csd(true);
+        assert!(csd.transparent);
+        assert!(!csd.decorations);
+
+        let ssd = csd.with_csd(false);
+        assert!(!ssd.transparent);
+        assert!(ssd.decorations);
     }
 
     /// Window sizes are logical pixels, like layout: at a scale factor of
