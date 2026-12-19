@@ -11,6 +11,7 @@
 //! native SDF rounded corners ([`corner_radius`](crate::style::Style::corner_radius)), opacity, borders,
 //! scale, and scissor clipping without requiring extra boilerplate from the painter.
 
+use std::any::Any;
 use std::cell::Cell;
 use std::marker::PhantomData;
 
@@ -293,6 +294,14 @@ pub struct PaintContext<'a> {
     /// The active Command Encoder for recording render and compute passes.
     pub encoder: &'a mut wgpu::CommandEncoder,
     /// The offscreen TextureView target corresponding to this canvas element.
+    ///
+    /// Its format is sRGB: write linear colors, the target encodes them.
+    /// The page lays the texture over what is under it with **straight**
+    /// alpha by default. A painter that writes premultiplied colors (the
+    /// usual output of `BlendState::PREMULTIPLIED_ALPHA_BLENDING`, glows
+    /// summed as light) must say so with
+    /// [`Canvas::premultiplied`], or its colors are multiplied by their
+    /// alpha a second time and wash out over light backgrounds.
     pub target: &'a wgpu::TextureView,
     /// Physical canvas width in pixels.
     pub width: u32,
@@ -328,7 +337,12 @@ impl<'a> PaintContext<'a> {
 }
 
 /// Trait implemented by GPU painters with custom WGPU render pipelines, shaders, and passes.
-pub trait WgpuPainter: 'static {
+///
+/// A canvas keeps its painter, and the GPU objects `init` made, for as long
+/// as it stays on the page. When a later view brings a painter of the same
+/// type, the canvas hands it to [`update`](WgpuPainter::update) on the live
+/// one. A painter of another type replaces it and is initialized afresh.
+pub trait WgpuPainter: Any {
     /// Called once when the painter is initialized. Create pipelines, bind groups, and static buffers here.
     fn init(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) {
         let _ = (device, queue, format);
@@ -345,7 +359,21 @@ pub trait WgpuPainter: 'static {
     }
 
     /// Records GPU draw commands targeting `ctx.target`.
+    ///
+    /// The result is taken as straight alpha unless the canvas is marked
+    /// [`premultiplied`](Canvas::premultiplied): see [`PaintContext::target`].
     fn paint(&mut self, ctx: &mut PaintContext);
+
+    /// Called on the live painter when a later view brings `new`, a painter
+    /// of the same type (built with the state of that render). Take what
+    /// should change from it (colors, a mode, a data source) and keep the
+    /// GPU objects. The default keeps `self` as it is and drops `new`.
+    fn update(&mut self, new: Self)
+    where
+        Self: Sized,
+    {
+        let _ = new;
+    }
 }
 
 impl<F> WgpuPainter for F
@@ -354,6 +382,13 @@ where
 {
     fn paint(&mut self, ctx: &mut PaintContext) {
         (self)(ctx);
+    }
+
+    /// A closure painter's captures are the view's values: the new closure
+    /// replaces the old one. State it should keep across renders belongs in
+    /// a shared capture (an `Rc`, an `Arc`).
+    fn update(&mut self, new: Self) {
+        *self = new;
     }
 }
 
@@ -377,6 +412,8 @@ pub struct CanvasData {
     pub width: u32,
     /// Last known physical height in pixels.
     pub height: u32,
+    /// Whether the painter's output is premultiplied by alpha.
+    pub premultiplied: bool,
 }
 
 /// Interaction event information passed to canvas event handlers.
@@ -401,6 +438,10 @@ pub struct CanvasEventDetails {
 /// A declarative UI element that renders custom 2D/3D graphics via an attached painter.
 pub struct Canvas<State, Msg> {
     painter_fn: Box<dyn Fn() -> CanvasPainterKind>,
+    /// Hands this view's painter to a live one of the same type; false when
+    /// the live painter is of another type.
+    update_fn: Option<Box<dyn Fn(&mut dyn WgpuPainter) -> bool>>,
+    premultiplied: bool,
     on_event_fn: Option<Box<dyn Fn(&State, Event, CanvasEventDetails) -> Option<Msg>>>,
     source_loc: Option<crate::debugger::SourceLocation>,
     _marker: PhantomData<(State, Msg)>,
@@ -427,6 +468,8 @@ where
 {
     Canvas {
         painter_fn: Box::new(move || CanvasPainterKind::Pixel(Box::new(painter.clone()))),
+        update_fn: None,
+        premultiplied: false,
         on_event_fn: None,
         source_loc: Some(crate::debugger::SourceLocation::here("PixelCanvas")),
         _marker: PhantomData,
@@ -466,8 +509,19 @@ pub fn wgpu_canvas<P, State, Msg>(painter: P) -> Canvas<State, Msg>
 where
     P: WgpuPainter + Clone,
 {
+    let for_update = painter.clone();
     Canvas {
         painter_fn: Box::new(move || CanvasPainterKind::Wgpu(Box::new(painter.clone()))),
+        update_fn: Some(Box::new(move |live: &mut dyn WgpuPainter| {
+            match (live as &mut dyn Any).downcast_mut::<P>() {
+                Some(live) => {
+                    live.update(for_update.clone());
+                    true
+                }
+                None => false,
+            }
+        })),
+        premultiplied: false,
         on_event_fn: None,
         source_loc: Some(crate::debugger::SourceLocation::here("WgpuCanvas")),
         _marker: PhantomData,
@@ -481,6 +535,16 @@ impl<State, Msg> Canvas<State, Msg> {
         F: Fn(&State, Event, CanvasEventDetails) -> Option<Msg> + 'static,
     {
         self.on_event_fn = Some(Box::new(handler));
+        self
+    }
+
+    /// Says whether the painter's output is premultiplied by alpha (color
+    /// already multiplied by its alpha). Off by default: canvases are laid
+    /// over the page with straight alpha. Turn it on for a GPU painter that
+    /// blends with `BlendState::PREMULTIPLIED_ALPHA_BLENDING`, or a pixel
+    /// buffer filled with premultiplied bytes.
+    pub fn premultiplied(mut self, premultiplied: bool) -> Self {
+        self.premultiplied = premultiplied;
         self
     }
 }
@@ -503,6 +567,7 @@ impl<State: 'static, Msg: 'static> View<State> for Canvas<State, Msg> {
                 cpu_buffer: Vec::new(),
                 width: 0,
                 height: 0,
+                premultiplied: self.premultiplied,
             },
         );
         node
@@ -511,18 +576,23 @@ impl<State: 'static, Msg: 'static> View<State> for Canvas<State, Msg> {
     fn rebuild(&self, _prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         let mut canvases = ctx.canvases.borrow_mut();
         if let Some(canvas_data) = canvases.get_mut(element) {
-            match (&mut canvas_data.painter, (self.painter_fn)()) {
-                (CanvasPainterKind::Pixel(_), new_p @ CanvasPainterKind::Pixel(_)) => {
-                    canvas_data.painter = new_p;
-                }
-                (CanvasPainterKind::Wgpu(_), CanvasPainterKind::Wgpu(_)) => {
-                    // Retain the initialized GPU pipeline, bind groups, and buffers for the active canvas
-                }
-                (_, new_p) => {
-                    canvas_data.painter = new_p;
-                    canvas_data.initialized = false;
-                }
+            canvas_data.premultiplied = self.premultiplied;
+            // A live GPU painter of the same type takes the new one's values
+            // and keeps its GPU objects.
+            if let (CanvasPainterKind::Wgpu(live), Some(update)) =
+                (&mut canvas_data.painter, &self.update_fn)
+                && update(live.as_mut())
+            {
+                return;
             }
+            let new_p = (self.painter_fn)();
+            if !matches!(
+                (&canvas_data.painter, &new_p),
+                (CanvasPainterKind::Pixel(_), CanvasPainterKind::Pixel(_))
+            ) {
+                canvas_data.initialized = false;
+            }
+            canvas_data.painter = new_p;
         }
     }
 
@@ -681,5 +751,101 @@ mod tests {
 
         canvas_widget.teardown(&mut ctx, &mut { element });
         assert!(!ctx.canvases.borrow().contains_key(&element));
+    }
+
+    /// A GPU painter that records its tint, and stands for its GPU objects
+    /// with the number of the build that made them.
+    #[derive(Clone)]
+    struct Tint {
+        color: u32,
+        gpu: u32,
+    }
+
+    impl WgpuPainter for Tint {
+        fn paint(&mut self, _ctx: &mut PaintContext) {}
+
+        fn update(&mut self, new: Self) {
+            self.color = new.color;
+        }
+    }
+
+    #[derive(Clone)]
+    struct Other;
+
+    impl WgpuPainter for Other {
+        fn paint(&mut self, _ctx: &mut PaintContext) {}
+    }
+
+    fn live_tint(ctx: &Context, node: Node) -> Option<(u32, u32)> {
+        let canvases = ctx.canvases.borrow();
+        let CanvasPainterKind::Wgpu(p) = &canvases.get(&node)?.painter else {
+            return None;
+        };
+        let p: &dyn Any = p.as_ref();
+        p.downcast_ref::<Tint>().map(|t| (t.color, t.gpu))
+    }
+
+    /// A later view's painter reaches the live one through `update`, which
+    /// keeps its GPU objects; a painter of another type replaces it and is
+    /// initialized again. The premultiplied flag follows the view.
+    #[test]
+    fn test_wgpu_canvas_rebuild_updates_its_painter() {
+        let mut ctx = Context::new();
+        let first = wgpu_canvas::<_, (), ()>(Tint { color: 1, gpu: 1 });
+        let mut node = first.build(&mut ctx);
+        ctx.canvases
+            .borrow_mut()
+            .get_mut(&node)
+            .unwrap()
+            .initialized = true;
+        assert!(!ctx.canvases.borrow()[&node].premultiplied);
+
+        let second = wgpu_canvas::<_, (), ()>(Tint { color: 2, gpu: 2 }).premultiplied(true);
+        second.rebuild(&first, &mut ctx, &mut node);
+        assert_eq!(live_tint(&ctx, node), Some((2, 1)));
+        assert!(ctx.canvases.borrow()[&node].initialized);
+        assert!(ctx.canvases.borrow()[&node].premultiplied);
+
+        let third = wgpu_canvas::<_, (), ()>(Other);
+        third.rebuild(&second, &mut ctx, &mut node);
+        assert_eq!(live_tint(&ctx, node), None);
+        assert!(!ctx.canvases.borrow()[&node].initialized);
+        assert!(!ctx.canvases.borrow()[&node].premultiplied);
+
+        third.teardown(&mut ctx, &mut node);
+    }
+
+    /// A closure painter is replaced: its captures are the view's values.
+    /// Replacing drops the live closure's captures (build 1), where keeping
+    /// it would drop the new one's (build 2).
+    #[test]
+    fn test_wgpu_canvas_closure_painter_is_replaced() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone)]
+        struct Guard(Rc<RefCell<Vec<u32>>>, u32);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(self.1);
+            }
+        }
+
+        let dropped = Rc::new(RefCell::new(Vec::new()));
+        let painter = |build: u32| {
+            let guard = Guard(dropped.clone(), build);
+            move |_: &mut PaintContext| {
+                let _ = &guard;
+            }
+        };
+        let mut ctx = Context::new();
+        let first = wgpu_canvas::<_, (), ()>(painter(1));
+        let mut node = first.build(&mut ctx);
+        let second = wgpu_canvas::<_, (), ()>(painter(2));
+        dropped.borrow_mut().clear();
+        second.rebuild(&first, &mut ctx, &mut node);
+        assert_eq!(*dropped.borrow(), [1]);
+
+        second.teardown(&mut ctx, &mut node);
     }
 }

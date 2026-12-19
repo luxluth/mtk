@@ -12,8 +12,11 @@ pub struct ImmediateData {
     pub quad_size: [f32; 2],
     pub alpha: f32,
     /// 1 when the texture holds premultiplied colors (an SVG raster from
-    /// resvg): the shader divides them back out before blending. 0 for
-    /// straight alpha (images, canvases).
+    /// resvg, a premultiplied pixel canvas): the shader divides them back
+    /// out before blending. 2 when they were premultiplied in linear light
+    /// and then sRGB-encoded (a premultiplied GPU canvas): the shader
+    /// decodes, divides, and encodes again. 0 for straight alpha (images,
+    /// canvases by default).
     pub premultiplied: f32,
     pub border_radii: [f32; 4], // tl, tr, br, bl
     pub border_color: [f32; 4],
@@ -603,6 +606,84 @@ mod tests {
         assert_eq!((r, r, 255), (g, b, a));
     }
 
+    /// Draws a 4×4 texture filled with `texel` through the texture pipeline,
+    /// over transparent black, and reads back one pixel. `None` without a GPU.
+    fn draw_texel(texel: [u8; 4], premultiplied: f32) -> Option<[u8; 4]> {
+        render_rgba(4, 4, |device, queue, pipelines, pass| {
+            let size = wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            queue.write_texture(
+                texture.as_image_copy(),
+                &texel.repeat(16),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * 4),
+                    rows_per_image: Some(4),
+                },
+                size,
+            );
+            let view = texture.create_view(&Default::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipelines.texture_bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&pipelines.texture_sampler),
+                    },
+                ],
+            });
+            let immediate = ImmediateData {
+                color: [1.0; 4],
+                pos: [0.0, 0.0],
+                screen_size: [4.0, 4.0],
+                quad_size: [4.0, 4.0],
+                alpha: 1.0,
+                premultiplied,
+                border_radii: [0.0; 4],
+                border_color: [0.0; 4],
+                shadow_color: [0.0; 4],
+                border_widths: [0.0; 4],
+                shadow_offset: [0.0; 2],
+                shadow_blur: 0.0,
+                shadow_spread: 0.0,
+                shadow_inset: 0.0,
+                vibrancy: 0.0,
+                vibrancy_darkness: 0.0,
+                passes: 0.0,
+                image_rect: [0.0; 4],
+                transform: [1.0, 0.0, 0.0, 1.0],
+                translate: [0.0; 2],
+                _pad1: [0.0; 2],
+                clip_rect: [0.0; 4],
+                clip_radii: [0.0; 4],
+            };
+            pass.set_pipeline(&pipelines.texture);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+            pass.draw(0..6, 0..1);
+        })
+        .map(|p| p[4 + 1])
+    }
+
     /// An SVG raster is premultiplied (resvg): its anti-aliased edges keep
     /// their coverage. A white pixel at half coverage, stored as
     /// (128, 128, 128, 128), comes out at 128 over transparent black, not
@@ -610,90 +691,46 @@ mod tests {
     /// up. The same texel read as straight alpha (an image) stays as before.
     #[test]
     fn test_premultiplied_textures_keep_their_coverage() {
-        let draw_texel = |premultiplied: f32| {
-            render_rgba(4, 4, |device, queue, pipelines, pass| {
-                let size = wgpu::Extent3d {
-                    width: 4,
-                    height: 4,
-                    depth_or_array_layers: 1,
-                };
-                let texture = device.create_texture(&wgpu::TextureDescriptor {
-                    label: None,
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                });
-                queue.write_texture(
-                    texture.as_image_copy(),
-                    &[128u8; 4 * 16],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * 4),
-                        rows_per_image: Some(4),
-                    },
-                    size,
-                );
-                let view = texture.create_view(&Default::default());
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: None,
-                    layout: &pipelines.texture_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&pipelines.texture_sampler),
-                        },
-                    ],
-                });
-                let immediate = ImmediateData {
-                    color: [1.0; 4],
-                    pos: [0.0, 0.0],
-                    screen_size: [4.0, 4.0],
-                    quad_size: [4.0, 4.0],
-                    alpha: 1.0,
-                    premultiplied,
-                    border_radii: [0.0; 4],
-                    border_color: [0.0; 4],
-                    shadow_color: [0.0; 4],
-                    border_widths: [0.0; 4],
-                    shadow_offset: [0.0; 2],
-                    shadow_blur: 0.0,
-                    shadow_spread: 0.0,
-                    shadow_inset: 0.0,
-                    vibrancy: 0.0,
-                    vibrancy_darkness: 0.0,
-                    passes: 0.0,
-                    image_rect: [0.0; 4],
-                    transform: [1.0, 0.0, 0.0, 1.0],
-                    translate: [0.0; 2],
-                    _pad1: [0.0; 2],
-                    clip_rect: [0.0; 4],
-                    clip_radii: [0.0; 4],
-                };
-                pass.set_pipeline(&pipelines.texture);
-                pass.set_bind_group(0, &bind_group, &[]);
-                pass.set_immediates(0, bytemuck::bytes_of(&immediate));
-                pass.draw(0..6, 0..1);
-            })
-            .map(|p| p[4 + 1])
-        };
-        let Some(svg) = draw_texel(1.0) else {
+        let Some(svg) = draw_texel([128; 4], 1.0) else {
             eprintln!("no GPU adapter: skipped");
             return;
         };
-        let image = draw_texel(0.0).unwrap();
+        let image = draw_texel([128; 4], 0.0).unwrap();
         assert!(
             (127..=129).contains(&svg[0]),
             "premultiplied texel: {svg:?}"
         );
         assert!((63..=65).contains(&image[0]), "straight texel: {image:?}");
+    }
+
+    /// A GPU canvas marked premultiplied: its painter blended premultiplied
+    /// linear colors into an sRGB target, so a texel holds the encoding of
+    /// (linear color × alpha). Linear 0.2 at half alpha is stored as
+    /// encode(0.1) = 89. Decoded, divided and encoded again it is
+    /// encode(0.2) = 124, at half alpha 62 over transparent black. Divided
+    /// in encoded space (as SVGs are) it would be 89, and read as straight
+    /// alpha 44.
+    #[test]
+    fn test_premultiplied_gpu_canvas_divides_in_linear_light() {
+        let texel = [89, 89, 89, 128];
+        let Some(canvas) = draw_texel(texel, 2.0) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        assert!(
+            (61..=63).contains(&canvas[0]),
+            "gpu canvas texel: {canvas:?}"
+        );
+        assert_eq!(canvas[3], 128);
+        let encoded = draw_texel(texel, 1.0).unwrap();
+        assert!(
+            (88..=90).contains(&encoded[0]),
+            "encoded division: {encoded:?}"
+        );
+        let straight = draw_texel(texel, 0.0).unwrap();
+        assert!(
+            (43..=45).contains(&straight[0]),
+            "straight texel: {straight:?}"
+        );
     }
 }

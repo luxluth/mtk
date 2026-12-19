@@ -778,6 +778,8 @@ impl Renderer {
                         );
                     }
                     crate::ui::widgets::CanvasPainterKind::Wgpu(p) => {
+                        // A painter that replaced another one on a canvas
+                        // already sized: initialize it and give it the size.
                         if !canvas_data.initialized {
                             p.init(
                                 &self.device,
@@ -785,6 +787,7 @@ impl Renderer {
                                 wgpu::TextureFormat::Rgba8UnormSrgb,
                             );
                             canvas_data.initialized = true;
+                            p.resize(&self.device, &self.queue, w, h);
                         }
                         p.prepare(&self.device, &self.queue);
 
@@ -1333,6 +1336,21 @@ fn pack_clip_radii(r: [f32; 4]) -> [f32; 2] {
     ]
 }
 
+/// The texture shader's `premultiplied` mode for a canvas: 0 for straight
+/// alpha; 1 for a premultiplied pixel buffer, whose bytes are sRGB-encoded
+/// and premultiplied as they are; 2 for a premultiplied GPU painter, which
+/// premultiplied linear colors before its sRGB target encoded them.
+fn canvas_premultiplied_mode(context: &crate::Context, node: crate::Node) -> f32 {
+    use crate::ui::widgets::CanvasPainterKind;
+    match context.canvases.borrow().get(&node) {
+        Some(data) if data.premultiplied => match data.painter {
+            CanvasPainterKind::Pixel(_) => 1.0,
+            CanvasPainterKind::Wgpu(_) => 2.0,
+        },
+        _ => 0.0,
+    }
+}
+
 fn prepare_command_slice<'a, I>(
     commands: I,
     screen_width: u32,
@@ -1512,13 +1530,14 @@ fn prepare_command_slice<'a, I>(
             let (prim_offset, prim_params, prim_color) = make_shadow_data(&effects.box_shadow);
 
             if canvas_textures.contains_key(&node) {
+                let premultiplied = canvas_premultiplied_mode(context, node);
                 let immediate = ImmediateData {
                     color: [1.0, 1.0, 1.0, 1.0],
                     pos: [scaled_x, scaled_y],
                     screen_size: [screen_w_f32, screen_h_f32],
                     quad_size: [scaled_w, scaled_h],
                     alpha: effective_alpha,
-                    premultiplied: 0.0,
+                    premultiplied,
                     border_radii,
                     border_color: effects.border.color.into(),
                     shadow_color: prim_color,

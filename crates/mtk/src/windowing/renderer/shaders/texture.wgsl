@@ -4,7 +4,9 @@ struct ImmediateData {
     screen_size: vec2<f32>,
     quad_size: vec2<f32>,
     alpha: f32,
-    // 1: the texture holds premultiplied colors (SVG rasters).
+    // 0: straight alpha. 1: premultiplied colors (SVG rasters, pixel
+    // canvases). 2: colors premultiplied in linear light, then sRGB-encoded
+    // (GPU canvases drawn through an sRGB target).
     premultiplied: f32,
     border_radii: vec4<f32>, // tl, tr, br, bl
     border_color: vec4<f32>,
@@ -200,6 +202,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return color;
 }
 
+fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
+    let l = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(1.055 * pow(l, vec3<f32>(1.0 / 2.4)) - 0.055, l * 12.92, l <= vec3<f32>(0.0031308));
+}
+
 fn shade(in: VertexOutput) -> vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
@@ -220,7 +231,9 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     // texture is scaled; back to straight alpha for the rest of the shader
     // and the blend, which would otherwise apply the alpha a second time
     // and thin every anti-aliased edge.
-    if imm.premultiplied > 0.5 && sampled.a > 0.0 {
+    if imm.premultiplied > 1.5 && sampled.a > 0.0 {
+        sampled = vec4<f32>(srgb_encode(srgb_decode(sampled.rgb) / sampled.a), sampled.a);
+    } else if imm.premultiplied > 0.5 && sampled.a > 0.0 {
         sampled = vec4<f32>(sampled.rgb / sampled.a, sampled.a);
     }
     let inside = all(raw_uv >= vec2<f32>(0.0)) && all(raw_uv <= vec2<f32>(1.0));
