@@ -65,6 +65,12 @@ pub(crate) struct FrameStats {
     worst_work: Duration,
     worst_gap: Duration,
     worst_gpu: Duration,
+    /// GPU time summed over the frames that reported one, and their count.
+    gpu_total: Duration,
+    gpu_frames: u32,
+    /// Blurred content groups blurred again and reused from cache.
+    blur_groups: u32,
+    blur_groups_cached: u32,
     /// Input and message handling since the previous frame.
     events_time: Duration,
     events: u32,
@@ -82,6 +88,10 @@ impl FrameStats {
             worst_work: Duration::ZERO,
             worst_gap: Duration::ZERO,
             worst_gpu: Duration::ZERO,
+            gpu_total: Duration::ZERO,
+            gpu_frames: 0,
+            blur_groups: 0,
+            blur_groups_cached: 0,
             events_time: Duration::ZERO,
             events: 0,
         }
@@ -127,7 +137,11 @@ impl FrameStats {
         }
         if let Some(gpu) = render.gpu {
             self.worst_gpu = self.worst_gpu.max(gpu);
+            self.gpu_total += gpu;
+            self.gpu_frames += 1;
         }
+        self.blur_groups += render.blur_groups;
+        self.blur_groups_cached += render.blur_groups_cached;
         let (events_time, events) = (self.events_time, self.events);
         self.events_time = Duration::ZERO;
         self.events = 0;
@@ -181,13 +195,16 @@ impl FrameStats {
         let elapsed = now - self.window_start;
         if elapsed >= Duration::from_secs(1) {
             eprintln!(
-                "[mtk frames] {:.1}s: {} frames, avg work {}, worst work {}, worst gap {}, worst gpu {}, {} reported",
+                "[mtk frames] {:.1}s: {} frames, avg work {}, worst work {}, worst gap {}, avg gpu {}, worst gpu {}, blurs {}+{} cached, {} reported",
                 elapsed.as_secs_f32(),
                 self.frames,
                 ms(self.work_total / self.frames.max(1)),
                 ms(self.worst_work),
                 ms(self.worst_gap),
+                ms(self.gpu_total / self.gpu_frames.max(1)),
                 ms(self.worst_gpu),
+                self.blur_groups,
+                self.blur_groups_cached,
                 self.reported,
             );
             self.window_start = now;
@@ -197,6 +214,10 @@ impl FrameStats {
             self.worst_work = Duration::ZERO;
             self.worst_gap = Duration::ZERO;
             self.worst_gpu = Duration::ZERO;
+            self.gpu_total = Duration::ZERO;
+            self.gpu_frames = 0;
+            self.blur_groups = 0;
+            self.blur_groups_cached = 0;
         }
     }
 }
