@@ -85,8 +85,8 @@ impl Atlas {
             size,
             glyphs: foldhash::HashMap::default(),
             rasterized: 0,
-            next_x: 2,
-            next_y: 2,
+            next_x: 1,
+            next_y: 1,
             row_height: 0,
             generation: 0,
             overflowed: false,
@@ -96,8 +96,8 @@ impl Atlas {
     /// Evicts all cached glyphs so the atlas can be repopulated for the current frame.
     pub fn clear(&mut self) {
         self.glyphs.clear();
-        self.next_x = 2;
-        self.next_y = 2;
+        self.next_x = 1;
+        self.next_y = 1;
         self.row_height = 0;
         self.overflowed = false;
         self.generation += 1;
@@ -173,39 +173,57 @@ impl Atlas {
             }
         };
 
-        if self.next_x + width + 2 > self.size {
-            self.next_x = 2;
-            self.next_y += self.row_height + 2;
+        // The glyph is uploaded inside a transparent one-texel ring. Linear
+        // sampling at a quad's edge (and under any scale) reads half a texel
+        // past the bitmap: that texel must be clear, and after `clear()` the
+        // texture still holds the glyphs that were there before.
+        let slot_w = width + 2;
+        let slot_h = height + 2;
+
+        if self.next_x + slot_w + 1 > self.size {
+            self.next_x = 1;
+            self.next_y += self.row_height + 1;
             self.row_height = 0;
         }
 
-        if self.next_y + height + 2 > self.size {
+        if self.next_y + slot_h + 1 > self.size {
             self.overflowed = true;
             return None; // Out of atlas memory
         }
 
-        let x = self.next_x;
-        let y = self.next_y;
+        let x = self.next_x + 1;
+        let y = self.next_y + 1;
 
-        self.next_x += width + 2;
-        self.row_height = self.row_height.max(height);
+        self.next_x += slot_w + 1;
+        self.row_height = self.row_height.max(slot_h);
+
+        let row = (slot_w * 4) as usize;
+        let mut padded = vec![0u8; row * slot_h as usize];
+        for (r, src) in data.chunks_exact((width * 4) as usize).enumerate() {
+            let at = (r + 1) * row + 4;
+            padded[at..at + src.len()].copy_from_slice(src);
+        }
 
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
                 mip_level: 0,
-                origin: wgpu::Origin3d { x, y, z: 0 },
+                origin: wgpu::Origin3d {
+                    x: x - 1,
+                    y: y - 1,
+                    z: 0,
+                },
                 aspect: wgpu::TextureAspect::All,
             },
-            &data,
+            &padded,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
+                bytes_per_row: Some(slot_w * 4),
+                rows_per_image: Some(slot_h),
             },
             Extent3d {
-                width,
-                height,
+                width: slot_w,
+                height: slot_h,
                 depth_or_array_layers: 1,
             },
         );
