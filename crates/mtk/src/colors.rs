@@ -1193,19 +1193,19 @@ pub mod macros {
 /// A color stop along a linear or radial gradient ramp.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorStop {
-    /// Normalized position along the gradient line from 0.0 to 1.0.
+    /// Position along the gradient line: 0.0 at its start, 1.0 at its end.
+    /// As in CSS, a stop may lie outside that range: the gradient goes on
+    /// past the box, which shows only its `0.0..=1.0` part.
     pub position: f32,
     /// Color at this stop position.
     pub color: Color,
 }
 
 impl ColorStop {
-    /// Creates a new color stop at `position` (clamped between 0.0 and 1.0).
+    /// Creates a color stop at `position`, which may lie outside `0.0..=1.0`
+    /// (a feather that starts before the box and sweeps out past it).
     pub fn new(position: f32, color: Color) -> Self {
-        Self {
-            position: position.clamp(0.0, 1.0),
-            color,
-        }
+        Self { position, color }
     }
 }
 
@@ -1482,6 +1482,23 @@ mod tests {
         let navy = Color::Hex(0x0a192fff);
         let navy_text = navy.get_tinted_contrast_text(4.5, 0.12);
         assert!(navy.contrast_ratio(&navy_text) >= 4.5);
+    }
+
+    /// Stops outside `0.0..=1.0` stay where they are, as in CSS: a feather
+    /// half past the left edge shows its middle there.
+    #[test]
+    fn test_color_stops_outside_the_box() {
+        let g = LinearGradient::new(
+            90.0,
+            [
+                ColorStop::new(-0.5, Color::from_rgba8(0, 0, 0, 255)),
+                ColorStop::new(0.5, Color::from_rgba8(255, 255, 255, 255)),
+            ],
+        );
+        assert_eq!(g.stops[0].position, -0.5);
+        let mid = g.sample_at(0.0);
+        assert!((mid.r - 0.5).abs() < 0.02, "{mid:?}");
+        assert_eq!(g.sample_at(0.5), Color::from_rgba8(255, 255, 255, 255));
     }
 
     #[test]
