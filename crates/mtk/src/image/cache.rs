@@ -698,3 +698,45 @@ pub fn downscale_rgba8(
 
     (dst_w, dst_h, dst)
 }
+
+/// A named pipe standing in for an image file: reading it blocks until the
+/// helper is dropped, so a background decode of it stays in flight and a test
+/// can observe and cancel it without racing the workers.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct StalledImagePath {
+    path: PathBuf,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl StalledImagePath {
+    pub(crate) fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("mtk-stalled-{}-{name}.png", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {path:?} failed");
+        Self { path }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for StalledImagePath {
+    fn drop(&mut self) {
+        // On Linux a read+write open of a FIFO never blocks. Holding a write end
+        // while unlinking lets any worker blocked opening it through; once the
+        // write end closes, its read sees EOF, and later opens find no file.
+        let writer = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path);
+        let _ = std::fs::remove_file(&self.path);
+        drop(writer);
+    }
+}

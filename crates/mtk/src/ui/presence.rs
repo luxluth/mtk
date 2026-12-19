@@ -555,7 +555,8 @@ mod tests {
         assert!(View::<()>::get_node(&p_hidden, &el).is_valid());
 
         let out_node = el.outgoing.as_ref().unwrap().0;
-        let eff = out_node.get_effects(&ctx).unwrap();
+        // A fade-out at progress 0 is the default look, which needs no effects entry.
+        let eff = out_node.get_effects(&ctx).unwrap_or_default();
         assert_eq!(eff.opacity, 1.0);
 
         // Advance past duration

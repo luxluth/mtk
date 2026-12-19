@@ -852,9 +852,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn test_image_cache_cancellation() {
         let cache = ImageCache::new();
-        let path = std::path::PathBuf::from("/virtual/cancelling_test.png");
+        // The decode blocks on the pipe, so the load is still pending when checked.
+        let stalled = cache::StalledImagePath::new("cancelling_test");
+        let path = stalled.path().to_path_buf();
 
         let key = CacheKey {
             path: path.clone(),

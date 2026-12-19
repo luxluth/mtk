@@ -362,9 +362,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn test_async_image_teardown_cancels_load() {
         let mut ctx = Context::new();
-        let path = std::path::PathBuf::from("/virtual/cancel_on_teardown.png");
+        // The decode blocks on the pipe, so the load is still pending when checked.
+        let stalled = crate::image::cache::StalledImagePath::new("cancel_on_teardown");
+        let path = stalled.path().to_path_buf();
 
         let widget: AsyncImage<()> = async_image(path.clone()).size(128, 128);
         let mut element = View::<()>::build(&widget, &mut ctx);
