@@ -469,6 +469,7 @@ impl Target {
     }
 
     /// A target of at least `w` × `h`, this one if it is large enough.
+    /// Returns `true` when the texture had to be allocated or grown.
     #[allow(clippy::too_many_arguments)]
     fn ensure(
         current: &mut Option<Self>,
@@ -480,7 +481,7 @@ impl Target {
         h: u32,
         exact: bool,
         label: &str,
-    ) {
+    ) -> bool {
         let fits = current.as_ref().is_some_and(|t| {
             if exact {
                 t.width == w && t.height == h
@@ -489,7 +490,7 @@ impl Target {
             }
         });
         if fits {
-            return;
+            return false;
         }
         // Rounded up, so a group that grows a little keeps its textures.
         let (w, h) = if exact {
@@ -511,12 +512,17 @@ impl Target {
             h.max(1),
             label,
         ));
+        true
     }
 }
 
 /// The textures of one group: after the blur along x, and the result.
 /// Both exist once the slot is prepared.
 pub(crate) struct Slot {
+    /// Blurred root node currently owning this slot's cached `out` texture.
+    pub owner: Option<Node>,
+    /// Hash of the last blurred frame stored in `out`; `None` when dirty.
+    pub signature: Option<u64>,
     tmp: Option<Target>,
     out: Option<Target>,
 }
@@ -537,8 +543,10 @@ pub(crate) struct ContentBlur {
     format: wgpu::TextureFormat,
     /// Window-sized: each group is drawn here before it is blurred.
     scratch: Option<Target>,
-    /// One per group of the frame, reused across frames.
+    /// Pool of reusable blur targets keyed by group root node across frames.
     pub slots: Vec<Slot>,
+    /// Maps each group index `g` in the current `BlurPlan` to its index in `slots`.
+    pub group_slots: Vec<usize>,
 }
 
 impl ContentBlur {
@@ -583,11 +591,18 @@ impl ContentBlur {
             format,
             scratch: None,
             slots: Vec::new(),
+            group_slots: Vec::new(),
         }
     }
 
-    /// Makes the scratch texture window-sized and gives each group a slot
-    /// large enough for it.
+    /// Returns `(slot_index, &Slot)` assigned to group `g` in the prepared plan.
+    pub fn group_slot(&self, g: usize) -> Option<(usize, &Slot)> {
+        let &slot_idx = self.group_slots.get(g)?;
+        Some((slot_idx, self.slots.get(slot_idx)?))
+    }
+
+    /// Makes the scratch texture window-sized and assigns each group a persistent
+    /// slot keyed by `group.root`, preserving cached `out` textures for clean groups.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -608,33 +623,71 @@ impl ContentBlur {
             true,
             "Content Blur Scratch",
         );
-        while self.slots.len() < groups.len() {
-            self.slots.push(Slot {
-                tmp: None,
-                out: None,
-            });
-        }
-        let format = self.format;
-        for (slot, group) in self.slots.iter_mut().zip(groups) {
-            for (t, (w, h), label) in [
-                (&mut slot.tmp, group.tmp_size(), "Content Blur Tmp"),
-                (&mut slot.out, group.out_size(), "Content Blur Out"),
-            ] {
-                Target::ensure(
-                    t,
-                    device,
-                    texture_layout,
-                    sampler,
-                    format,
-                    w.max(1),
-                    h.max(1),
-                    false,
-                    label,
-                );
+
+        // Release slots whose blurred root node is no longer in this frame's plan.
+        for slot in &mut self.slots {
+            if let Some(owner) = slot.owner
+                && !groups.iter().any(|g| g.root == owner)
+            {
+                slot.owner = None;
+                slot.signature = None;
             }
         }
-        // Slots past this frame's groups are kept for the next ones: a page
-        // of blurred lines keeps about as many from frame to frame.
+
+        self.group_slots.clear();
+        self.group_slots.reserve(groups.len());
+        let format = self.format;
+
+        for group in groups {
+            let slot_idx =
+                if let Some(idx) = self.slots.iter().position(|s| s.owner == Some(group.root)) {
+                    idx
+                } else if let Some(idx) = self.slots.iter().position(|s| s.owner.is_none()) {
+                    self.slots[idx].owner = Some(group.root);
+                    self.slots[idx].signature = None;
+                    idx
+                } else {
+                    let idx = self.slots.len();
+                    self.slots.push(Slot {
+                        owner: Some(group.root),
+                        signature: None,
+                        tmp: None,
+                        out: None,
+                    });
+                    idx
+                };
+
+            let slot = &mut self.slots[slot_idx];
+            let (tmp_w, tmp_h) = group.tmp_size();
+            Target::ensure(
+                &mut slot.tmp,
+                device,
+                texture_layout,
+                sampler,
+                format,
+                tmp_w.max(1),
+                tmp_h.max(1),
+                false,
+                "Content Blur Tmp",
+            );
+            let (out_w, out_h) = group.out_size();
+            let out_reallocated = Target::ensure(
+                &mut slot.out,
+                device,
+                texture_layout,
+                sampler,
+                format,
+                out_w.max(1),
+                out_h.max(1),
+                false,
+                "Content Blur Out",
+            );
+            if out_reallocated {
+                slot.signature = None;
+            }
+
+            self.group_slots.push(slot_idx);
+        }
     }
 
     /// The scratch texture, for the pass that draws a group.
@@ -642,17 +695,17 @@ impl ContentBlur {
         &self.scratch.as_ref().expect("prepared").view
     }
 
-    /// Blurs what was drawn into the scratch texture for group `g` into its
-    /// slot's `out` texture.
+    /// Blurs what was drawn into the scratch texture for `group` into
+    /// `slots[slot_idx].out`.
     pub fn blur(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        g: usize,
+        slot_idx: usize,
         group: &GroupPlan,
         mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
     ) {
         let scratch = self.scratch.as_ref().expect("prepared");
-        let slot = &self.slots[g];
+        let slot = &self.slots[slot_idx];
         let (tmp, out) = (slot.tmp(), slot.out());
         let [x, y, _, _] = group.bounds;
         let k = group.downscale as f32;

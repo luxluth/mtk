@@ -1702,6 +1702,7 @@ where
         let renderer = pollster::block_on(Renderer::new(
             event_loop.owned_display_handle(),
             window.clone(),
+            self.attr.transparent,
         ));
         self.renderer = Some(renderer);
 
@@ -2303,6 +2304,7 @@ where
                     let focused_caret = renderer.render(&self.context);
                     render_time = t_render.elapsed();
                     render_timings = renderer.timings;
+                    self.context.dirty_effects.clear();
                     if let Some(window) = &self.window
                         && let Some(caret) = focused_caret
                     {

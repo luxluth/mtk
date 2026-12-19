@@ -406,6 +406,8 @@ pub struct CanvasData {
     pub painter: CanvasPainterKind,
     /// Whether `init` has been called on the painter.
     pub initialized: bool,
+    /// Whether the canvas needs to repaint on the next render pass.
+    pub dirty: bool,
     /// CPU buffer memory cached between frames for `PixelPainter`.
     pub cpu_buffer: Vec<u32>,
     /// Last known physical width in pixels.
@@ -564,6 +566,7 @@ impl<State: 'static, Msg: 'static> View<State> for Canvas<State, Msg> {
             CanvasData {
                 painter,
                 initialized: false,
+                dirty: true,
                 cpu_buffer: Vec::new(),
                 width: 0,
                 height: 0,
@@ -577,6 +580,7 @@ impl<State: 'static, Msg: 'static> View<State> for Canvas<State, Msg> {
         let mut canvases = ctx.canvases.borrow_mut();
         if let Some(canvas_data) = canvases.get_mut(element) {
             canvas_data.premultiplied = self.premultiplied;
+            canvas_data.dirty = true;
             // A live GPU painter of the same type takes the new one's values
             // and keeps its GPU objects.
             if let (CanvasPainterKind::Wgpu(live), Some(update)) =

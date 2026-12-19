@@ -27,12 +27,21 @@ pub struct BlurPipeline {
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub linear_sampler: wgpu::Sampler,
     pub pyramid: Vec<PyramidLevel>,
+    pass0_bind_group: Option<wgpu::BindGroup>,
+    pyramid_bind_groups: Option<[wgpu::BindGroup; 4]>,
+    solid_bind_group: Option<wgpu::BindGroup>,
     pub width: u32,
     pub height: u32,
 }
 
 impl BlurPipeline {
-    pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+    pub fn new(
+        device: &wgpu::Device,
+        solid_bind_group_layout: &wgpu::BindGroupLayout,
+        texture_sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) -> Self {
         let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/blur.wgsl"));
 
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -109,20 +118,67 @@ impl BlurPipeline {
             bind_group_layout,
             linear_sampler,
             pyramid: Vec::new(),
+            pass0_bind_group: None,
+            pyramid_bind_groups: None,
+            solid_bind_group: None,
             width: 0,
             height: 0,
         };
 
-        instance.resize(device, width.max(1), height.max(1));
+        instance.resize(
+            device,
+            solid_bind_group_layout,
+            texture_sampler,
+            width.max(1),
+            height.max(1),
+        );
         instance
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        if self.width == width && self.height == height && !self.pyramid.is_empty() {
-            return;
+    fn make_pass_bind_group(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        src: &wgpu::TextureView,
+        dst: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(src),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(dst),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+            ],
+        })
+    }
+
+    /// Resizes the blur pyramid when dimensions change; returns `true` if reallocated.
+    pub fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        solid_bind_group_layout: &wgpu::BindGroupLayout,
+        texture_sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h && !self.pyramid.is_empty() {
+            return false;
         }
-        self.width = width.max(1);
-        self.height = height.max(1);
+        self.width = w;
+        self.height = h;
+        self.pass0_bind_group = None;
         for level in self.pyramid.drain(..) {
             level.texture.destroy();
         }
@@ -163,229 +219,139 @@ impl BlurPipeline {
             cur_w = (cur_w / 2).max(1);
             cur_h = (cur_h / 2).max(1);
         }
+
+        let bg1 = self.make_pass_bind_group(
+            device,
+            "Blur Pass 1 BindGroup",
+            &self.pyramid[0].view,
+            &self.pyramid[1].view,
+        );
+        let bg2 = self.make_pass_bind_group(
+            device,
+            "Blur Pass 2 BindGroup",
+            &self.pyramid[1].view,
+            &self.pyramid[2].view,
+        );
+        let bg3 = self.make_pass_bind_group(
+            device,
+            "Blur Pass 3 BindGroup",
+            &self.pyramid[2].view,
+            &self.pyramid[1].view,
+        );
+        let bg4 = self.make_pass_bind_group(
+            device,
+            "Blur Pass 4 BindGroup",
+            &self.pyramid[1].view,
+            &self.pyramid[0].view,
+        );
+        self.pyramid_bind_groups = Some([bg1, bg2, bg3, bg4]);
+
+        self.solid_bind_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Blurred Solid Bind Group"),
+            layout: solid_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&self.pyramid[0].view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(texture_sampler),
+                },
+            ],
+        }));
+
+        true
     }
 
-    pub fn execute<'a>(
-        &'a self,
+    pub fn ensure_pass0_bind_group(
+        &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        src_view: &'a wgpu::TextureView,
-        src_w: u32,
-        src_h: u32,
-    ) -> &'a wgpu::TextureView {
-        if self.pyramid.len() < 3 {
-            return src_view;
+        src_view: &wgpu::TextureView,
+        force_rebind: bool,
+    ) {
+        if (force_rebind || self.pass0_bind_group.is_none()) && !self.pyramid.is_empty() {
+            self.pass0_bind_group = Some(self.make_pass_bind_group(
+                device,
+                "Blur Pass 0 BindGroup",
+                src_view,
+                &self.pyramid[0].view,
+            ));
         }
+    }
 
-        // Pass 0: Source (full resolution) -> Level 0 (1/2)
-        {
-            let dst = &self.pyramid[0];
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blur Pass 0 BindGroup"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dst.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
+    pub fn solid_bind_group(&self) -> Option<&wgpu::BindGroup> {
+        self.solid_bind_group.as_ref()
+    }
 
+    pub fn execute(&self, encoder: &mut wgpu::CommandEncoder, src_w: u32, src_h: u32) {
+        let (Some(bg0), Some([bg1, bg2, bg3, bg4])) =
+            (&self.pass0_bind_group, &self.pyramid_bind_groups)
+        else {
+            return;
+        };
+
+        let steps = [
+            (
+                "Blur Downsample Pass 0",
+                &self.downsample_pipeline,
+                bg0,
+                (src_w, src_h),
+                (self.pyramid[0].width, self.pyramid[0].height),
+                1.0,
+            ),
+            (
+                "Blur Downsample Pass 1",
+                &self.downsample_pipeline,
+                bg1,
+                (self.pyramid[0].width, self.pyramid[0].height),
+                (self.pyramid[1].width, self.pyramid[1].height),
+                1.0,
+            ),
+            (
+                "Blur Downsample Pass 2",
+                &self.downsample_pipeline,
+                bg2,
+                (self.pyramid[1].width, self.pyramid[1].height),
+                (self.pyramid[2].width, self.pyramid[2].height),
+                2.0,
+            ),
+            (
+                "Blur Upsample Pass 3",
+                &self.upsample_pipeline,
+                bg3,
+                (self.pyramid[2].width, self.pyramid[2].height),
+                (self.pyramid[1].width, self.pyramid[1].height),
+                2.0,
+            ),
+            (
+                "Blur Upsample Pass 4",
+                &self.upsample_pipeline,
+                bg4,
+                (self.pyramid[1].width, self.pyramid[1].height),
+                (self.pyramid[0].width, self.pyramid[0].height),
+                1.0,
+            ),
+        ];
+
+        for (label, pipeline, bind_group, (sw, sh), (dw, dh), offset) in steps {
             let params = BlurParams {
-                src_size: [src_w as f32, src_h as f32],
-                dst_size: [dst.width as f32, dst.height as f32],
-                offset: 1.0,
+                src_size: [sw as f32, sh as f32],
+                dst_size: [dw as f32, dh as f32],
+                offset,
                 _pad1: 0.0,
                 _pad2: 0.0,
                 _pad3: 0.0,
             };
 
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Blur Downsample Pass 0"),
+                label: Some(label),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.downsample_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[]);
             pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
+            pass.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
         }
-
-        // Pass 1: Level 0 (1/2) -> Level 1 (1/4)
-        {
-            let src = &self.pyramid[0];
-            let dst = &self.pyramid[1];
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blur Pass 1 BindGroup"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dst.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
-
-            let params = BlurParams {
-                src_size: [src.width as f32, src.height as f32],
-                dst_size: [dst.width as f32, dst.height as f32],
-                offset: 1.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-                _pad3: 0.0,
-            };
-
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Blur Downsample Pass 1"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.downsample_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
-        }
-
-        // Pass 2: Level 1 (1/4) -> Level 2 (1/8)
-        {
-            let src = &self.pyramid[1];
-            let dst = &self.pyramid[2];
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blur Pass 2 BindGroup"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dst.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
-
-            let params = BlurParams {
-                src_size: [src.width as f32, src.height as f32],
-                dst_size: [dst.width as f32, dst.height as f32],
-                offset: 2.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-                _pad3: 0.0,
-            };
-
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Blur Downsample Pass 2"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.downsample_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
-        }
-
-        // Pass 3: Level 2 (1/8) -> Level 1 (1/4) (Upsample)
-        {
-            let src = &self.pyramid[2];
-            let dst = &self.pyramid[1];
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blur Pass 3 BindGroup"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dst.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
-
-            let params = BlurParams {
-                src_size: [src.width as f32, src.height as f32],
-                dst_size: [dst.width as f32, dst.height as f32],
-                offset: 2.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-                _pad3: 0.0,
-            };
-
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Blur Upsample Pass 3"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.upsample_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
-        }
-
-        // Pass 4: Level 1 (1/4) -> Level 0 (1/2) (Upsample)
-        {
-            let src = &self.pyramid[1];
-            let dst = &self.pyramid[0];
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Blur Pass 4 BindGroup"),
-                layout: &self.bind_group_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&src.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&dst.view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                ],
-            });
-
-            let params = BlurParams {
-                src_size: [src.width as f32, src.height as f32],
-                dst_size: [dst.width as f32, dst.height as f32],
-                offset: 1.0,
-                _pad1: 0.0,
-                _pad2: 0.0,
-                _pad3: 0.0,
-            };
-
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("Blur Upsample Pass 4"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.upsample_pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
-            pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.dispatch_workgroups(dst.width.div_ceil(8), dst.height.div_ceil(8), 1);
-        }
-
-        &self.pyramid[0].view
     }
 }

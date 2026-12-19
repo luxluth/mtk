@@ -36,6 +36,13 @@ pub(crate) struct RenderTimings {
     pub svgs_async: u32,
     /// Images uploaded to the GPU.
     pub images: u32,
+    /// Canvases painted or uploaded this frame.
+    pub canvases: u32,
+    /// Blurred content groups redrawn vs reused from cache.
+    pub blur_groups: u32,
+    pub blur_groups_cached: u32,
+    /// Whether the frosted-glass backdrop pass was reused from cache.
+    pub backdrop_cached: bool,
     /// Box quads drawn, and the area they cover in window areas (how many
     /// times the box shader runs over each pixel, on average).
     pub quads: u32,
@@ -151,7 +158,7 @@ impl FrameStats {
                 line += &format!(" {name} {}", ms(*d));
             }
             line += &format!(
-                " render {} (acquire {} text {} uploads {} encode {} submit {}) | quads {} ({:.1}x window) glyphs {} svg {}+{} async images {}",
+                " render {} (acquire {} text {} uploads {} encode {} submit {}) | quads {} ({:.1}x window) glyphs {} canvases {} blurs {}+{} cached svg {}+{} async images {}",
                 ms(render_total),
                 ms(render.acquire),
                 ms(render.text),
@@ -161,6 +168,9 @@ impl FrameStats {
                 render.quads,
                 render.quad_area,
                 render.glyphs,
+                render.canvases,
+                render.blur_groups,
+                render.blur_groups_cached,
                 render.svgs_sync,
                 render.svgs_async,
                 render.images,

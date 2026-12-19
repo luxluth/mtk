@@ -36,6 +36,7 @@ impl SceneTarget {
         }
     }
 
+    /// Resizes the scene target when dimensions change; returns `true` if reallocated.
     pub fn resize(
         &mut self,
         device: &wgpu::Device,
@@ -43,9 +44,9 @@ impl SceneTarget {
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
-    ) {
+    ) -> bool {
         if self.width == width && self.height == height {
-            return;
+            return false;
         }
 
         self.width = width;
@@ -64,6 +65,7 @@ impl SceneTarget {
         old_texture.destroy();
         self.view = view;
         self.blit_bind_group = blit_bind_group;
+        true
     }
 
     fn create_resources(
