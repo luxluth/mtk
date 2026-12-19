@@ -690,7 +690,10 @@ mod tests {
             return;
         };
         let image = draw_texel(0.0).unwrap();
-        assert!((127..=129).contains(&svg[0]), "premultiplied texel: {svg:?}");
+        assert!(
+            (127..=129).contains(&svg[0]),
+            "premultiplied texel: {svg:?}"
+        );
         assert!((63..=65).contains(&image[0]), "straight texel: {image:?}");
     }
 }

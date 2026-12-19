@@ -641,9 +641,9 @@ where
                         MouseActionKind::MiddleClick => {
                             *button == winit::event::MouseButton::Middle
                         }
-                        MouseActionKind::ClickAny
-                        | MouseActionKind::Up
-                        | MouseActionKind::Down => true,
+                        MouseActionKind::ClickAny | MouseActionKind::Up | MouseActionKind::Down => {
+                            true
+                        }
                     };
                     if takes_press {
                         handled = EventResult::Handled;

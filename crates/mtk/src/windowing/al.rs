@@ -2405,8 +2405,14 @@ mod tests {
         };
         let base = || WindowAttributes::default().with_size((600, 600).into());
         assert_eq!(size(base()), (600, 600));
-        assert_eq!(size(base().with_min_size(Some((970, 630).into()))), (970, 630));
-        assert_eq!(size(base().with_max_size(Some((800, 400).into()))), (600, 400));
+        assert_eq!(
+            size(base().with_min_size(Some((970, 630).into()))),
+            (970, 630)
+        );
+        assert_eq!(
+            size(base().with_max_size(Some((800, 400).into()))),
+            (600, 400)
+        );
         // The minimum wins over a smaller maximum, as compositors do.
         assert_eq!(
             size(
@@ -2425,7 +2431,10 @@ mod tests {
     fn test_window_dimensions_are_logical() {
         let size: winit::dpi::Size = WindowDimension::new(680, 440).into();
         assert_eq!(size.to_physical::<u32>(1.25), PhysicalSize::new(850, 550));
-        assert_eq!(size.to_logical::<u32>(1.25), winit::dpi::LogicalSize::new(680, 440));
+        assert_eq!(
+            size.to_logical::<u32>(1.25),
+            winit::dpi::LogicalSize::new(680, 440)
+        );
     }
 
     fn window_size<V>(_: fn() -> V) -> usize

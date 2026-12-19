@@ -210,8 +210,7 @@ mod tests {
             view.handle_event(&mut el, &(), mouse(true, Left, vec![go, bar]), &mut ctx);
         assert_eq!((res, msg), (EventResult::Handled, None));
         assert_eq!(ctx.press_claimed_by, Some(go));
-        let (_, msg) =
-            view.handle_event(&mut el, &(), mouse(false, Left, vec![go, bar]), &mut ctx);
+        let (_, msg) = view.handle_event(&mut el, &(), mouse(false, Left, vec![go, bar]), &mut ctx);
         assert_eq!(msg, Some(Msg::Go));
 
         // `.on_right_click` (a `MouseHandler`) takes its button's press too.

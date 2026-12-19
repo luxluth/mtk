@@ -702,8 +702,8 @@ impl<V> KeyframedView<V> {
 mod tests {
     use super::*;
     use crate::Edges;
-    use crate::animation::{Curve, Spring};
     use crate::FlexDirection;
+    use crate::animation::{Curve, Spring};
     use crate::ui::widgets::{column, row, text};
 
     #[test]
@@ -1460,7 +1460,10 @@ mod tests {
         assert_eq!(ctx.resolve_cursor(&[area], (20.0, 20.0)), CursorIcon::Text);
         // The vertical bar, along the right edge.
         assert_eq!(ctx.resolve_cursor(&hits, (95.0, 20.0)), CursorIcon::Default);
-        assert_eq!(ctx.resolve_cursor(&[area], (95.0, 20.0)), CursorIcon::Default);
+        assert_eq!(
+            ctx.resolve_cursor(&[area], (95.0, 20.0)),
+            CursorIcon::Default
+        );
         // The content fits the width: no horizontal bar at the bottom.
         assert_eq!(ctx.resolve_cursor(&hits, (20.0, 38.0)), CursorIcon::Pointer);
 
