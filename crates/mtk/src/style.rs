@@ -484,6 +484,7 @@ impl StyleFlags {
     pub const SCROLLBAR_VISIBLE: Self = Self(1 << 55);
     pub const MARGIN: Self = Self(1 << 56);
     pub const POINTER_EVENTS: Self = Self(1 << 57);
+    pub const OVERFLOW_CLIP_MARGIN: Self = Self(1 << 58);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -720,6 +721,10 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::OVERFLOW) {
                 self.base_constraints.overflow = other.base_constraints.overflow;
+            }
+            if other.flags.contains(StyleFlags::OVERFLOW_CLIP_MARGIN) {
+                self.base_constraints.overflow_clip_margin =
+                    other.base_constraints.overflow_clip_margin;
             }
             if other.flags.contains(StyleFlags::UNCLIPPED) {
                 self.base_constraints.unclipped = other.base_constraints.unclipped;
@@ -1329,6 +1334,16 @@ impl Style {
     pub fn overflow(mut self, overflow: Overflow) -> Self {
         self.base_constraints.overflow = overflow;
         self.flags.insert(StyleFlags::OVERFLOW);
+        self
+    }
+
+    /// Lets an `overflow: hidden` view paint its children up to `margin`
+    /// logical pixels past its padding box, like CSS `overflow-clip-margin`:
+    /// a child's shadow keeps its spread while the clip stays. Rounded clip
+    /// corners grow with the margin. Scroll containers ignore it.
+    pub fn overflow_clip_margin(mut self, margin: f32) -> Self {
+        self.base_constraints.overflow_clip_margin = margin.max(0.0);
+        self.flags.insert(StyleFlags::OVERFLOW_CLIP_MARGIN);
         self
     }
 

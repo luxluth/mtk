@@ -551,6 +551,11 @@ pub struct Constraints {
     pub margin: LengthEdges,
 
     pub overflow: Overflow,
+    /// How far past the padding box an `overflow: hidden` node still paints
+    /// its children, in logical pixels, like CSS `overflow-clip-margin`: room
+    /// for a child's shadow or lift without giving up the clip. Rounded
+    /// corners of the clip grow with it. Scroll containers ignore it.
+    pub overflow_clip_margin: f32,
     pub unclipped: bool,
     pub scroll: Vector2,
     pub scrollbar_visible: bool,
@@ -619,6 +624,7 @@ impl Constraints {
         margin: LengthEdges::ZERO,
 
         overflow: Overflow::Visible,
+        overflow_clip_margin: 0.0,
         unclipped: false,
         scroll: Vector2 { x: 0.0, y: 0.0 },
         scrollbar_visible: true,
@@ -773,6 +779,9 @@ impl Constraints {
         }
         if other.overflow != Overflow::Visible {
             self.overflow = other.overflow;
+        }
+        if other.overflow_clip_margin != 0.0 {
+            self.overflow_clip_margin = other.overflow_clip_margin;
         }
         if other.unclipped {
             self.unclipped = true;

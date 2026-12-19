@@ -1264,17 +1264,23 @@ fn rounded_clip_radii(
                 .unwrap_or_default();
             let outer = css_corner_radii([r.tl, r.tr, r.br, r.bl], comp.w, comp.h);
             let bd = comp.border;
+            // `overflow-clip-margin` grows the clip, and a round corner
+            // with it, the way a shadow's spread does.
+            let m = cons
+                .filter(|c| c.overflow == crate::style::Overflow::Hidden)
+                .map_or(0.0, |c| c.overflow_clip_margin.max(0.0));
+            let grow = |r: f32| if r > 0.0 { r + m } else { 0.0 };
             let inner_radii = [
-                (outer[0] - bd.top.max(bd.left)).max(0.0),
-                (outer[1] - bd.top.max(bd.right)).max(0.0),
-                (outer[2] - bd.bottom.max(bd.right)).max(0.0),
-                (outer[3] - bd.bottom.max(bd.left)).max(0.0),
+                grow((outer[0] - bd.top.max(bd.left)).max(0.0)),
+                grow((outer[1] - bd.top.max(bd.right)).max(0.0)),
+                grow((outer[2] - bd.bottom.max(bd.right)).max(0.0)),
+                grow((outer[3] - bd.bottom.max(bd.left)).max(0.0)),
             ];
             let inner = world.bounds(crate::style::Rect {
-                x: comp.x + bd.left,
-                y: comp.y + bd.top,
-                w: comp.w - bd.left - bd.right,
-                h: comp.h - bd.top - bd.bottom,
+                x: comp.x + bd.left - m,
+                y: comp.y + bd.top - m,
+                w: comp.w - bd.left - bd.right + 2.0 * m,
+                h: comp.h - bd.top - bd.bottom + 2.0 * m,
             });
             let inner_corners = [
                 (inner.x, inner.y),
@@ -2540,6 +2546,41 @@ mod tests {
         let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
         assert_eq!(fill.clip_rect, [2.0, 2.0, 296.0, 10.0]);
         assert_eq!(unpack_clip_radii(&fill), [5.0; 4]);
+    }
+
+    /// `overflow_clip_margin` grows the clip past the padding box on every
+    /// side, and its round corners with it.
+    #[test]
+    fn test_overflow_clip_margin_grows_clip_and_radii() {
+        let mut ctx = Context::new();
+        let outer = ctx.create_node();
+        crate::Style::new()
+            .padding(crate::Edges::all(20.0))
+            .apply_to_node(&mut ctx, outer);
+        let track = progress_track(&mut ctx, crate::Style::new().overflow_clip_margin(4.0));
+        outer.append(&mut ctx, track);
+        ctx.root_attach(outer);
+        let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
+        assert_eq!(fill.clip_rect, [16.0, 16.0, 308.0, 22.0]);
+        assert_eq!(unpack_clip_radii(&fill), [11.0; 4]);
+    }
+
+    /// A scroll container ignores `overflow_clip_margin`: its content must
+    /// not show past its edge.
+    #[test]
+    fn test_overflow_clip_margin_ignored_by_scroll() {
+        use crate::style::Overflow;
+        let mut ctx = Context::new();
+        let outer = ctx.create_node();
+        crate::Style::new()
+            .padding(crate::Edges::all(20.0))
+            .apply_to_node(&mut ctx, outer);
+        let track = progress_track(&mut ctx, crate::Style::new().overflow_clip_margin(4.0));
+        track.update_constraints(&mut ctx, |c| c.overflow = Overflow::Scroll);
+        outer.append(&mut ctx, track);
+        ctx.root_attach(outer);
+        let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
+        assert_eq!(fill.clip_rect, [20.0, 20.0, 300.0, 14.0]);
     }
 
     /// Corners an outer square clip cuts off stay square; the others keep

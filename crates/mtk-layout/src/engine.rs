@@ -12,6 +12,7 @@ use crate::PointerEvents;
 struct PaintConstraints {
     layout_mode: LayoutMode,
     overflow: Overflow,
+    overflow_clip_margin: f32,
     scrollbar_visible: bool,
     unclipped: bool,
     z_index: i32,
@@ -922,6 +923,7 @@ impl LayoutEngine {
         let cons = self.constraints.get(node).map(|c| PaintConstraints {
             layout_mode: c.layout_mode,
             overflow: c.overflow,
+            overflow_clip_margin: c.overflow_clip_margin,
             scrollbar_visible: c.scrollbar_visible,
             unclipped: c.unclipped,
             z_index: c.z_index,
@@ -972,11 +974,18 @@ impl LayoutEngine {
         if let Some(c) = cons
             && matches!(c.overflow, Overflow::Hidden | Overflow::Scroll)
         {
+            // The padding box, grown by `overflow-clip-margin` (hidden only:
+            // a scroll container's content must not show past its edge).
+            let m = if c.overflow == Overflow::Hidden {
+                c.overflow_clip_margin.max(0.0)
+            } else {
+                0.0
+            };
             let inner = world.bounds(Rect {
-                x: comp.x + comp.border.left,
-                y: comp.y + comp.border.top,
-                w: comp.w - comp.border.left - comp.border.right,
-                h: comp.h - comp.border.top - comp.border.bottom,
+                x: comp.x + comp.border.left - m,
+                y: comp.y + comp.border.top - m,
+                w: comp.w - comp.border.left - comp.border.right + 2.0 * m,
+                h: comp.h - comp.border.top - comp.border.bottom + 2.0 * m,
             });
             let (cx, cy, cw, ch) = (inner.x, inner.y, inner.w, inner.h);
 
