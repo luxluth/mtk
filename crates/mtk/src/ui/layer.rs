@@ -159,7 +159,7 @@ fn slide_frame(ctx: &mut Context, wrapper: Node, progress: f32, from: [f32; 2]) 
     });
 }
 
-impl<BaseV, LayerV, State, Msg, F> View<State> for Layer<BaseV, LayerV, Msg, F>
+impl<BaseV, LayerV, State, Msg: 'static, F> View<State> for Layer<BaseV, LayerV, Msg, F>
 where
     BaseV: View<State, Message = Msg>,
     LayerV: View<State, Message = Msg>,
@@ -471,6 +471,22 @@ where
                     ctx.request_frame();
                 }
             }
+
+            let mut handled = EventResult::Ignored;
+            let mut emitted_msg = None;
+            if element.is_mounted {
+                let (res, msg) =
+                    self.layer_view
+                        .handle_event(&mut element.layer_el, state, event.clone(), ctx);
+                handled = handled.or(res);
+                emitted_msg = msg;
+            }
+            let extra_start = ctx.extra_messages_len();
+            let (base_res, base_msg) =
+                self.base_view
+                    .handle_event(&mut element.base_el, state, event, ctx);
+            super::append_child_message(&mut emitted_msg, base_msg, extra_start, ctx);
+            return (handled.or(base_res), emitted_msg);
         }
 
         // Deterministic Single-Target Event Routing:

@@ -307,9 +307,27 @@ pub trait ViewSequence<State> {
     fn on_layout(&self, elements: &mut Self::Elements, ctx: &mut Context) {}
 }
 
+/// Combines a later child's message (`next`) with an earlier child's
+/// (`current`), keeping tree order even when the later child queued extra
+/// messages of its own starting at `extra_start`.
+pub(crate) fn append_child_message<Msg: 'static>(
+    current: &mut Option<Msg>,
+    next: Option<Msg>,
+    extra_start: usize,
+    ctx: &mut Context,
+) {
+    if let Some(m) = next {
+        if current.is_none() {
+            *current = Some(m);
+        } else {
+            ctx.insert_extra_message(extra_start, m);
+        }
+    }
+}
+
 macro_rules! impl_view_tuple {
     ( $($idx:tt => $t:ident),* ) => {
-        impl<State, Msg, $($t),*> ViewSequence<State> for ($($t,)*)
+        impl<State, Msg: 'static, $($t),*> ViewSequence<State> for ($($t,)*)
         where
             $($t: View<State, Message = Msg>),*
         {
@@ -359,7 +377,8 @@ macro_rules! impl_view_tuple {
                 let mut emitted_msg = None;
 
                 $(
-                    if (is_tick || handled == EventResult::Ignored) && emitted_msg.is_none() {
+                    if is_tick || (handled == EventResult::Ignored && emitted_msg.is_none()) {
+                        let extra_start = ctx.extra_messages_len();
                         let (res, msg) = self.$idx.handle_event(
                             &mut elements.$idx,
                             state,
@@ -367,9 +386,7 @@ macro_rules! impl_view_tuple {
                             ctx
                         );
                         handled = handled.or(res);
-                        if msg.is_some() {
-                            emitted_msg = msg;
-                        }
+                        append_child_message(&mut emitted_msg, msg, extra_start, ctx);
                     }
                 )*
 
@@ -403,7 +420,7 @@ impl_view_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H,
 impl_view_tuple!(0 => A, 1 => B, 2 => C, 3 => D, 4 => E, 5 => F, 6 => G, 7 => H, 8 => I, 9 => J, 10 => K, 11 => L, 12 => M);
 
 // Implement ViewSequence for Vec<V> to support dynamic lists
-impl<State, Msg, V> ViewSequence<State> for Vec<V>
+impl<State, Msg: 'static, V> ViewSequence<State> for Vec<V>
 where
     V: View<State, Message = Msg>,
 {
@@ -459,12 +476,11 @@ where
         let mut emitted_msg = None;
 
         for (v, el) in self.iter().zip(elements.iter_mut()) {
-            if (is_tick || handled == EventResult::Ignored) && emitted_msg.is_none() {
+            if is_tick || (handled == EventResult::Ignored && emitted_msg.is_none()) {
+                let extra_start = ctx.extra_messages_len();
                 let (res, msg) = v.handle_event(el, state, event.clone(), ctx);
                 handled = handled.or(res);
-                if msg.is_some() {
-                    emitted_msg = msg;
-                }
+                append_child_message(&mut emitted_msg, msg, extra_start, ctx);
             }
         }
 

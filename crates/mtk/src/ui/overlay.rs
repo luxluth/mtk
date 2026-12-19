@@ -751,22 +751,28 @@ where
             }
         }
 
-        let (flyout_res, flyout_msg) = if let Some((_, ref mut fl_el)) = element.flyout_element {
-            self.flyout_view
-                .handle_event(fl_el, state, event.clone(), ctx)
+        let mut emitted_msg = None;
+        let flyout_res = if let Some((_, ref mut fl_el)) = element.flyout_element {
+            let (res, msg) = self
+                .flyout_view
+                .handle_event(fl_el, state, event.clone(), ctx);
+            emitted_msg = msg;
+            res
         } else {
-            (EventResult::Ignored, None)
+            EventResult::Ignored
         };
 
-        if flyout_msg.is_some() {
-            return (flyout_res, flyout_msg);
+        if !matches!(event, Event::Tick { .. }) && emitted_msg.is_some() {
+            return (flyout_res, emitted_msg);
         }
 
+        let extra_start = ctx.extra_messages_len();
         let (anchor_res, anchor_msg) =
             self.anchor_view
                 .handle_event(&mut element.anchor_element, state, event, ctx);
+        super::append_child_message(&mut emitted_msg, anchor_msg, extra_start, ctx);
 
-        (flyout_res.or(anchor_res), anchor_msg)
+        (flyout_res.or(anchor_res), emitted_msg)
     }
 
     fn on_layout(

@@ -152,7 +152,7 @@ impl<K, V> From<Vec<Keyed<K, V>>> for KeyedViewSequence<K, V> {
     }
 }
 
-impl<State, Msg, K, V> ViewSequence<State> for KeyedViewSequence<K, V>
+impl<State, Msg: 'static, K, V> ViewSequence<State> for KeyedViewSequence<K, V>
 where
     K: Eq + Hash + Clone,
     V: View<State, Message = Msg>,
@@ -328,12 +328,11 @@ where
         let mut emitted_msg = None;
 
         for (item, (_key, el)) in self.items.iter().zip(elements.iter_mut()) {
-            if (is_tick || handled == EventResult::Ignored) && emitted_msg.is_none() {
+            if is_tick || (handled == EventResult::Ignored && emitted_msg.is_none()) {
+                let extra_start = ctx.extra_messages_len();
                 let (res, msg) = item.view.handle_event(el, state, event.clone(), ctx);
                 handled = handled.or(res);
-                if msg.is_some() {
-                    emitted_msg = msg;
-                }
+                super::append_child_message(&mut emitted_msg, msg, extra_start, ctx);
             }
         }
 

@@ -296,13 +296,17 @@ impl Context {
 
     /// Queues an additional message emitted during `View::handle_event`, for
     /// when a view has a message of its own besides the one it returns
-    /// (stacked handlers on one node both answering an event). The window
-    /// applies queued messages right after the returned one.
+    /// (stacked handlers on one node, or several children answering a `Tick`).
+    /// The window applies queued messages right after the returned one.
     ///
     /// A view that maps its child's messages to another type must map the
     /// queued ones too, with `map_extra_messages_from`, as `Adapt` does.
     pub fn push_extra_message<M: 'static>(&mut self, msg: M) {
         self.extra_messages.push(Box::new(msg));
+    }
+
+    pub(crate) fn insert_extra_message<M: 'static>(&mut self, index: usize, msg: M) {
+        self.extra_messages.insert(index, Box::new(msg));
     }
 
     /// Drains all queued extra messages of type `M` in FIFO order.

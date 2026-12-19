@@ -136,7 +136,7 @@ fn scroll_container(c: &mut crate::style::Constraints, scrollbar_visible: bool) 
     }
 }
 
-impl<T, F, V, State, Msg> View<State> for VirtualList<T, F, V>
+impl<T, F, V, State, Msg: 'static> View<State> for VirtualList<T, F, V>
 where
     F: VirtualListRenderHelper<T, V, State, Msg>,
     V: View<State, Message = Msg>,
@@ -327,13 +327,12 @@ where
         let mut emitted_msg = None;
 
         for (_idx, view, elem) in element.visible_elements.iter_mut() {
+            let extra_start = ctx.extra_messages_len();
             let (res, msg) = view.handle_event(elem, state, event.clone(), ctx);
             if res == EventResult::Handled {
                 handled = EventResult::Handled;
             }
-            if msg.is_some() {
-                emitted_msg = msg;
-            }
+            crate::ui::append_child_message(&mut emitted_msg, msg, extra_start, ctx);
         }
 
         if matches!(

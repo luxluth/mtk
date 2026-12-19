@@ -3246,4 +3246,59 @@ mod tests {
 
         assert_eq!(window.state, "Initial World");
     }
+
+    #[test]
+    fn test_window_tick_applies_all_sequence_on_resize_messages_in_one_frame() {
+        use crate::style::{Size, Style};
+        use crate::ui::keyed::{keyed, keyed_sequence};
+        use crate::ui::widgets::column;
+        use crate::ui::{ViewEventExt, ViewStyleExt};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let view_builds = Arc::new(AtomicUsize::new(0));
+        let builds_in_view = Arc::clone(&view_builds);
+
+        let mut window = Window::with(
+            Vec::<(usize, f32)>::new(),
+            |state: &mut Vec<(usize, f32)>, msg: (usize, f32)| {
+                state.push(msg);
+            },
+            move |_state: &Vec<(usize, f32)>| {
+                builds_in_view.fetch_add(1, Ordering::Relaxed);
+                column(keyed_sequence((0..50).map(|i| {
+                    keyed(
+                        i,
+                        text(format!("lyric {i}"))
+                            .style(Style::new().width(Size::px(200.)).height(Size::px(18.)))
+                            .on_resize(move |_, c| Some((i, c.h))),
+                    )
+                })))
+            },
+        );
+
+        assert_eq!(view_builds.load(Ordering::Relaxed), 1);
+
+        window.context.compute_layout(400.0, 1200.0);
+        let root_comp = window
+            .context
+            .layout
+            .root
+            .and_then(|r| window.context.layout.get_computed(r))
+            .copied()
+            .unwrap_or_default();
+        if let (Some(view), Some(element)) = (&window.view, &mut window.element) {
+            view.on_layout(element, root_comp, &mut window.context);
+        }
+
+        window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+
+        assert_eq!(window.state.len(), 50);
+        for (idx, &(i, h)) in window.state.iter().enumerate() {
+            assert_eq!(i, idx);
+            assert_eq!(h, 18.0);
+        }
+        // All 50 updates were batched into a single view rebuild.
+        assert_eq!(view_builds.load(Ordering::Relaxed), 2);
+    }
 }

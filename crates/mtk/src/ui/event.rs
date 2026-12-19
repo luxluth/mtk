@@ -3590,4 +3590,105 @@ mod resize_tests {
         assert!(msgs_b.contains(&"double"), "msgs_b={msgs_b:?}");
         assert!(msgs_b.contains(&"end"), "msgs_b={msgs_b:?}");
     }
+
+    #[test]
+    fn test_sequences_deliver_every_child_on_resize_in_one_tick() {
+        use crate::style::Style;
+        use crate::ui::adapter::ViewAdaptExt;
+        use crate::ui::keyed::{keyed, keyed_sequence};
+        use crate::ui::layer::ViewLayerExt;
+        use crate::ui::overlay::ViewOverlayExt;
+        use crate::ui::style::ViewStyleExt;
+        use crate::ui::widgets::{column, row, text, virtual_list_count};
+        use mtk_layout::Size;
+
+        fn one_tick_messages<V: View<(), Message = usize>>(view: V) -> Vec<usize> {
+            let mut ctx = Context::new();
+            let mut el = view.build(&mut ctx);
+            let root = view.get_node(&el);
+            ctx.root_attach(root);
+            ctx.compute_layout(800.0, 2000.0);
+            let comp = root.get_computed(&ctx).unwrap_or_default();
+            view.on_layout(&mut el, comp, &mut ctx);
+
+            let (_, primary) = view.handle_event(&mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+            let mut msgs: Vec<usize> = primary.into_iter().collect();
+            msgs.extend(ctx.drain_extra_messages::<usize>());
+            assert_eq!(ctx.extra_messages_len(), 0);
+
+            // A second tick without layout changes emits nothing.
+            let (_, second) = view.handle_event(&mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+            assert!(second.is_none());
+            assert!(ctx.drain_extra_messages::<usize>().is_empty());
+
+            view.teardown(&mut ctx, &mut el);
+            msgs
+        }
+
+        let item = |i: usize| {
+            text::<_, usize>(format!("line {i}"))
+                .style(Style::new().width(Size::px(100.)).height(Size::px(20.)))
+                .on_resize(move |_, c| (c.h > 0.0).then_some(i))
+        };
+
+        // 1. Keyed sequence of 50 items (the repro from BUGS.md).
+        let keyed_msgs =
+            one_tick_messages(column(keyed_sequence((0..50).map(|i| keyed(i, item(i))))));
+        assert_eq!(keyed_msgs, (0..50).collect::<Vec<_>>());
+
+        // 2. Vec sequence of 50 items.
+        let vec_items: Vec<_> = (0..50).map(item).collect();
+        assert_eq!(
+            one_tick_messages(column(vec_items)),
+            (0..50).collect::<Vec<_>>()
+        );
+
+        // 3. Nested tuple + adapted child sequence keeps strict pre-order and maps queued types.
+        let adapted_sub = column(
+            [10u32, 20u32]
+                .into_iter()
+                .map(|v| {
+                    text::<_, u32>("sub")
+                        .style(Style::new().width(Size::px(50.)).height(Size::px(20.)))
+                        .on_resize(move |_, _| Some(v))
+                })
+                .collect::<Vec<_>>(),
+        )
+        .adapt((|s: &()| s) as fn(&()) -> &(), |m: u32| m as usize);
+
+        let nested = row((item(1), adapted_sub, column((item(30), item(40)))));
+        assert_eq!(one_tick_messages(nested), vec![1, 10, 20, 30, 40]);
+
+        // 4. Virtual list visible items all report in one tick.
+        let vl = virtual_list_count(5, 20.0, item)
+            .style(Style::new().width(Size::px(200.)).height(Size::px(200.)));
+        assert_eq!(one_tick_messages(vl), vec![0, 1, 2, 3, 4]);
+
+        // 5. Open overlay delivers tick to both flyout and anchor.
+        let ov = item(2).overlay(item(1)).is_open(true);
+        assert_eq!(one_tick_messages(ov), vec![1, 2]);
+
+        // 6. Active modal layer delivers tick to both modal and base view.
+        let modal = item(2).modal(true, item(1));
+        assert_eq!(one_tick_messages(modal), vec![1, 2]);
+
+        // 7. Non-Tick events still stop at the first handler in a sequence.
+        let mut ctx = Context::new();
+        let key_seq = column((
+            text::<_, usize>("first").on_global_key_down(|_, _| Some(1)),
+            text::<_, usize>("second").on_global_key_down(|_, _| Some(2)),
+        ));
+        let mut el = key_seq.build(&mut ctx);
+        let key_ev = Event::KeyboardInput {
+            event: crate::ui::KeyEvent::new(
+                winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
+                winit::event::ElementState::Pressed,
+            ),
+            is_synthetic: true,
+        };
+        let (_, primary) = key_seq.handle_event(&mut el, &(), key_ev, &mut ctx);
+        assert_eq!(primary, Some(1));
+        assert!(ctx.drain_extra_messages::<usize>().is_empty());
+        key_seq.teardown(&mut ctx, &mut el);
+    }
 }
