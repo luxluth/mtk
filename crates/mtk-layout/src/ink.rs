@@ -16,11 +16,15 @@ pub struct InkShadow {
     pub spread_radius: Length,
 }
 
-/// The ink a node paints outside its box: its outer shadows. Inset shadows
-/// stay inside the box and are left out.
+/// The ink a node paints outside its box: its outer shadows, and how far a
+/// content blur spreads its drawing. Inset shadows stay inside the box and
+/// are left out.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct InkOverflow {
     pub shadows: Vec<InkShadow>,
+    /// How far past its ink on every side a content blur spreads the node's
+    /// drawing, in pixels (3 sigma).
+    pub spread: f32,
 }
 
 impl InkOverflow {
@@ -28,6 +32,13 @@ impl InkOverflow {
     /// `[left, top, right, bottom]`. A blurred shadow is taken to 3 sigma
     /// (sigma = blur / 2), past which it is invisible, as the renderer does.
     pub fn outsets(&self, w: f32, h: f32, units: &UnitContext) -> [f32; 4] {
+        self.shadow_outsets(w, h, units)
+            .map(|v| v + self.spread.max(0.0))
+    }
+
+    /// [`outsets`](Self::outsets) without the blur's spread: what the
+    /// node draws past its box before it is blurred.
+    pub fn shadow_outsets(&self, w: f32, h: f32, units: &UnitContext) -> [f32; 4] {
         let side = w.min(h).max(0.0);
         let mut out = [0.0f32; 4];
         for s in &self.shadows {

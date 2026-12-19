@@ -2098,6 +2098,7 @@ mod tests {
         engine.set_ink(
             card,
             Some(InkOverflow {
+                spread: 0.0,
                 shadows: vec![InkShadow {
                     offset: [Length::ZERO, Length::Px(-4.0)],
                     blur_radius: Length::Px(20.0),
@@ -2119,6 +2120,7 @@ mod tests {
     fn test_ink_outsets_follow_offset_and_box() {
         use crate::{InkOverflow, InkShadow};
         let ink = InkOverflow {
+            spread: 0.0,
             shadows: vec![InkShadow {
                 offset: [Length::Px(3.0), Length::Percent(0.1)],
                 blur_radius: Length::Px(10.0),

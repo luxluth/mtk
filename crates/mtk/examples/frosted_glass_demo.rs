@@ -494,7 +494,7 @@ fn main() {
                             .bg_color(glass_tint)
                             .border(1.5, glass_border)
                             .box_shadow(BoxShadow::new(rgba!(15, 23, 42, 40)).blur(28.0).offset(0.0, 8.0))
-                            .blur(state.vibrancy),
+                            .backdrop_blur(state.vibrancy),
                     ),
                 ))
                 .style(

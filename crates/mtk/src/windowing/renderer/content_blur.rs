@@ -1,0 +1,803 @@
+//! Content blurs ([`Style::blur`](crate::Style::blur)), as CSS's
+//! `filter: blur()`: a node and everything it holds are drawn into an
+//! offscreen texture, blurred there, and laid over the page in their place.
+//!
+//! Each blurred node makes a *group*: the render commands of its subtree,
+//! minus those of blurred descendants, which are groups of their own drawn
+//! into it as one already blurred texture. A group takes the place of its
+//! first command in its parent's list, so, like a CSS filter, it is a
+//! stacking context: its z-indices order its content only.
+//!
+//! A frame draws the groups innermost first. Each one is drawn into a
+//! window-sized scratch texture, blurred along x into its slot's `tmp`
+//! texture and along y into its `out` texture, both sized to the group's
+//! bounds; `out` is what the page draws.
+
+use super::pipelines::ImmediateData;
+use crate::Node;
+use crate::render::{RenderCommand, RenderCommandKind};
+use crate::style::Rect;
+use bytemuck::{Pod, Zeroable};
+use std::collections::HashMap;
+
+/// An entry of a draw list: a render command, by its index in the render
+/// list, or a blurred group, by its index in [`BlurPlan::groups`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Item {
+    Cmd(usize),
+    Group(usize),
+}
+
+/// One blurred node and what it draws.
+#[derive(Debug)]
+pub(crate) struct GroupPlan {
+    /// The blurred node.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub root: Node,
+    /// Its commands and nested groups, in drawing order.
+    pub items: Vec<Item>,
+    /// Where the blurred result lands, in physical pixels (x, y, w, h),
+    /// within the window. Empty when it shows nowhere.
+    pub bounds: [u32; 4],
+    /// The Gaussian's standard deviation, in physical pixels.
+    pub sigma: f32,
+    /// The clip the group is shown through (its root's), in physical
+    /// pixels, for the scissor.
+    pub clip: Option<Rect>,
+    /// That clip and its corner radii, for a rounded one.
+    pub clip_rect: [f32; 4],
+    pub clip_radii: [f32; 4],
+    /// The clipping node the group's root is clipped by: its commands are
+    /// drawn into the group unclipped by it, so the blur spreads past it as
+    /// it would in CSS, and the clip applies to the blurred result.
+    pub unclip: Option<Node>,
+}
+
+impl GroupPlan {
+    pub fn is_visible(&self) -> bool {
+        self.bounds[2] > 0 && self.bounds[3] > 0
+    }
+}
+
+/// How a frame is drawn when some node is blurred.
+#[derive(Debug)]
+pub(crate) struct BlurPlan {
+    /// Every group, a parent before its children: drawn in reverse.
+    pub groups: Vec<GroupPlan>,
+    /// What the page draws: the commands in no group, and the outermost
+    /// groups.
+    pub top: Vec<Item>,
+}
+
+/// A group under construction: its bounds before the blur, in logical
+/// pixels, and the command its clip comes from.
+struct Pending {
+    bounds: Option<Rect>,
+    clip_from: usize,
+}
+
+fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
+    Some(match a {
+        None => b,
+        Some(a) => {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = (a.x + a.w).max(b.x + b.w);
+            let y1 = (a.y + a.h).max(b.y + b.h);
+            Rect {
+                x: x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            }
+        }
+    })
+}
+
+fn grow(r: Rect, by: f32) -> Rect {
+    Rect {
+        x: r.x - by,
+        y: r.y - by,
+        w: r.w + 2.0 * by,
+        h: r.h + 2.0 * by,
+    }
+}
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.w).min(b.x + b.w);
+    let y1 = (a.y + a.h).min(b.y + b.h);
+    Rect {
+        x: x0,
+        y: y0,
+        w: (x1 - x0).max(0.0),
+        h: (y1 - y0).max(0.0),
+    }
+}
+
+/// The node's blur radius in logical pixels, 0 for none.
+fn blur_of(context: &crate::Context, node: Node) -> f32 {
+    context.effects.get(&node).map_or(0.0, |e| e.blur)
+}
+
+/// Sorts the render list into blurred groups, or returns `None` when no node
+/// is blurred.
+pub(crate) fn plan(
+    context: &crate::Context,
+    cmds: &[RenderCommand<'_>],
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<BlurPlan> {
+    if !context.effects.values().any(|e| e.blur > 0.0) {
+        return None;
+    }
+    let scale = context.scale_factor.max(0.1);
+
+    // The innermost blurred node at or above each node, memoized.
+    let mut owners: HashMap<Node, Option<Node>> = HashMap::new();
+    let mut owner_of = |node: Node| -> Option<Node> {
+        let mut path = Vec::new();
+        let mut cur = Some(node);
+        let mut found = None;
+        while let Some(n) = cur {
+            if let Some(o) = owners.get(&n) {
+                found = *o;
+                break;
+            }
+            if blur_of(context, n) > 0.0 {
+                found = Some(n);
+                break;
+            }
+            path.push(n);
+            cur = n.parent(context);
+        }
+        for n in path {
+            owners.insert(n, found);
+        }
+        found
+    };
+
+    let mut groups: Vec<GroupPlan> = Vec::new();
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut index_of: HashMap<Node, usize> = HashMap::new();
+    let mut top = Vec::new();
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        let Some(owner) = owner_of(cmd.node()) else {
+            top.push(Item::Cmd(i));
+            continue;
+        };
+
+        // The group of `owner`, made (with those around it) if it is new.
+        let g = match index_of.get(&owner) {
+            Some(&g) => g,
+            None => {
+                // The chain of groups from `owner` outwards that do not exist
+                // yet, made outermost first, each placed in its parent here.
+                let mut chain = vec![owner];
+                let mut parent = owner.parent(context).and_then(&mut owner_of);
+                while let Some(p) = parent {
+                    if index_of.contains_key(&p) {
+                        break;
+                    }
+                    chain.push(p);
+                    parent = p.parent(context).and_then(&mut owner_of);
+                }
+                for &root in chain.iter().rev() {
+                    let g = groups.len();
+                    let item = Item::Group(g);
+                    match root.parent(context).and_then(&mut owner_of) {
+                        Some(p) => groups[index_of[&p]].items.push(item),
+                        None => top.push(item),
+                    }
+                    let world = context.layout.world_transform(root.0);
+                    let det = (world.a * world.d - world.b * world.c).abs();
+                    groups.push(GroupPlan {
+                        root,
+                        items: Vec::new(),
+                        bounds: [0; 4],
+                        sigma: blur_of(context, root) * scale * det.sqrt(),
+                        clip: None,
+                        clip_rect: [-1.0; 4],
+                        clip_radii: [0.0; 4],
+                        unclip: None,
+                    });
+                    pending.push(Pending {
+                        bounds: None,
+                        clip_from: i,
+                    });
+                    index_of.insert(root, g);
+                }
+                index_of[&owner]
+            }
+        };
+
+        groups[g].items.push(Item::Cmd(i));
+        // The root's own box decides the clip the group shows through.
+        if cmd.node() == owner && cmd.kind() == RenderCommandKind::DrawQuad {
+            pending[g].clip_from = i;
+        }
+
+        // What the command paints, its shadows included, in logical pixels.
+        let c = cmd.computed();
+        let [l, t, r, b] = context
+            .layout
+            .ink
+            .get(cmd.node().0)
+            .map(|ink| ink.shadow_outsets(c.w, c.h, &context.units()))
+            .unwrap_or([0.0; 4]);
+        // A pixel around for anti-aliased edges and text past its box.
+        let painted = cmd.transform().bounds(Rect {
+            x: c.x - l - 1.0,
+            y: c.y - t - 1.0,
+            w: c.w + l + r + 2.0,
+            h: c.h + t + b + 2.0,
+        });
+        pending[g].bounds = union(pending[g].bounds, painted);
+    }
+
+    // Bounds, innermost first: a group holds its nested groups' blurred
+    // bounds.
+    let screen = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: screen_w as f32,
+        h: screen_h as f32,
+    };
+    let mut blurred: Vec<Option<Rect>> = vec![None; groups.len()];
+    for g in (0..groups.len()).rev() {
+        let mut logical = pending[g].bounds;
+        for item in &groups[g].items {
+            if let Item::Group(c) = *item
+                && let Some(b) = blurred[c]
+            {
+                logical = union(logical, b);
+            }
+        }
+        let Some(logical) = logical else {
+            continue;
+        };
+        let sigma = groups[g].sigma;
+        // Past 3 sigma the Gaussian is invisible.
+        let reach = (3.0 * sigma).ceil() + 1.0;
+        let mut physical = grow(
+            Rect {
+                x: logical.x * scale,
+                y: logical.y * scale,
+                w: logical.w * scale,
+                h: logical.h * scale,
+            },
+            reach,
+        );
+        blurred[g] = Some(Rect {
+            x: physical.x / scale,
+            y: physical.y / scale,
+            w: physical.w / scale,
+            h: physical.h / scale,
+        });
+
+        let from = &cmds[pending[g].clip_from];
+        if from.has_clip() {
+            let c = from.clip();
+            let clip = Rect {
+                x: c.x * scale,
+                y: c.y * scale,
+                w: c.w * scale,
+                h: c.h * scale,
+            };
+            // Content past the clip still blurs into it, from as far as the
+            // blur reaches.
+            physical = intersect(physical, grow(clip, reach));
+            let radii = match from.clip_node() {
+                Some(n) => super::rounded_clip_radii(context, n, c).map(|r| r * scale),
+                None => [0.0; 4],
+            };
+            let group = &mut groups[g];
+            group.clip = Some(clip);
+            group.clip_rect = [clip.x, clip.y, clip.w, clip.h];
+            group.clip_radii = radii;
+            group.unclip = from.clip_node();
+        }
+        let physical = intersect(physical, screen);
+        let x0 = physical.x.floor().max(0.0) as u32;
+        let y0 = physical.y.floor().max(0.0) as u32;
+        let x1 = (physical.x + physical.w).ceil().min(screen.w) as u32;
+        let y1 = (physical.y + physical.h).ceil().min(screen.h) as u32;
+        groups[g].bounds = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
+    }
+
+    Some(BlurPlan { groups, top })
+}
+
+/// What the page draws for a blurred group: its `out` texture over its
+/// bounds, through its root's clip.
+pub(crate) fn composite_immediate(
+    group: &GroupPlan,
+    slot: &Slot,
+    screen_w: u32,
+    screen_h: u32,
+) -> ImmediateData {
+    let [x, y, w, h] = group.bounds.map(|v| v as f32);
+    ImmediateData {
+        color: [1.0; 4],
+        pos: [x, y],
+        screen_size: [screen_w as f32, screen_h as f32],
+        quad_size: [w, h],
+        alpha: 1.0,
+        // Drawn with source-over onto a transparent texture: premultiplied.
+        premultiplied: 1.0,
+        border_radii: [0.0; 4],
+        border_color: [0.0; 4],
+        shadow_color: [0.0; 4],
+        border_widths: [0.0; 4],
+        shadow_offset: [0.0; 2],
+        shadow_blur: 0.0,
+        shadow_spread: 0.0,
+        shadow_inset: 0.0,
+        vibrancy: 0.0,
+        vibrancy_darkness: 0.0,
+        passes: 0.0,
+        // The slot's texture may be larger than the group: the box maps to
+        // its top-left `w` × `h` texels.
+        image_rect: [0.0, 0.0, slot.out().width as f32, slot.out().height as f32],
+        transform: [1.0, 0.0, 0.0, 1.0],
+        translate: [0.0; 2],
+        _pad1: [0.0; 2],
+        clip_rect: group.clip_rect,
+        clip_radii: group.clip_radii,
+    }
+}
+
+/// The parameters of one blur pass (see `shaders/gaussian.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct BlurParams {
+    src_origin: [f32; 2],
+    src_size: [f32; 2],
+    src_valid: [f32; 2],
+    dir: [f32; 2],
+    sigma: f32,
+    _pad: [f32; 3],
+}
+
+const _: () = assert!(std::mem::size_of::<BlurParams>() == 48);
+
+/// A texture a pass draws into and the next one reads from.
+pub(crate) struct Target {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    /// Binds it as a source, for the blur and for the texture pipeline.
+    pub bind_group: wgpu::BindGroup,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Target {
+    fn new(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        label: &str,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Self {
+            texture,
+            view,
+            bind_group,
+            width,
+            height,
+        }
+    }
+
+    /// A target of at least `w` × `h`, this one if it is large enough.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure(
+        current: &mut Option<Self>,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        exact: bool,
+        label: &str,
+    ) {
+        let fits = current.as_ref().is_some_and(|t| {
+            if exact {
+                t.width == w && t.height == h
+            } else {
+                t.width >= w && t.height >= h
+            }
+        });
+        if fits {
+            return;
+        }
+        // Rounded up, so a group that grows a little keeps its textures.
+        let (w, h) = if exact {
+            (w, h)
+        } else {
+            let round = |v: u32, old: u32| v.max(old).next_multiple_of(128);
+            let (ow, oh) = current.as_ref().map_or((0, 0), |t| (t.width, t.height));
+            (round(w, ow), round(h, oh))
+        };
+        if let Some(old) = current.take() {
+            old.texture.destroy();
+        }
+        *current = Some(Self::new(
+            device,
+            layout,
+            sampler,
+            format,
+            w.max(1),
+            h.max(1),
+            label,
+        ));
+    }
+}
+
+/// The textures of one group: after the blur along x, and the result.
+/// Both exist once the slot is prepared.
+pub(crate) struct Slot {
+    tmp: Option<Target>,
+    out: Option<Target>,
+}
+
+impl Slot {
+    fn tmp(&self) -> &Target {
+        self.tmp.as_ref().expect("prepared slot")
+    }
+
+    pub fn out(&self) -> &Target {
+        self.out.as_ref().expect("prepared slot")
+    }
+}
+
+/// The pipeline and textures of content blurs.
+pub(crate) struct ContentBlur {
+    pipeline: wgpu::RenderPipeline,
+    format: wgpu::TextureFormat,
+    /// Window-sized: each group is drawn here before it is blurred.
+    scratch: Option<Target>,
+    /// One per group of the frame, reused across frames.
+    pub slots: Vec<Slot>,
+}
+
+impl ContentBlur {
+    pub fn new(
+        device: &wgpu::Device,
+        texture_layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let shader = device.create_shader_module(wgpu::include_wgsl!("shaders/gaussian.wgsl"));
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Content Blur Pipeline Layout"),
+            bind_group_layouts: &[Some(texture_layout)],
+            immediate_size: std::mem::size_of::<BlurParams>() as u32,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Content Blur Pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Self {
+            pipeline,
+            format,
+            scratch: None,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Makes the scratch texture window-sized and gives each group a slot
+    /// large enough for it.
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        texture_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        screen_w: u32,
+        screen_h: u32,
+        groups: &[GroupPlan],
+    ) {
+        Target::ensure(
+            &mut self.scratch,
+            device,
+            texture_layout,
+            sampler,
+            self.format,
+            screen_w.max(1),
+            screen_h.max(1),
+            true,
+            "Content Blur Scratch",
+        );
+        while self.slots.len() < groups.len() {
+            self.slots.push(Slot {
+                tmp: None,
+                out: None,
+            });
+        }
+        let format = self.format;
+        for (slot, group) in self.slots.iter_mut().zip(groups) {
+            let [_, _, w, h] = group.bounds;
+            for (t, label) in [
+                (&mut slot.tmp, "Content Blur Tmp"),
+                (&mut slot.out, "Content Blur Out"),
+            ] {
+                Target::ensure(
+                    t,
+                    device,
+                    texture_layout,
+                    sampler,
+                    format,
+                    w.max(1),
+                    h.max(1),
+                    false,
+                    label,
+                );
+            }
+        }
+        // Slots past this frame's groups are kept for the next ones: a page
+        // of blurred lines keeps about as many from frame to frame.
+    }
+
+    /// The scratch texture, for the pass that draws a group.
+    pub fn scratch_view(&self) -> &wgpu::TextureView {
+        &self.scratch.as_ref().expect("prepared").view
+    }
+
+    /// Blurs what was drawn into the scratch texture for group `g` into its
+    /// slot's `out` texture.
+    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, g: usize, group: &GroupPlan) {
+        let scratch = self.scratch.as_ref().expect("prepared");
+        let slot = &self.slots[g];
+        let (tmp, out) = (slot.tmp(), slot.out());
+        let [x, y, w, h] = group.bounds;
+        let passes = [
+            // Along x, from the group's place in the scratch texture.
+            (
+                scratch,
+                tmp,
+                BlurParams {
+                    src_origin: [x as f32, y as f32],
+                    src_size: [scratch.width as f32, scratch.height as f32],
+                    src_valid: [scratch.width as f32, scratch.height as f32],
+                    dir: [1.0, 0.0],
+                    sigma: group.sigma,
+                    _pad: [0.0; 3],
+                },
+            ),
+            // Along y, from the top-left `w` × `h` of `tmp`.
+            (
+                tmp,
+                out,
+                BlurParams {
+                    src_origin: [0.0, 0.0],
+                    src_size: [tmp.width as f32, tmp.height as f32],
+                    src_valid: [w as f32, h as f32],
+                    dir: [0.0, 1.0],
+                    sigma: group.sigma,
+                    _pad: [0.0; 3],
+                },
+            ),
+        ];
+        for (src, dst, params) in passes {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Content Blur Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_scissor_rect(0, 0, w.min(dst.width), h.min(dst.height));
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &src.bind_group, &[]);
+            pass.set_immediates(0, bytemuck::bytes_of(&params));
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::{Overflow, PositionStrategy, Size};
+    use crate::{Context, Style};
+
+    /// A `w` × `h` box at (`x`, `y`) in its parent, blurred by `blur`.
+    fn boxed(ctx: &mut Context, x: f32, y: f32, w: f32, h: f32, blur: f32) -> Node {
+        let n = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().top(y).left(x))
+            .width(Size::px(w))
+            .height(Size::px(h))
+            .bg_color(crate::Color::white)
+            .blur(blur)
+            .apply_to_node(ctx, n);
+        n
+    }
+
+    fn page(ctx: &mut Context) -> Node {
+        let n = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .apply_to_node(ctx, n);
+        ctx.root_attach(n);
+        n
+    }
+
+    fn plan_of(ctx: &mut Context) -> Option<BlurPlan> {
+        ctx.compute_layout(200.0, 200.0);
+        ctx.build_render_list(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        });
+        let cmds: Vec<_> = ctx.render_list().collect();
+        plan(ctx, &cmds, 200, 200)
+    }
+
+    /// What a draw list holds: `Ok(node)` for a node's command, `Err(root)`
+    /// for a group.
+    fn seen(ctx: &Context, plan: &BlurPlan, items: &[Item]) -> Vec<Result<Node, Node>> {
+        let cmds: Vec<_> = ctx.render_list().collect();
+        items
+            .iter()
+            .map(|item| match *item {
+                Item::Cmd(i) => Ok(cmds[i].node()),
+                Item::Group(g) => Err(plan.groups[g].root),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_no_blur_no_plan() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx);
+        let b = boxed(&mut ctx, 10.0, 10.0, 20.0, 20.0, 0.0);
+        root.append(&mut ctx, b);
+        assert!(plan_of(&mut ctx).is_none());
+    }
+
+    /// A blurred node's subtree is its group, drawn where the node is; a
+    /// blurred descendant is a group inside it, made after it, so drawn
+    /// (in reverse) first.
+    #[test]
+    fn test_nested_groups_take_their_subtrees() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx);
+        let a = boxed(&mut ctx, 10.0, 10.0, 100.0, 100.0, 2.0);
+        let a1 = boxed(&mut ctx, 0.0, 0.0, 10.0, 10.0, 0.0);
+        let b = boxed(&mut ctx, 20.0, 20.0, 50.0, 50.0, 1.0);
+        let b1 = boxed(&mut ctx, 0.0, 0.0, 10.0, 10.0, 0.0);
+        let c = boxed(&mut ctx, 150.0, 150.0, 10.0, 10.0, 0.0);
+        root.append(&mut ctx, a);
+        a.append(&mut ctx, a1);
+        a.append(&mut ctx, b);
+        b.append(&mut ctx, b1);
+        root.append(&mut ctx, c);
+
+        let plan = plan_of(&mut ctx).expect("a plan");
+        assert_eq!(plan.groups.len(), 2);
+        assert_eq!((plan.groups[0].root, plan.groups[1].root), (a, b));
+        assert_eq!(seen(&ctx, &plan, &plan.top), vec![Ok(root), Err(a), Ok(c)]);
+        assert_eq!(
+            seen(&ctx, &plan, &plan.groups[0].items),
+            vec![Ok(a), Ok(a1), Err(b)]
+        );
+        assert_eq!(
+            seen(&ctx, &plan, &plan.groups[1].items),
+            vec![Ok(b), Ok(b1)]
+        );
+    }
+
+    /// The blurred result covers the box, a pixel around it and the blur's
+    /// reach (3 sigma, rounded up, and a pixel), within the window; a group
+    /// out of the window shows nowhere.
+    #[test]
+    fn test_group_bounds_cover_the_blur() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx);
+        let b = boxed(&mut ctx, 40.0, 40.0, 20.0, 20.0, 4.0);
+        let edge = boxed(&mut ctx, 190.0, 0.0, 20.0, 20.0, 4.0);
+        root.append(&mut ctx, b);
+        root.append(&mut ctx, edge);
+
+        let plan = plan_of(&mut ctx).expect("a plan");
+        let group = |n| plan.groups.iter().find(|g| g.root == n).unwrap();
+        assert_eq!(group(b).sigma, 4.0);
+        // 40 − 1 − 13 = 26, and 20 + 2 × 14 wide.
+        assert_eq!(group(b).bounds, [26, 26, 48, 48]);
+        assert_eq!(group(edge).bounds[0] + group(edge).bounds[2], 200);
+        assert_eq!(group(edge).bounds[1], 0);
+    }
+
+    /// Under an `overflow: hidden` parent, a group's content is drawn
+    /// unclipped by it, the result shown through it, and only as far past
+    /// it as the blur reaches.
+    #[test]
+    fn test_group_is_shown_through_its_clip() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx);
+        let clip = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().top(0.0).left(0.0))
+            .width(Size::px(50.0))
+            .height(Size::px(50.0))
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, clip);
+        let b = boxed(&mut ctx, 40.0, 10.0, 100.0, 20.0, 2.0);
+        root.append(&mut ctx, clip);
+        clip.append(&mut ctx, b);
+
+        let plan = plan_of(&mut ctx).expect("a plan");
+        let group = &plan.groups[0];
+        assert_eq!(group.unclip, Some(clip));
+        let c = group.clip.expect("clipped");
+        assert_eq!((c.x, c.y, c.w, c.h), (0.0, 0.0, 50.0, 50.0));
+        // Reach 3 × 2 + 1 = 7: up to x = 57, not the box's 141 + 7.
+        assert_eq!(group.bounds[0] + group.bounds[2], 57);
+    }
+}

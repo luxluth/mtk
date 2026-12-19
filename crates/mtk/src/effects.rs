@@ -457,6 +457,11 @@ pub struct Effects {
     pub box_shadow: BoxShadow,
     pub additional_shadows: Vec<BoxShadow>,
     pub filters: Vec<Filter>,
+    /// How far the node's own rendering (its box and all it holds) is
+    /// spread, in logical pixels: the standard deviation of a Gaussian, as
+    /// CSS's `filter: blur()`. 0 draws it sharp. Unlike the backdrop blur
+    /// in `filters`, it blurs the node, not what is behind it.
+    pub blur: f32,
     pub opacity: f32,
     pub transform: Transform,
     pub explicit_opacity: bool,
@@ -475,6 +480,7 @@ impl Default for Effects {
             box_shadow: BoxShadow::default(),
             additional_shadows: Vec::new(),
             filters: Vec::new(),
+            blur: 0.0,
             explicit_opacity: false,
             transform_parts: TransformParts::NONE,
         }
@@ -496,6 +502,13 @@ impl Effects {
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
         self.explicit_opacity = true;
+        self
+    }
+
+    /// Blurs the node's own rendering by `radius` logical pixels (see
+    /// [`Effects::blur`](Effects#structfield.blur)).
+    pub fn blur(mut self, radius: f32) -> Self {
+        self.blur = radius.max(0.0);
         self
     }
 

@@ -111,6 +111,8 @@ pub enum TransitionProperty {
     /// `right`). They move only between two absolute positions that set the
     /// same sides; any other change jumps.
     Position,
+    /// The content blur radius ([`Style::blur`]).
+    Blur,
 }
 
 /// Backwards compatibility alias for [`TransitionProperty`].
@@ -160,6 +162,9 @@ impl Effects {
         }
         if !other.filters.is_empty() {
             self.filters = other.filters.clone();
+        }
+        if other.blur > 0.0 {
+            self.blur = other.blur;
         }
         if other.explicit_opacity || (other.opacity - 1.0).abs() > 1e-4 {
             self.opacity = other.opacity;
@@ -485,6 +490,8 @@ impl StyleFlags {
     pub const MARGIN: Self = Self(1 << 56);
     pub const POINTER_EVENTS: Self = Self(1 << 57);
     pub const OVERFLOW_CLIP_MARGIN: Self = Self(1 << 58);
+    /// The content blur ([`Style::blur`]).
+    pub const BLUR: Self = Self(1 << 59);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -771,6 +778,9 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::FILTERS) {
                 self.base_effects.filters = other.base_effects.filters;
+            }
+            if other.flags.contains(StyleFlags::BLUR) {
+                self.base_effects.blur = other.base_effects.blur;
             }
 
             if other.flags.contains(StyleFlags::FONT_SIZE) {
@@ -1114,13 +1124,29 @@ impl Style {
         self
     }
 
-    pub fn blur(mut self, vibrancy: f32) -> Self {
+    /// Blurs what is drawn behind the box, through its background, as
+    /// frosted glass (CSS's `backdrop-filter: blur()`): `vibrancy` is how
+    /// strongly, 0 for none. The box itself and what it holds stay sharp;
+    /// to blur those, see [`Style::blur`].
+    pub fn backdrop_blur(mut self, vibrancy: f32) -> Self {
         self.base_effects.filters.push(Filter::Blur {
             vibrancy,
             vibrancy_darkness: 0.2,
             passes: 4.0,
         });
         self.flags.insert(StyleFlags::FILTERS);
+        self
+    }
+
+    /// Blurs the box and everything it holds, as CSS's `filter: blur()`:
+    /// `radius` is the Gaussian's standard deviation in logical pixels, 0
+    /// (the default) for none. The blur spreads past the box by about three
+    /// times the radius, and is clipped as the box's own drawing is. Eases
+    /// with [`TransitionProperty::Blur`]. To blur what is behind the box
+    /// instead, see [`Style::backdrop_blur`].
+    pub fn blur(mut self, radius: f32) -> Self {
+        self.base_effects.blur = radius.max(0.0);
+        self.flags.insert(StyleFlags::BLUR);
         self
     }
 

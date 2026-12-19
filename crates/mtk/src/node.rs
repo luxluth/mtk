@@ -365,7 +365,7 @@ impl Node {
 fn ink_of(effects: &Effects) -> Option<crate::layout::InkOverflow> {
     let casts = |s: &&crate::effects::BoxShadow| !s.inset && s.color.a > 0.0;
     let all = || std::iter::once(&effects.box_shadow).chain(&effects.additional_shadows);
-    if !all().any(|s| casts(&s)) {
+    if !all().any(|s| casts(&s)) && effects.blur <= 0.0 {
         return None;
     }
     let shadows = all()
@@ -376,7 +376,13 @@ fn ink_of(effects: &Effects) -> Option<crate::layout::InkOverflow> {
             spread_radius: s.spread_radius.clone(),
         })
         .collect();
-    Some(crate::layout::InkOverflow { shadows })
+    // Past 3 sigma a Gaussian is invisible.
+    let spread = if effects.blur > 0.0 {
+        3.0 * effects.blur + 1.0
+    } else {
+        0.0
+    };
+    Some(crate::layout::InkOverflow { shadows, spread })
 }
 
 #[cfg(test)]

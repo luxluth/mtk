@@ -535,6 +535,7 @@ impl Animatable for Effects {
             } else {
                 start.filters.clone()
             },
+            blur: (start.blur + (end.blur - start.blur) * t_f).max(0.0),
             opacity: start.opacity + (end.opacity - start.opacity) * t_f,
             transform: crate::effects::Transform::interpolate(
                 &start.transform,
@@ -552,6 +553,7 @@ impl Animatable for Effects {
             && self.box_shadow.is_finished(&target.box_shadow)
             && self.additional_shadows == target.additional_shadows
             && (self.opacity - target.opacity).abs() < 1e-4
+            && (self.blur - target.blur).abs() < 1e-3
             && transform_close(&self.transform, &target.transform)
     }
 }

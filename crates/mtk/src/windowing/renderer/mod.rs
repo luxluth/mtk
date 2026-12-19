@@ -1,5 +1,6 @@
 pub(crate) mod atlas;
 pub(crate) mod blur;
+pub(crate) mod content_blur;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
 pub(crate) mod scene;
@@ -8,6 +9,7 @@ pub(crate) mod text_batch;
 
 use self::atlas::Atlas;
 use self::blur::BlurPipeline;
+use self::content_blur::{BlurPlan, ContentBlur, Item};
 use self::pipelines::{ImmediateData, Pipelines};
 use self::quad_batch::{QuadBatch, QuadInstance, SolidPushConstants};
 use self::scene::SceneTarget;
@@ -63,6 +65,7 @@ pub struct Renderer {
     pub pipelines: Pipelines,
     pub atlas: Atlas,
     pub blur: BlurPipeline,
+    pub(crate) content_blur: ContentBlur,
     pub scene: SceneTarget,
     pub text_batch: TextBatch,
     pub quad_batch: QuadBatch,
@@ -210,6 +213,11 @@ impl Renderer {
         );
         let atlas = Atlas::new(&device);
         let blur = BlurPipeline::new(&device, size.width, size.height);
+        let content_blur = ContentBlur::new(
+            &device,
+            &pipelines.texture_bind_group_layout,
+            surface_format,
+        );
         let scene = SceneTarget::new(
             &device,
             &pipelines.texture_bind_group_layout,
@@ -242,6 +250,7 @@ impl Renderer {
             pipelines,
             atlas,
             blur,
+            content_blur,
             scene,
             text_batch,
             quad_batch,
@@ -336,54 +345,88 @@ impl Renderer {
         self.timings.uploads = t_uploads.elapsed();
         let t_encode = std::time::Instant::now();
 
-        // 3. Determine if multi-pass background blur is required
-        let first_vibrancy_index = context.render_list().enumerate().find_map(|(idx, cmd)| {
-            if cmd.kind() == RenderCommandKind::DrawQuad {
-                let node = cmd.node();
-                let effects = context.effects.get(&node).cloned().unwrap_or_default();
-                for f in &effects.filters {
-                    let Filter::Blur { vibrancy, .. } = *f;
-                    if vibrancy > 0.0 {
-                        return Some(idx);
-                    }
-                }
+        // 3. Sort the render list into blurred groups, when a node is
+        // blurred (`Style::blur`), and draw each group into its texture.
+        let cmds: Vec<crate::render::RenderCommand<'_>> = context.render_list().collect();
+        let plan = content_blur::plan(context, &cmds, self.size.width, self.size.height);
+        let all_items: Vec<Item>;
+        let top: &[Item] = match &plan {
+            Some(plan) => &plan.top,
+            None => {
+                all_items = (0..cmds.len()).map(Item::Cmd).collect();
+                &all_items
             }
-            None
+        };
+
+        // 4. Determine if multi-pass background blur is required
+        let first_vibrancy_index = top.iter().position(|item| match *item {
+            Item::Cmd(i) => has_backdrop_blur(context, &cmds[i]),
+            Item::Group(_) => false,
         });
 
+        let mut quad_instances = std::mem::take(&mut self.scratch_quad_instances);
+        quad_instances.clear();
+        let mut group_batches: Vec<Vec<DrawBatch>> = Vec::new();
+        if let Some(plan) = &plan {
+            self.content_blur.prepare(
+                &self.device,
+                &self.pipelines.texture_bind_group_layout,
+                &self.pipelines.texture_sampler,
+                self.size.width,
+                self.size.height,
+                &plan.groups,
+            );
+            for group in &plan.groups {
+                let mut batches = Vec::new();
+                if group.is_visible() {
+                    prepare_items(
+                        &group.items,
+                        group.unclip,
+                        &cmds,
+                        Some(plan),
+                        &self.content_blur.slots,
+                        self.size.width,
+                        self.size.height,
+                        &text_ranges,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        context,
+                        &mut quad_instances,
+                        &mut batches,
+                    );
+                }
+                group_batches.push(batches);
+            }
+        }
+
         if let Some(split_idx) = first_vibrancy_index {
-            let mut quad_instances = std::mem::take(&mut self.scratch_quad_instances);
-            quad_instances.clear();
             let mut batches_pass1 = std::mem::take(&mut self.scratch_batches_pass1);
             batches_pass1.clear();
             let mut batches_pass3 = std::mem::take(&mut self.scratch_batches_pass3);
             batches_pass3.clear();
 
-            prepare_command_slice(
-                context.render_list().enumerate().take(split_idx),
-                self.size.width,
-                self.size.height,
-                &text_ranges,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
-                context,
-                &mut quad_instances,
-                &mut batches_pass1,
-            );
-
-            prepare_command_slice(
-                context.render_list().enumerate().skip(split_idx),
-                self.size.width,
-                self.size.height,
-                &text_ranges,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
-                context,
-                &mut quad_instances,
-                &mut batches_pass3,
-            );
+            for (items, batches) in [
+                (&top[..split_idx], &mut batches_pass1),
+                (&top[split_idx..], &mut batches_pass3),
+            ] {
+                prepare_items(
+                    items,
+                    None,
+                    &cmds,
+                    plan.as_ref(),
+                    &self.content_blur.slots,
+                    self.size.width,
+                    self.size.height,
+                    &text_ranges,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    context,
+                    &mut quad_instances,
+                    batches,
+                );
+            }
 
             prepare_debug_highlight(context, &mut quad_instances, &mut batches_pass3);
 
@@ -391,6 +434,7 @@ impl Renderer {
                 .ensure_capacity(&self.device, quad_instances.len());
             self.quad_batch.upload(&self.queue, &quad_instances);
             self.count_quads(&quad_instances);
+            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
 
             // Ensure offscreen scene target and blur pyramid match window size
             self.scene.resize(
@@ -436,6 +480,7 @@ impl Renderer {
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
+                    &self.content_blur.slots,
                     self.gpu_timer.as_mut(),
                 );
             }
@@ -540,6 +585,7 @@ impl Renderer {
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
+                    &self.content_blur.slots,
                     self.gpu_timer.as_mut(),
                 );
             }
@@ -549,13 +595,15 @@ impl Renderer {
             self.scratch_batches_pass3 = batches_pass3;
         } else {
             // SINGLE-PASS FAST PATH FOR NON-BLURRED SCENES //
-            let mut quad_instances = std::mem::take(&mut self.scratch_quad_instances);
-            quad_instances.clear();
             let mut batches = std::mem::take(&mut self.scratch_batches);
             batches.clear();
 
-            prepare_command_slice(
-                context.render_list().enumerate(),
+            prepare_items(
+                top,
+                None,
+                &cmds,
+                plan.as_ref(),
+                &self.content_blur.slots,
                 self.size.width,
                 self.size.height,
                 &text_ranges,
@@ -573,6 +621,7 @@ impl Renderer {
                 .ensure_capacity(&self.device, quad_instances.len());
             self.quad_batch.upload(&self.queue, &quad_instances);
             self.count_quads(&quad_instances);
+            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
 
             {
                 let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -604,6 +653,7 @@ impl Renderer {
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
+                    &self.content_blur.slots,
                     self.gpu_timer.as_mut(),
                 );
             }
@@ -1206,6 +1256,12 @@ enum DrawBatch {
         immediate: ImmediateData,
         clip: Option<crate::style::Rect>,
     },
+    /// A blurred group's texture (see [`content_blur`]), by its slot.
+    BlurredGroup {
+        slot: usize,
+        immediate: ImmediateData,
+        clip: Option<crate::style::Rect>,
+    },
 }
 
 #[inline]
@@ -1351,8 +1407,45 @@ fn canvas_premultiplied_mode(context: &crate::Context, node: crate::Node) -> f32
     }
 }
 
+/// [`prepare_commands`] for a whole page: nothing drawn unclipped.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn prepare_command_slice<'a, I>(
     commands: I,
+    screen_width: u32,
+    screen_height: u32,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    context: &crate::Context,
+    quad_instances: &mut Vec<QuadInstance>,
+    draw_batches: &mut Vec<DrawBatch>,
+) where
+    I: Iterator<Item = (usize, crate::render::RenderCommand<'a>)>,
+{
+    prepare_commands(
+        commands,
+        None,
+        screen_width,
+        screen_height,
+        text_ranges,
+        canvas_textures,
+        image_textures,
+        svg_textures,
+        context,
+        quad_instances,
+        draw_batches,
+    );
+}
+
+/// Turns render commands into quads and draw batches. A command clipped by
+/// `unclip` (the clipping node a blurred group is shown through) is drawn
+/// unclipped: the group's composite takes that clip.
+#[allow(clippy::too_many_arguments)]
+fn prepare_commands<'a, I>(
+    commands: I,
+    unclip: Option<crate::Node>,
     screen_width: u32,
     screen_height: u32,
     text_ranges: &HashMap<usize, RenderTextData>,
@@ -1385,7 +1478,8 @@ fn prepare_command_slice<'a, I>(
 
     for (cmd_index, cmd) in commands {
         apply_clip_radii(quad_instances, pending_clip_radii.take());
-        let clip_rect = if cmd.has_clip() {
+        let has_clip = cmd.has_clip() && (unclip.is_none() || cmd.clip_node() != unclip);
+        let clip_rect = if has_clip {
             let c = cmd.clip();
             let cx = c.x * scale_factor;
             let cy = c.y * scale_factor;
@@ -1406,7 +1500,7 @@ fn prepare_command_slice<'a, I>(
         };
         // Physical clip radii (tl, tr, br, bl); zero when the clip is square.
         let clip_radii = match cmd.clip_node() {
-            Some(clip_node) if cmd.has_clip() => rounded_clips
+            Some(clip_node) if has_clip => rounded_clips
                 .entry(clip_node)
                 .or_insert_with(|| rounded_clip_radii(context, clip_node, cmd.clip()))
                 .map(|r| r * scale_factor),
@@ -1560,7 +1654,7 @@ fn prepare_command_slice<'a, I>(
                 draw_batches.push(DrawBatch::CanvasTexture {
                     node,
                     immediate,
-                    clip: if cmd.has_clip() {
+                    clip: if has_clip {
                         let c = cmd.clip();
                         Some(crate::style::Rect {
                             x: c.x * scale_factor,
@@ -1616,7 +1710,7 @@ fn prepare_command_slice<'a, I>(
                 draw_batches.push(DrawBatch::ImageTexture {
                     node,
                     immediate,
-                    clip: if cmd.has_clip() {
+                    clip: if has_clip {
                         let c = cmd.clip();
                         Some(crate::style::Rect {
                             x: c.x * scale_factor,
@@ -1661,7 +1755,7 @@ fn prepare_command_slice<'a, I>(
                 draw_batches.push(DrawBatch::SvgTexture {
                     node,
                     immediate,
-                    clip: if cmd.has_clip() {
+                    clip: if has_clip {
                         let c = cmd.clip();
                         Some(crate::style::Rect {
                             x: c.x * scale_factor,
@@ -1844,7 +1938,7 @@ fn prepare_command_slice<'a, I>(
                 }
             }
         } else if cmd.kind() == RenderCommandKind::Text {
-            let text_clip = if cmd.has_clip() {
+            let text_clip = if has_clip {
                 let c = cmd.clip();
                 Some(crate::style::Rect {
                     x: c.x * scale_factor,
@@ -2230,6 +2324,171 @@ fn prepare_command_slice<'a, I>(
     apply_clip_radii(quad_instances, pending_clip_radii.take());
 }
 
+/// Whether the command draws a frosted-glass box, which blurs what is drawn
+/// before it.
+fn has_backdrop_blur(context: &crate::Context, cmd: &crate::render::RenderCommand<'_>) -> bool {
+    cmd.kind() == RenderCommandKind::DrawQuad
+        && context.effects.get(&cmd.node()).is_some_and(|e| {
+            e.filters.iter().any(|f| {
+                let Filter::Blur { vibrancy, .. } = *f;
+                vibrancy > 0.0
+            })
+        })
+}
+
+/// Prepares a draw list (see [`content_blur::Item`]): its commands, in runs,
+/// and a blurred group's texture where the group stands.
+#[allow(clippy::too_many_arguments)]
+fn prepare_items(
+    items: &[Item],
+    unclip: Option<crate::Node>,
+    cmds: &[crate::render::RenderCommand<'_>],
+    plan: Option<&BlurPlan>,
+    blur_slots: &[content_blur::Slot],
+    screen_width: u32,
+    screen_height: u32,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    context: &crate::Context,
+    quad_instances: &mut Vec<QuadInstance>,
+    draw_batches: &mut Vec<DrawBatch>,
+) {
+    let mut k = 0;
+    while k < items.len() {
+        let start = k;
+        while k < items.len() && matches!(items[k], Item::Cmd(_)) {
+            k += 1;
+        }
+        if k > start {
+            let run = items[start..k].iter().filter_map(|item| match *item {
+                Item::Cmd(i) => Some((i, cmds[i].clone())),
+                Item::Group(_) => None,
+            });
+            prepare_commands(
+                run,
+                unclip,
+                screen_width,
+                screen_height,
+                text_ranges,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                context,
+                quad_instances,
+                draw_batches,
+            );
+        }
+        if let Some(Item::Group(g)) = items.get(k).copied() {
+            if let Some(group) = plan.map(|p| &p.groups[g])
+                && group.is_visible()
+                && let Some(slot) = blur_slots.get(g)
+            {
+                draw_batches.push(DrawBatch::BlurredGroup {
+                    slot: g,
+                    immediate: content_blur::composite_immediate(
+                        group,
+                        slot,
+                        screen_width,
+                        screen_height,
+                    ),
+                    clip: group.clip,
+                });
+            }
+            k += 1;
+        }
+    }
+}
+
+impl Renderer {
+    /// Draws the frame's blurred groups (see [`encode_blur_groups`]).
+    fn draw_blur_groups(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: Option<&BlurPlan>,
+        group_batches: &[Vec<DrawBatch>],
+    ) {
+        if let Some(plan) = plan {
+            encode_blur_groups(
+                encoder,
+                plan,
+                group_batches,
+                self.size.width,
+                self.size.height,
+                &self.pipelines,
+                &self.text_batch.bind_group,
+                &self.quad_batch.buffer,
+                &self.canvas_textures,
+                &self.image_textures,
+                &self.svg_textures,
+                &self.content_blur,
+            );
+        }
+    }
+}
+
+/// Draws each blurred group into the scratch texture and blurs it into its
+/// slot, innermost first: a group draws its nested groups' results.
+#[allow(clippy::too_many_arguments)]
+fn encode_blur_groups(
+    encoder: &mut wgpu::CommandEncoder,
+    plan: &BlurPlan,
+    group_batches: &[Vec<DrawBatch>],
+    screen_width: u32,
+    screen_height: u32,
+    pipelines: &Pipelines,
+    text_bind_group: &wgpu::BindGroup,
+    quad_buffer: &wgpu::Buffer,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    content_blur: &ContentBlur,
+) {
+    for g in (0..plan.groups.len()).rev() {
+        let group = &plan.groups[g];
+        if !group.is_visible() {
+            continue;
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Content Blur Group Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: content_blur.scratch_view(),
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            // No frosted glass inside a blurred group: there is no backdrop
+            // to blur there.
+            execute_draw_batches(
+                &mut pass,
+                &group_batches[g],
+                screen_width,
+                screen_height,
+                pipelines,
+                &pipelines.dummy_solid_bind_group,
+                text_bind_group,
+                quad_buffer,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                &content_blur.slots,
+                None,
+            );
+        }
+        content_blur.blur(encoder, g, group);
+    }
+}
+
 fn prepare_debug_highlight(
     context: &crate::Context,
     quad_instances: &mut Vec<QuadInstance>,
@@ -2313,6 +2572,7 @@ fn execute_draw_batches<'a>(
     canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
     image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
     svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    blur_slots: &'a [content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
     let default_rect = (0, 0, screen_width.max(1), screen_height.max(1));
@@ -2331,6 +2591,7 @@ fn execute_draw_batches<'a>(
             DrawBatch::CanvasTexture { .. } => "canvas",
             DrawBatch::ImageTexture { .. } => "image",
             DrawBatch::SvgTexture { .. } => "svg",
+            DrawBatch::BlurredGroup { .. } => "blurred group",
         };
         match batch {
             DrawBatch::SolidQuads { start, count } => {
@@ -2457,6 +2718,35 @@ fn execute_draw_batches<'a>(
                 if let Some(svg_res) = svg_textures.get(node) {
                     render_pass.set_pipeline(&pipelines.texture);
                     render_pass.set_bind_group(0, &svg_res.bind_group, &[]);
+                    render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
+                    render_pass.draw(0..6, 0..1);
+                }
+            }
+            DrawBatch::BlurredGroup {
+                slot,
+                immediate,
+                clip,
+            } => {
+                if let Some(c) = clip {
+                    match compute_scissor_rect(*c, screen_width, screen_height) {
+                        Some((nx, ny, nw, nh)) => {
+                            render_pass.set_scissor_rect(nx, ny, nw, nh);
+                            current_scissor_is_default = false;
+                        }
+                        None => continue,
+                    }
+                } else if !current_scissor_is_default {
+                    render_pass.set_scissor_rect(
+                        default_rect.0,
+                        default_rect.1,
+                        default_rect.2,
+                        default_rect.3,
+                    );
+                    current_scissor_is_default = true;
+                }
+                if let Some(slot) = blur_slots.get(*slot) {
+                    render_pass.set_pipeline(&pipelines.texture);
+                    render_pass.set_bind_group(0, &slot.out().bind_group, &[]);
                     render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
                     render_pass.draw(0..6, 0..1);
                 }
@@ -3658,6 +3948,355 @@ fn object_fit_rect(
     };
     let (w, h) = (img_w * scale, img_h * scale);
     [(box_w - w) * 0.5, (box_h - h) * 0.5, w, h]
+}
+
+#[cfg(test)]
+mod content_blur_tests {
+    use super::*;
+    use crate::style::{Overflow, PositionStrategy, Size};
+    use crate::{Context, Style};
+
+    /// Draws `ctx`'s page as the renderer does, blurred groups included,
+    /// into a transparent `w` × `h` target, and reads back every pixel
+    /// (premultiplied, as source-over onto transparent leaves it). Fails on
+    /// a validation error. `None` without a GPU.
+    fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::IMMEDIATES,
+            required_limits: adapter.limits(),
+            ..Default::default()
+        }))
+        .ok()?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: w,
+            height: h,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let pipelines = Pipelines::new(&device, &config);
+        let atlas = Atlas::new(&device);
+        let text_batch = TextBatch::new(
+            &device,
+            &pipelines.text_bind_group_layout,
+            &atlas.view,
+            &atlas.sampler,
+        );
+        let mut quad_batch = QuadBatch::new(&device);
+        let mut content_blur =
+            ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
+
+        ctx.compute_layout(w as f32, h as f32);
+        ctx.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+        });
+        let cmds: Vec<_> = ctx.render_list().collect();
+        let plan = content_blur::plan(ctx, &cmds, w, h);
+        let all_items: Vec<Item>;
+        let top: &[Item] = match &plan {
+            Some(plan) => &plan.top,
+            None => {
+                all_items = (0..cmds.len()).map(Item::Cmd).collect();
+                &all_items
+            }
+        };
+        let (texts, canvases, images, svgs) = (
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let mut quads = Vec::new();
+        let mut group_batches = Vec::new();
+        if let Some(plan) = &plan {
+            content_blur.prepare(
+                &device,
+                &pipelines.texture_bind_group_layout,
+                &pipelines.texture_sampler,
+                w,
+                h,
+                &plan.groups,
+            );
+            for group in &plan.groups {
+                let mut batches = Vec::new();
+                prepare_items(
+                    &group.items,
+                    group.unclip,
+                    &cmds,
+                    Some(plan),
+                    &content_blur.slots,
+                    w,
+                    h,
+                    &texts,
+                    &canvases,
+                    &images,
+                    &svgs,
+                    ctx,
+                    &mut quads,
+                    &mut batches,
+                );
+                group_batches.push(batches);
+            }
+        }
+        let mut batches = Vec::new();
+        prepare_items(
+            top,
+            None,
+            &cmds,
+            plan.as_ref(),
+            &content_blur.slots,
+            w,
+            h,
+            &texts,
+            &canvases,
+            &images,
+            &svgs,
+            ctx,
+            &mut quads,
+            &mut batches,
+        );
+        quad_batch.ensure_capacity(&device, quads.len());
+        quad_batch.upload(&queue, &quads);
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        if let Some(plan) = &plan {
+            encode_blur_groups(
+                &mut encoder,
+                plan,
+                &group_batches,
+                w,
+                h,
+                &pipelines,
+                &text_batch.bind_group,
+                &quad_batch.buffer,
+                &canvases,
+                &images,
+                &svgs,
+                &content_blur,
+            );
+        }
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            execute_draw_batches(
+                &mut pass,
+                &batches,
+                w,
+                h,
+                &pipelines,
+                &pipelines.dummy_solid_bind_group,
+                &text_batch.bind_group,
+                &quad_batch.buffer,
+                &canvases,
+                &images,
+                &svgs,
+                &content_blur.slots,
+                None,
+            );
+        }
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let error = pollster::block_on(scope.pop());
+        assert!(error.is_none(), "{error:?}");
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let data = readback.slice(..).get_mapped_range().ok()?;
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row = &data[(y * bytes_per_row) as usize..];
+            pixels.extend((0..w).map(|x| {
+                let i = (x * 4) as usize;
+                [row[i], row[i + 1], row[i + 2], row[i + 3]]
+            }));
+        }
+        Some(pixels)
+    }
+
+    /// A white `w` × `h` box at (`x`, `y`) in its parent, blurred by `blur`.
+    fn white(ctx: &mut Context, x: f32, y: f32, w: f32, h: f32, blur: f32) -> crate::Node {
+        let n = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().top(y).left(x))
+            .width(Size::px(w))
+            .height(Size::px(h))
+            .bg_color(crate::Color::white)
+            .blur(blur)
+            .apply_to_node(ctx, n);
+        n
+    }
+
+    fn page(ctx: &mut Context, w: f32, h: f32) -> crate::Node {
+        let n = ctx.create_node();
+        Style::new()
+            .width(Size::px(w))
+            .height(Size::px(h))
+            .apply_to_node(ctx, n);
+        ctx.root_attach(n);
+        n
+    }
+
+    /// A box blurred by 4 px spreads like a Gaussian of sigma 4: half its
+    /// coverage at its edge, about 3 % two sigma out, nothing past three,
+    /// and the same total. Its colour stays white wherever it shows (no
+    /// dark fringe: the blur runs on premultiplied colours).
+    #[test]
+    fn test_content_blur_spreads_like_a_gaussian() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx, 100.0, 100.0);
+        let b = white(&mut ctx, 40.0, 40.0, 20.0, 20.0, 4.0);
+        root.append(&mut ctx, b);
+        let Some(px) = render_page(&mut ctx, 100, 100) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let at = |x: u32, y: u32| px[(y * 100 + x) as usize];
+        let alpha = |x: u32| at(x, 50)[3] as i32;
+
+        // Φ(2.375)·… ≈ 0.987 along each axis.
+        assert!((243..=253).contains(&alpha(50)), "centre {}", alpha(50));
+        // The edge: 0.55 (the texel's own weight halves) × 0.987.
+        assert!((128..=148).contains(&alpha(40)), "edge {}", alpha(40));
+        assert!((128..=148).contains(&alpha(59)), "far edge {}", alpha(59));
+        // Two sigma out: about 3 %.
+        assert!((3..=14).contains(&alpha(32)), "2 sigma {}", alpha(32));
+        // Past three sigma: nothing.
+        assert_eq!(alpha(26), 0);
+        assert_eq!(alpha(74), 0);
+        // The row holds the box's coverage: 20 px × 0.987.
+        let total: i32 = (0..100).map(alpha).sum();
+        assert!((4900..=5150).contains(&total), "total {total}");
+        // White: premultiplied, so each channel equals alpha.
+        for x in [32, 40, 50] {
+            let [r, g, b, a] = at(x, 50);
+            assert!(
+                r.abs_diff(a) <= 2 && g == r && b == r,
+                "{x}: {:?}",
+                at(x, 50)
+            );
+        }
+        // An unblurred page around it stays as it was: nothing above.
+        assert_eq!(at(50, 20)[3], 0);
+    }
+
+    /// A blurred box half out of an `overflow: hidden` parent blurs in what
+    /// the clip hides (as CSS does), then is cut by the clip.
+    #[test]
+    fn test_content_blur_blurs_past_the_clip_then_clips() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx, 100.0, 60.0);
+        let clip = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().top(0.0).left(0.0))
+            .width(Size::px(50.0))
+            .height(Size::px(60.0))
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, clip);
+        let b = white(&mut ctx, 40.0, 10.0, 40.0, 40.0, 4.0);
+        root.append(&mut ctx, clip);
+        clip.append(&mut ctx, b);
+        let Some(px) = render_page(&mut ctx, 100, 60) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let alpha = |x: u32| px[(30 * 100 + x) as usize][3];
+        // 5 px inside the box: 1 − Φ(−1.375) ≈ 0.915 with the hidden part,
+        // 0.785 (200) were it cut off before the blur.
+        assert!(alpha(45) >= 222, "inside the clip {}", alpha(45));
+        // Past the clip: nothing.
+        assert_eq!(alpha(50), 0);
+        assert_eq!(alpha(60), 0);
+    }
+
+    /// Groups nest: a blurred box inside a blurred box is blurred twice, and
+    /// an unblurred sibling stays sharp.
+    #[test]
+    fn test_nested_content_blurs() {
+        let mut ctx = Context::new();
+        let root = page(&mut ctx, 100.0, 100.0);
+        let outer = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().top(0.0).left(0.0))
+            .width(Size::px(60.0))
+            .height(Size::px(100.0))
+            .blur(2.0)
+            .apply_to_node(&mut ctx, outer);
+        let inner = white(&mut ctx, 20.0, 40.0, 20.0, 20.0, 2.0);
+        let sharp = white(&mut ctx, 70.0, 40.0, 20.0, 20.0, 0.0);
+        root.append(&mut ctx, outer);
+        outer.append(&mut ctx, inner);
+        root.append(&mut ctx, sharp);
+        let Some(px) = render_page(&mut ctx, 100, 100) else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let alpha = |x: u32| px[(50 * 100 + x) as usize][3] as i32;
+        // Two blurs of sigma 2 make one of sigma 2√2 ≈ 2.83: at 4 px out,
+        // 1 − Φ(1.59) ≈ 0.056 (and 0.0013 for sigma 2 alone).
+        assert!((8..=22).contains(&alpha(15)), "4 px out {}", alpha(15));
+        // The sibling's edge is crisp: its own anti-aliasing only, under a
+        // pixel wide.
+        assert_eq!(alpha(68), 0);
+        assert_eq!(alpha(71), 255);
+    }
 }
 
 #[cfg(test)]

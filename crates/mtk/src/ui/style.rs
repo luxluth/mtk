@@ -299,6 +299,7 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
         TransitionProperty::Opacity => {
             (a.base_effects.opacity - b.base_effects.opacity).abs() > 1e-4
         }
+        TransitionProperty::Blur => (a.base_effects.blur - b.base_effects.blur).abs() > 1e-4,
         TransitionProperty::Transform => a.base_effects.transform != b.base_effects.transform,
         TransitionProperty::Background => a.base_effects.background != b.base_effects.background,
         TransitionProperty::BorderColor => {
@@ -346,6 +347,7 @@ fn copy_property(prop: TransitionProperty, from: &Style, to: &mut Style) {
     match prop {
         TransitionProperty::All => *to = from.clone(),
         TransitionProperty::Opacity => te.opacity = fe.opacity,
+        TransitionProperty::Blur => te.blur = fe.blur,
         TransitionProperty::Transform => te.transform = fe.transform.clone(),
         TransitionProperty::Background => te.background = fe.background.clone(),
         TransitionProperty::BorderColor => te.border.color = fe.border.color,
@@ -824,7 +826,7 @@ mod tests {
             Style::new()
                 .width(Size::px(720.0))
                 .padding(Edges::all(22.0))
-                .blur(0.65),
+                .backdrop_blur(0.65),
         ),));
 
         let element = View::<()>::build(&view, &mut ctx);
@@ -1303,6 +1305,39 @@ mod tests {
             },
             ctx,
         );
+    }
+
+    /// A content blur eases with `TransitionProperty::Blur`, jumps without
+    /// it, and a hover style that sets no blur keeps the base one.
+    #[test]
+    fn test_blur_transitions() {
+        let styled = |rule: bool| {
+            let mut style = Style::new().blur(1.0).on_hover(|s| s.blur(6.0));
+            if rule {
+                style = style.transition(TransitionProperty::Blur, 4000.0, Curve::linear());
+            }
+            crate::ui::widgets::container((text::<_, ()>("test"),)).style(style)
+        };
+
+        let mut ctx = Context::new();
+        let eased = styled(true);
+        let mut el = View::<()>::build(&eased, &mut ctx);
+        let node = View::<()>::get_node(&eased, &el);
+        assert_eq!(node.get_effects(&ctx).unwrap().blur, 1.0);
+        hover(&eased, &mut el, &mut ctx);
+        let blur = node.get_effects(&ctx).unwrap().blur;
+        assert!((1.0..6.0).contains(&blur), "blur {blur}");
+        assert!(el.1.is_animating);
+
+        let mut ctx = Context::new();
+        let jumps = styled(false);
+        let mut el = View::<()>::build(&jumps, &mut ctx);
+        let node = View::<()>::get_node(&jumps, &el);
+        hover(&jumps, &mut el, &mut ctx);
+        assert_eq!(node.get_effects(&ctx).unwrap().blur, 6.0);
+
+        let kept = Style::new().blur(3.0).merge(Style::new().opacity(0.5));
+        assert_eq!(kept.base_effects.blur, 3.0);
     }
 
     /// Two rules, two clocks: a 4 s fade and a 350 ms spring changed
