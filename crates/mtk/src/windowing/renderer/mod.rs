@@ -428,11 +428,22 @@ impl Renderer {
                 self.size.height,
                 &plan.groups,
             );
+            evaluate_blur_group_caches(
+                plan,
+                &cmds,
+                context,
+                self.atlas.generation,
+                self.no_cache,
+                &self.canvas_textures,
+                &self.image_textures,
+                &self.svg_textures,
+                &mut self.content_blur,
+            );
             if group_batches.len() < plan.groups.len() {
                 group_batches.resize_with(plan.groups.len(), Vec::new);
             }
             for (g, group) in plan.groups.iter().enumerate() {
-                if group.is_visible() {
+                if group.is_visible() && self.content_blur.is_group_dirty(g) {
                     prepare_items(
                         &group.items,
                         group.unclip,
@@ -487,7 +498,7 @@ impl Renderer {
                 .ensure_capacity(&self.device, quad_instances.len());
             self.quad_batch.upload(&self.queue, &quad_instances);
             self.count_quads(&quad_instances);
-            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches, &quad_instances);
+            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
 
             // Ensure offscreen scene target and blur pyramid match window size
             let scene_resized = self.scene.resize(
@@ -687,7 +698,7 @@ impl Renderer {
                 .ensure_capacity(&self.device, quad_instances.len());
             self.quad_batch.upload(&self.queue, &quad_instances);
             self.count_quads(&quad_instances);
-            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches, &quad_instances);
+            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
 
             {
                 let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1202,6 +1213,28 @@ fn push_solid_quad(
 /// corner it shares with the padding box of a rounded `overflow: hidden`
 /// ancestor, starting from `clip_node`, the innermost one. A corner an outer
 /// clip cuts off stays square, as does one under a rotated or skewed clip.
+/// Whether `node` gets the focus ring: it holds focus and no modal or
+/// blocking layer that leaves it out is showing.
+fn focus_ring_visible(context: &crate::Context, node: crate::Node) -> bool {
+    if Some(node) != context.focused_node() {
+        return false;
+    }
+    let layer_root = if context.modal_layer.state.visible {
+        Some(context.modal_layer.state.root_node)
+    } else {
+        context
+            .intermediate_layers
+            .iter()
+            .rfind(|l| l.state.visible && l.blocking)
+            .map(|l| l.state.root_node)
+    };
+    match layer_root {
+        None => true,
+        Some(Some(root)) => node == root || node.is_descendant_of(context, root),
+        Some(None) => false,
+    }
+}
+
 fn rounded_clip_radii(
     context: &crate::Context,
     clip_node: crate::Node,
@@ -1800,57 +1833,35 @@ fn prepare_commands<'a, I>(
                 }
             }
 
-            if Some(node) == context.focused_node() {
-                let should_render = if context.modal_layer.state.visible {
-                    if let Some(modal_root) = context.modal_layer.state.root_node {
-                        node.is_descendant_of(context, modal_root) || node == modal_root
-                    } else {
-                        false
-                    }
-                } else if let Some(inter) = context
-                    .intermediate_layers
-                    .iter()
-                    .rfind(|l| l.state.visible && l.blocking)
-                {
-                    if let Some(inter_root) = inter.state.root_node {
-                        node.is_descendant_of(context, inter_root) || node == inter_root
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                };
-
-                if should_render {
-                    let ring_thickness = 2.0 * scale_factor;
-                    let ring_radii = [
-                        border_radii[0] + ring_thickness,
-                        border_radii[1] + ring_thickness,
-                        border_radii[2] + ring_thickness,
-                        border_radii[3] + ring_thickness,
-                    ];
-                    let ring_quad = QuadInstance::solid(
-                        [scaled_x - ring_thickness, scaled_y - ring_thickness],
-                        [
-                            scaled_w + ring_thickness * 2.0,
-                            scaled_h + ring_thickness * 2.0,
-                        ],
-                        [0.0; 4],
-                        ring_radii,
-                        [0.0, 0.47, 1.0, 1.0],
-                        [ring_thickness; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, effective_alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        ring_quad.with_transform(&world),
-                    );
-                }
+            if focus_ring_visible(context, node) {
+                let ring_thickness = 2.0 * scale_factor;
+                let ring_radii = [
+                    border_radii[0] + ring_thickness,
+                    border_radii[1] + ring_thickness,
+                    border_radii[2] + ring_thickness,
+                    border_radii[3] + ring_thickness,
+                ];
+                let ring_quad = QuadInstance::solid(
+                    [scaled_x - ring_thickness, scaled_y - ring_thickness],
+                    [
+                        scaled_w + ring_thickness * 2.0,
+                        scaled_h + ring_thickness * 2.0,
+                    ],
+                    [0.0; 4],
+                    ring_radii,
+                    [0.0, 0.47, 1.0, 1.0],
+                    [ring_thickness; 4],
+                    [0.0; 4],
+                    [0.0; 4],
+                    [0.0, 0.0, 0.0, effective_alpha],
+                    [0.0; 4],
+                    clip_rect,
+                );
+                push_solid_quad(
+                    quad_instances,
+                    draw_batches,
+                    ring_quad.with_transform(&world),
+                );
             }
         } else if cmd.kind() == RenderCommandKind::Text {
             let text_clip = if has_clip {
@@ -2613,17 +2624,12 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         plan: Option<&BlurPlan>,
         group_batches: &[Vec<DrawBatch>],
-        quad_instances: &[QuadInstance],
     ) {
         if let Some(plan) = plan {
             let (redrawn, cached) = encode_blur_groups(
                 encoder,
                 plan,
                 group_batches,
-                quad_instances,
-                &self.text_batch.scratch_instances,
-                self.atlas.generation,
-                self.no_cache,
                 self.size.width,
                 self.size.height,
                 &self.pipelines,
@@ -2641,6 +2647,413 @@ impl Renderer {
     }
 }
 
+/// Evaluates local-space content signatures for each blurred group (innermost
+/// first) so groups that only moved by pure translation reuse their cached
+/// `out` texture at the shifted screen offset without re-preparing batches or
+/// re-running Gaussian passes.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_blur_group_caches(
+    plan: &BlurPlan,
+    cmds: &[crate::render::RenderCommand<'_>],
+    context: &crate::Context,
+    atlas_generation: u64,
+    no_cache: bool,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    content_blur: &mut ContentBlur,
+) {
+    for g in (0..plan.groups.len()).rev() {
+        let group = &plan.groups[g];
+        let Some(&slot_idx) = content_blur.group_slots.get(g) else {
+            continue;
+        };
+        if !group.is_visible() {
+            content_blur.slots[slot_idx].dirty = false;
+            continue;
+        }
+
+        let sig = group_local_signature(
+            g,
+            plan,
+            cmds,
+            context,
+            atlas_generation,
+            canvas_textures,
+            image_textures,
+            svg_textures,
+            content_blur,
+        );
+
+        let slot = &mut content_blur.slots[slot_idx];
+        if !no_cache && slot.signature == Some(sig) {
+            slot.dirty = false;
+            let dx = group.origin_phys[0] - slot.captured_origin[0];
+            let dy = group.origin_phys[1] - slot.captured_origin[1];
+            slot.draw_pos = [
+                slot.captured_bounds[0] as f32 + dx,
+                slot.captured_bounds[1] as f32 + dy,
+            ];
+        } else {
+            slot.dirty = true;
+            slot.pending_sig = sig;
+            slot.captured_origin = group.origin_phys;
+            slot.captured_bounds = group.bounds;
+            slot.draw_pos = [group.bounds[0] as f32, group.bounds[1] as f32];
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn group_local_signature(
+    g: usize,
+    plan: &BlurPlan,
+    cmds: &[crate::render::RenderCommand<'_>],
+    context: &crate::Context,
+    atlas_generation: u64,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    content_blur: &ContentBlur,
+) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+
+    #[inline]
+    fn q64(v: f32) -> i64 {
+        (v as f64 * 64.0).round() as i64
+    }
+
+    fn hash_color(h: &mut impl Hasher, c: crate::Color) {
+        c.r.to_bits().hash(h);
+        c.g.to_bits().hash(h);
+        c.b.to_bits().hash(h);
+        c.a.to_bits().hash(h);
+    }
+
+    fn hash_radius(
+        h: &mut impl Hasher,
+        r: &crate::effects::Radius,
+        w: f32,
+        bh: f32,
+        units: &crate::style::UnitContext,
+    ) {
+        let c = r.resolve(w, bh, units);
+        c.tl.to_bits().hash(h);
+        c.tr.to_bits().hash(h);
+        c.br.to_bits().hash(h);
+        c.bl.to_bits().hash(h);
+    }
+
+    fn hash_shadow(
+        h: &mut impl Hasher,
+        s: &crate::effects::BoxShadow,
+        w: f32,
+        bh: f32,
+        units: &crate::style::UnitContext,
+    ) {
+        hash_color(h, s.color);
+        s.offset[0].resolve(w, units).to_bits().hash(h);
+        s.offset[1].resolve(bh, units).to_bits().hash(h);
+        let basis = w.min(bh);
+        s.blur_radius.resolve(basis, units).to_bits().hash(h);
+        s.spread_radius.resolve(basis, units).to_bits().hash(h);
+        s.inset.hash(h);
+    }
+
+    fn hash_effects(
+        h: &mut impl Hasher,
+        eff: Option<&crate::effects::Effects>,
+        w: f32,
+        bh: f32,
+        units: &crate::style::UnitContext,
+    ) {
+        let Some(e) = eff else {
+            0u8.hash(h);
+            return;
+        };
+        1u8.hash(h);
+        match &e.background {
+            crate::colors::Background::Color(c) => {
+                0u8.hash(h);
+                hash_color(h, *c);
+            }
+            crate::colors::Background::Linear(l) => {
+                1u8.hash(h);
+                l.angle.to_bits().hash(h);
+                l.stops.len().hash(h);
+                for st in &l.stops {
+                    st.position.to_bits().hash(h);
+                    hash_color(h, st.color);
+                }
+            }
+            crate::colors::Background::Radial(r) => {
+                2u8.hash(h);
+                r.center.0.to_bits().hash(h);
+                r.center.1.to_bits().hash(h);
+                r.radius.to_bits().hash(h);
+                r.stops.len().hash(h);
+                for st in &r.stops {
+                    st.position.to_bits().hash(h);
+                    hash_color(h, st.color);
+                }
+            }
+        }
+        (e.background_clip as u8).hash(h);
+        hash_color(h, e.border.color);
+        hash_radius(h, &e.border.radius, w, bh, units);
+        hash_shadow(h, &e.box_shadow, w, bh, units);
+        e.additional_shadows.len().hash(h);
+        for s in &e.additional_shadows {
+            hash_shadow(h, s, w, bh, units);
+        }
+    }
+
+    fn hash_text_style(
+        h: &mut impl Hasher,
+        ts: &crate::style::TextStyle,
+        units: &crate::style::UnitContext,
+    ) {
+        ts.font_px(units).to_bits().hash(h);
+        ts.line_height.resolve().to_bits().hash(h);
+        hash_color(h, ts.color);
+        ts.font_family.hash(h);
+        ts.font_weight.value().to_bits().hash(h);
+        std::mem::discriminant(&ts.font_style).hash(h);
+        std::mem::discriminant(&ts.alignment).hash(h);
+        std::mem::discriminant(&ts.vertical_alignment).hash(h);
+        ts.wrap.hash(h);
+        std::mem::discriminant(&ts.overflow_wrap).hash(h);
+        hash_color(h, ts.selection_color);
+        hash_color(h, ts.selection_bg);
+        match ts.caret_color {
+            Some(c) => {
+                1u8.hash(h);
+                hash_color(h, c);
+            }
+            None => 0u8.hash(h),
+        }
+        ts.strikethrough.hash(h);
+        ts.underline.hash(h);
+    }
+
+    let group = &plan.groups[g];
+    let scale = context.scale_factor.max(0.1);
+    let units = context.units();
+    let [ox, oy] = group.origin_phys;
+
+    let state = foldhash::fast::FixedState::with_seed(0x4c4f_4341_4c5f_424c);
+    let mut h = state.build_hasher();
+
+    scale.to_bits().hash(&mut h);
+    for v in group.linear_transform {
+        v.to_bits().hash(&mut h);
+    }
+    group.sigma.to_bits().hash(&mut h);
+    group.downscale.hash(&mut h);
+    group.truncation.hash(&mut h);
+    group.items.len().hash(&mut h);
+
+    for item in &group.items {
+        match *item {
+            Item::Group(cg) => {
+                0u8.hash(&mut h);
+                let child = &plan.groups[cg];
+                let child_sig = content_blur.group_slot(cg).and_then(|(_, s)| {
+                    if s.dirty {
+                        Some(s.pending_sig)
+                    } else {
+                        s.signature
+                    }
+                });
+                child_sig.hash(&mut h);
+                q64(child.origin_phys[0] - ox).hash(&mut h);
+                q64(child.origin_phys[1] - oy).hash(&mut h);
+                child.downscale.hash(&mut h);
+                if child.unclip != group.unclip
+                    && let Some(cl) = child.clip
+                {
+                    1u8.hash(&mut h);
+                    q64(cl.x - ox).hash(&mut h);
+                    q64(cl.y - oy).hash(&mut h);
+                    q64(cl.w).hash(&mut h);
+                    q64(cl.h).hash(&mut h);
+                    for r in child.clip_radii {
+                        r.to_bits().hash(&mut h);
+                    }
+                } else {
+                    0u8.hash(&mut h);
+                }
+            }
+            Item::Cmd(i) => {
+                1u8.hash(&mut h);
+                let cmd = &cmds[i];
+                let node = cmd.node();
+                std::mem::discriminant(&cmd.kind()).hash(&mut h);
+
+                let w = cmd.transform();
+                w.a.to_bits().hash(&mut h);
+                w.b.to_bits().hash(&mut h);
+                w.c.to_bits().hash(&mut h);
+                w.d.to_bits().hash(&mut h);
+
+                let c = cmd.computed();
+                let (sx, sy) = w.apply(c.x, c.y);
+                q64(sx * scale - ox).hash(&mut h);
+                q64(sy * scale - oy).hash(&mut h);
+                c.w.to_bits().hash(&mut h);
+                c.h.to_bits().hash(&mut h);
+                c.padding.top.to_bits().hash(&mut h);
+                c.padding.right.to_bits().hash(&mut h);
+                c.padding.bottom.to_bits().hash(&mut h);
+                c.padding.left.to_bits().hash(&mut h);
+                c.border.top.to_bits().hash(&mut h);
+                c.border.right.to_bits().hash(&mut h);
+                c.border.bottom.to_bits().hash(&mut h);
+                c.border.left.to_bits().hash(&mut h);
+
+                if cmd.has_clip() && cmd.clip_node() != group.unclip {
+                    1u8.hash(&mut h);
+                    let cl = cmd.clip();
+                    q64(cl.x * scale - ox).hash(&mut h);
+                    q64(cl.y * scale - oy).hash(&mut h);
+                    q64(cl.w * scale).hash(&mut h);
+                    q64(cl.h * scale).hash(&mut h);
+                    if let Some(cn) = cmd.clip_node() {
+                        for r in rounded_clip_radii(context, cn, cl) {
+                            r.to_bits().hash(&mut h);
+                        }
+                    }
+                } else {
+                    0u8.hash(&mut h);
+                }
+
+                compute_effective_opacity(context, node)
+                    .to_bits()
+                    .hash(&mut h);
+                (context.highlight_node == Some(node)).hash(&mut h);
+
+                match cmd.kind() {
+                    RenderCommandKind::DrawQuad => {
+                        let effects = context.effects.get(&node);
+                        let suppressed = context.morph_suppressed_nodes.contains(&node);
+                        suppressed.hash(&mut h);
+                        if !suppressed {
+                            hash_effects(&mut h, effects, c.w, c.h, &units);
+                        }
+                        if let Some(e) = effects {
+                            e.filters.len().hash(&mut h);
+                            for f in &e.filters {
+                                match *f {
+                                    Filter::Blur {
+                                        vibrancy,
+                                        vibrancy_darkness,
+                                        passes,
+                                    } => {
+                                        vibrancy.to_bits().hash(&mut h);
+                                        vibrancy_darkness.to_bits().hash(&mut h);
+                                        passes.to_bits().hash(&mut h);
+                                    }
+                                }
+                            }
+                        }
+                        focus_ring_visible(context, node).hash(&mut h);
+                        if let Some(r) = canvas_textures.get(&node) {
+                            1u8.hash(&mut h);
+                            (r.revision, r.width, r.height).hash(&mut h);
+                            canvas_premultiplied_mode(context, node)
+                                .to_bits()
+                                .hash(&mut h);
+                        } else if let Some(r) = image_textures.get(&node) {
+                            2u8.hash(&mut h);
+                            r.image_id.hash(&mut h);
+                            context
+                                .images
+                                .borrow()
+                                .get(&node)
+                                .map(|(data, fit)| {
+                                    (data.width, data.height, std::mem::discriminant(fit))
+                                })
+                                .hash(&mut h);
+                        } else if let Some(r) = svg_textures.get(&node) {
+                            3u8.hash(&mut h);
+                            r.revision.hash(&mut h);
+                        } else {
+                            0u8.hash(&mut h);
+                        }
+                    }
+                    RenderCommandKind::Text => {
+                        atlas_generation.hash(&mut h);
+                        node.get_text(context).hash(&mut h);
+                        (Some(node) == context.focused_node()).hash(&mut h);
+                        if let Some(cs) = node.get_constraints(context) {
+                            cs.scroll.x.to_bits().hash(&mut h);
+                            cs.scroll.y.to_bits().hash(&mut h);
+                        }
+                        if let Some(info) = node.get_text_userdata::<crate::TextRenderInfo>(context)
+                        {
+                            1u8.hash(&mut h);
+                            hash_text_style(&mut h, &info.style, &units);
+                            info.cursor.hash(&mut h);
+                            info.selection.hash(&mut h);
+                            info.preedit_range.hash(&mut h);
+                            info.spans.len().hash(&mut h);
+                            for sp in &info.spans {
+                                sp.range.hash(&mut h);
+                                match sp.style.color {
+                                    Some(col) => {
+                                        1u8.hash(&mut h);
+                                        hash_color(&mut h, col);
+                                    }
+                                    None => 0u8.hash(&mut h),
+                                }
+                                sp.style
+                                    .font_weight
+                                    .map(|fw| fw.value().to_bits())
+                                    .hash(&mut h);
+                                sp.style
+                                    .font_style
+                                    .map(|fs| std::mem::discriminant(&fs))
+                                    .hash(&mut h);
+                                sp.style.font_size.map(f32::to_bits).hash(&mut h);
+                                sp.style.underline.hash(&mut h);
+                                sp.style.strikethrough.hash(&mut h);
+                            }
+                        } else if let Some(ts) =
+                            node.get_text_userdata::<crate::style::TextStyle>(context)
+                        {
+                            2u8.hash(&mut h);
+                            hash_text_style(&mut h, ts, &units);
+                        } else {
+                            0u8.hash(&mut h);
+                        }
+                        let rs = self::text_batch::node_render_state(context, node);
+                        hash_effects(&mut h, rs.clip_text, c.w, c.h, &units);
+                    }
+                    RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH => {
+                        c.content_w.to_bits().hash(&mut h);
+                        c.content_h.to_bits().hash(&mut h);
+                        if let Some(cs) = node.get_constraints(context) {
+                            cs.scroll.x.to_bits().hash(&mut h);
+                            cs.scroll.y.to_bits().hash(&mut h);
+                        }
+                        if let Some(sb) = context.scrollbars.get(&node) {
+                            sb.width.to_bits().hash(&mut h);
+                            sb.margin.to_bits().hash(&mut h);
+                            sb.gap.to_bits().hash(&mut h);
+                            hash_color(&mut h, sb.thumb_color);
+                            if let Some(tc) = sb.track_color {
+                                hash_color(&mut h, tc);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    h.finish()
+}
+
 /// Draws each dirty blurred group into the scratch texture and blurs it into its
 /// slot, innermost first; clean groups keep their cached `out` texture.
 /// Returns `(redrawn_groups, cached_groups)`.
@@ -2649,10 +3062,6 @@ fn encode_blur_groups(
     encoder: &mut wgpu::CommandEncoder,
     plan: &BlurPlan,
     group_batches: &[Vec<DrawBatch>],
-    quad_instances: &[QuadInstance],
-    text_instances: &[self::text_batch::TextInstance],
-    atlas_generation: u64,
-    no_cache: bool,
     screen_width: u32,
     screen_height: u32,
     pipelines: &Pipelines,
@@ -2664,8 +3073,6 @@ fn encode_blur_groups(
     content_blur: &mut ContentBlur,
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) -> (u32, u32) {
-    use std::hash::{BuildHasher, Hash, Hasher};
-
     let mut redrawn = 0u32;
     let mut cached = 0u32;
 
@@ -2678,30 +3085,7 @@ fn encode_blur_groups(
             continue;
         };
 
-        let group_seed = {
-            let state = foldhash::fast::FixedState::with_seed(0x4752_4f55_505f_424c);
-            let mut h = state.build_hasher();
-            group.bounds.hash(&mut h);
-            group.sigma.to_bits().hash(&mut h);
-            group.downscale.hash(&mut h);
-            let out = content_blur.slots[slot_idx].out();
-            out.width.hash(&mut h);
-            out.height.hash(&mut h);
-            h.finish()
-        };
-        let sig = batches_signature(
-            group_seed,
-            &group_batches[g],
-            quad_instances,
-            text_instances,
-            atlas_generation,
-            canvas_textures,
-            image_textures,
-            svg_textures,
-            &content_blur.slots,
-        );
-
-        if !no_cache && content_blur.slots[slot_idx].signature == Some(sig) {
+        if !content_blur.slots[slot_idx].dirty {
             cached += 1;
             continue;
         }
@@ -2742,7 +3126,8 @@ fn encode_blur_groups(
             );
         }
         content_blur.blur(encoder, slot_idx, group, timer.as_deref_mut());
-        content_blur.slots[slot_idx].signature = Some(sig);
+        content_blur.slots[slot_idx].signature = Some(content_blur.slots[slot_idx].pending_sig);
+        content_blur.slots[slot_idx].dirty = false;
         redrawn += 1;
     }
 
@@ -4288,6 +4673,17 @@ mod content_blur_tests {
                 h,
                 &plan.groups,
             );
+            evaluate_blur_group_caches(
+                plan,
+                &cmds,
+                ctx,
+                atlas.generation,
+                true,
+                &canvases,
+                &images,
+                &svgs,
+                &mut content_blur,
+            );
             for group in &plan.groups {
                 let mut batches = Vec::new();
                 prepare_items(
@@ -4351,10 +4747,6 @@ mod content_blur_tests {
                 &mut encoder,
                 plan,
                 &group_batches,
-                &quads,
-                &text_batch.scratch_instances,
-                atlas.generation,
-                false,
                 w,
                 h,
                 &pipelines,
@@ -4948,24 +5340,37 @@ mod dirty_caching_tests {
                 h,
                 &plan.groups,
             );
-            for group in &plan.groups {
+            evaluate_blur_group_caches(
+                &plan,
+                &cmds,
+                ctx,
+                atlas.generation,
+                false,
+                &canvases,
+                &images,
+                &svgs,
+                &mut content_blur,
+            );
+            for (g, group) in plan.groups.iter().enumerate() {
                 let mut batches = Vec::new();
-                prepare_items(
-                    &group.items,
-                    group.unclip,
-                    &cmds,
-                    Some(&plan),
-                    &content_blur,
-                    w,
-                    h,
-                    &texts,
-                    &canvases,
-                    &images,
-                    &svgs,
-                    ctx,
-                    &mut quads,
-                    &mut batches,
-                );
+                if group.is_visible() && content_blur.is_group_dirty(g) {
+                    prepare_items(
+                        &group.items,
+                        group.unclip,
+                        &cmds,
+                        Some(&plan),
+                        &content_blur,
+                        w,
+                        h,
+                        &texts,
+                        &canvases,
+                        &images,
+                        &svgs,
+                        ctx,
+                        &mut quads,
+                        &mut batches,
+                    );
+                }
                 group_batches.push(batches);
             }
             let mut batches = Vec::new();
@@ -5009,10 +5414,6 @@ mod dirty_caching_tests {
                 &mut encoder,
                 &plan,
                 &group_batches,
-                &quads,
-                &text_batch.scratch_instances,
-                atlas.generation,
-                false,
                 w,
                 h,
                 &pipelines,
@@ -5359,9 +5760,20 @@ mod dirty_caching_tests {
                     h,
                     &plan.groups,
                 );
-                for group in &plan.groups {
+                evaluate_blur_group_caches(
+                    plan,
+                    &cmds,
+                    ctx,
+                    self.atlas.generation,
+                    self.no_cache,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &mut self.content_blur,
+                );
+                for (g, group) in plan.groups.iter().enumerate() {
                     let mut b = Vec::new();
-                    if group.is_visible() {
+                    if group.is_visible() && self.content_blur.is_group_dirty(g) {
                         prepare_items(
                             &group.items,
                             group.unclip,
@@ -5418,10 +5830,6 @@ mod dirty_caching_tests {
                         &mut encoder,
                         plan,
                         &group_batches,
-                        &quads,
-                        &self.text_batch.scratch_instances,
-                        self.atlas.generation,
-                        self.no_cache,
                         w,
                         h,
                         &self.pipelines,
@@ -5568,10 +5976,6 @@ mod dirty_caching_tests {
                         &mut encoder,
                         plan,
                         &group_batches,
-                        &quads,
-                        &self.text_batch.scratch_instances,
-                        self.atlas.generation,
-                        self.no_cache,
                         w,
                         h,
                         &self.pipelines,
@@ -5921,5 +6325,140 @@ mod dirty_caching_tests {
             t_uncached.as_secs_f64() * 1000.0 / 20.0,
             t_cached.as_secs_f64() * 1000.0 / 20.0,
         );
+    }
+
+    #[test]
+    fn test_content_blur_scrolling_hits_cache_on_moved_groups() {
+        use crate::style::TextStyle;
+
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let (w, h) = (360u32, 420u32);
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+        let setup_lyrics = || -> (Context, Node, Vec<Node>) {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(w as f32))
+                .height(Size::px(h as f32))
+                .bg_color(Color::from_rgba8(15, 18, 28, 255))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            let col = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(30.0).top(60.0))
+                .width(Size::px(300.0))
+                .height(Size::px(300.0))
+                .gap(4.0)
+                .apply_to_node(&mut ctx, col);
+            root.append(&mut ctx, col);
+
+            let mut lines = Vec::new();
+            for i in 0..12 {
+                let line = ctx.create_node();
+                line.set_text_with_userdata(
+                    &mut ctx,
+                    &format!("Out-of-focus lyric line {i}"),
+                    TextStyle {
+                        font_size: crate::style::Length::Px(14.0),
+                        color: Color::from_rgba8(230, 236, 248, 255),
+                        ..Default::default()
+                    },
+                );
+                Style::new()
+                    .width(Size::px(240.0))
+                    .height(Size::px(18.0))
+                    .bg_color(Color::from_rgba8(40, 50, 80, 120))
+                    .blur(2.5 + (i % 3) as f32)
+                    .apply_to_node(&mut ctx, line);
+                col.append(&mut ctx, line);
+                lines.push(line);
+            }
+            (ctx, col, lines)
+        };
+
+        let (mut ctx_c, col_c, lines_c) = setup_lyrics();
+        let (mut ctx_u, col_u, lines_u) = setup_lyrics();
+
+        // Frame 0: initial blur populates all 12 slots.
+        let (px0_c, (_, redrawn0, cached0, _)) = pipe_cached.render(&mut ctx_c);
+        let (px0_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!((redrawn0, cached0), (12, 0));
+        assert_eq!(px0_c, px0_u);
+
+        // Integer translation: 0 redrawn, 12 cached, bit-exact pixel parity!
+        for col in [(col_c, &mut ctx_c), (col_u, &mut ctx_u)] {
+            col.0.update_effects(col.1, |e| {
+                e.transform.translate = [
+                    crate::style::Length::Px(0.0),
+                    crate::style::Length::Px(-14.0),
+                ];
+            });
+        }
+        let (px_int_c, (_, redrawn_int, cached_int, _)) = pipe_cached.render(&mut ctx_c);
+        let (px_int_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!((redrawn_int, cached_int), (0, 12));
+        assert_eq!(px_int_c, px_int_u);
+
+        // 20 frames of fractional spring-like scrolling: 0 redrawn, 12 cached every frame!
+        let mut t_cached = std::time::Duration::ZERO;
+        let mut t_uncached = std::time::Duration::ZERO;
+        for f in 1..=20 {
+            let shift = -30.0 + (f as f32) * 2.35;
+            for (col, ctx) in [(col_c, &mut ctx_c), (col_u, &mut ctx_u)] {
+                col.update_effects(ctx, |e| {
+                    e.transform.translate = [
+                        crate::style::Length::Px(0.0),
+                        crate::style::Length::Px(shift),
+                    ];
+                });
+            }
+            let t0 = std::time::Instant::now();
+            let (px_c, (_, redrawn, cached, _)) = pipe_cached.render(&mut ctx_c);
+            t_cached += t0.elapsed();
+            assert_eq!(
+                (redrawn, cached),
+                (0, 12),
+                "scroll frame {f} (shift={shift}) must hit cache on all 12 groups"
+            );
+
+            let t1 = std::time::Instant::now();
+            let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+            t_uncached += t1.elapsed();
+
+            // Sub-pixel shift of an already-blurred Gaussian stays visually indistinguishable.
+            let max_diff = px_c
+                .iter()
+                .zip(&px_u)
+                .flat_map(|(a, b)| (0..4).map(move |k| a[k].abs_diff(b[k])))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 12,
+                "sub-pixel scroll frame {f} differed by {max_diff}/255"
+            );
+        }
+        eprintln!(
+            "[bench 12 blurred lyric lines scrolling 20 frames] MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+            t_uncached.as_secs_f64() * 1000.0 / 20.0,
+            t_cached.as_secs_f64() * 1000.0 / 20.0,
+        );
+
+        // Non-translation changes (scale, sigma, text) invalidate only the affected group(s).
+        for (line, ctx) in [(lines_c[0], &mut ctx_c), (lines_u[0], &mut ctx_u)] {
+            line.update_effects(ctx, |e| {
+                e.transform.scale = [1.15, 1.15];
+            });
+        }
+        let (_, (_, redrawn_scale, cached_scale, _)) = pipe_cached.render(&mut ctx_c);
+        let _ = pipe_uncached.render(&mut ctx_u);
+        assert_eq!((redrawn_scale, cached_scale), (1, 11));
     }
 }

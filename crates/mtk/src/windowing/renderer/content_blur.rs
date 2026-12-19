@@ -32,10 +32,17 @@ pub(crate) enum Item {
 #[derive(Debug)]
 pub(crate) struct GroupPlan {
     /// The blurred node.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub root: Node,
     /// Its commands and nested groups, in drawing order.
     pub items: Vec<Item>,
+    /// Physical screen position of `root`'s top-left box corner `(ox, oy)`.
+    pub origin_phys: [f32; 2],
+    /// Linear 2x2 part `[a, b, c, d]` of `root`'s world transform.
+    pub linear_transform: [f32; 4],
+    /// Physical pixels clipped off `[left, top, right, bottom]` of the
+    /// group's unclipped blurred box by the window or clip reach; all zero
+    /// while the group sits wholly inside its unclipped reach.
+    pub truncation: [u32; 4],
     /// Where the blurred result lands, in physical pixels (x, y, w, h),
     /// within the window. Empty when it shows nowhere.
     pub bounds: [u32; 4],
@@ -212,11 +219,20 @@ pub(crate) fn plan(
                         None => top.push(item),
                     }
                     let world = context.layout.world_transform(root.0);
+                    let root_box = context
+                        .layout
+                        .get_computed(root.0)
+                        .copied()
+                        .unwrap_or_default();
+                    let (ox, oy) = world.apply(root_box.x, root_box.y);
                     let det = (world.a * world.d - world.b * world.c).abs();
                     let sigma = blur_of(context, root) * scale * det.sqrt();
                     groups.push(GroupPlan {
                         root,
                         items: Vec::new(),
+                        origin_phys: [ox * scale, oy * scale],
+                        linear_transform: [world.a, world.b, world.c, world.d],
+                        truncation: [0; 4],
                         bounds: [0; 4],
                         sigma,
                         downscale: downscale_for(sigma),
@@ -299,6 +315,12 @@ pub(crate) fn plan(
             h: physical.h / scale,
         });
 
+        let unclipped = physical;
+        let ux0 = unclipped.x.floor();
+        let uy0 = unclipped.y.floor();
+        let ux1 = (unclipped.x + unclipped.w).ceil();
+        let uy1 = (unclipped.y + unclipped.h).ceil();
+
         let from = &cmds[pending[g].clip_from];
         if from.has_clip() {
             let c = from.clip();
@@ -326,7 +348,16 @@ pub(crate) fn plan(
         let y0 = physical.y.floor().max(0.0) as u32;
         let x1 = (physical.x + physical.w).ceil().min(screen.w) as u32;
         let y1 = (physical.y + physical.h).ceil().min(screen.h) as u32;
-        groups[g].bounds = [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)];
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        groups[g].bounds = [x0, y0, w, h];
+        if w > 0 && h > 0 {
+            let tl = (x0 as i32 - ux0 as i32).max(0) as u32;
+            let tt = (y0 as i32 - uy0 as i32).max(0) as u32;
+            let tr = (ux1 as i32 - x1 as i32).max(0) as u32;
+            let tb = (uy1 as i32 - y1 as i32).max(0) as u32;
+            groups[g].truncation = [tl, tt, tr, tb];
+        }
     }
 
     Some(BlurPlan { groups, top })
@@ -340,7 +371,9 @@ pub(crate) fn composite_immediate(
     screen_w: u32,
     screen_h: u32,
 ) -> ImmediateData {
-    let [x, y, w, h] = group.bounds.map(|v| v as f32);
+    let [x, y] = slot.draw_pos;
+    let [_, _, cw, ch] = slot.captured_bounds;
+    let (w, h) = (cw as f32, ch as f32);
     ImmediateData {
         color: [1.0; 4],
         pos: [x, y],
@@ -521,8 +554,18 @@ impl Target {
 pub(crate) struct Slot {
     /// Blurred root node currently owning this slot's cached `out` texture.
     pub owner: Option<Node>,
-    /// Hash of the last blurred frame stored in `out`; `None` when dirty.
+    /// Local-space content hash of the last blurred frame stored in `out`; `None` when dirty.
     pub signature: Option<u64>,
+    /// Hash computed for the current frame when `dirty` is `true`.
+    pub pending_sig: u64,
+    /// Whether this slot must be redrawn and blurred on the current frame.
+    pub dirty: bool,
+    /// Physical `origin_phys` of the group when `out` was last blurred.
+    pub captured_origin: [f32; 2],
+    /// Physical `[x, y, w, h]` bounds captured into `out` when last blurred.
+    pub captured_bounds: [u32; 4],
+    /// Physical screen `[x, y]` where `out` should be composited this frame.
+    pub draw_pos: [f32; 2],
     tmp: Option<Target>,
     out: Option<Target>,
 }
@@ -601,6 +644,14 @@ impl ContentBlur {
         Some((slot_idx, self.slots.get(slot_idx)?))
     }
 
+    /// Returns `true` if group `g` needs to be drawn and blurred this frame.
+    pub fn is_group_dirty(&self, g: usize) -> bool {
+        self.group_slots
+            .get(g)
+            .and_then(|&idx| self.slots.get(idx))
+            .is_some_and(|s| s.dirty)
+    }
+
     /// Makes the scratch texture window-sized and assigns each group a persistent
     /// slot keyed by `group.root`, preserving cached `out` textures for clean groups.
     pub fn prepare(
@@ -645,12 +696,18 @@ impl ContentBlur {
                 } else if let Some(idx) = self.slots.iter().position(|s| s.owner.is_none()) {
                     self.slots[idx].owner = Some(group.root);
                     self.slots[idx].signature = None;
+                    self.slots[idx].dirty = true;
                     idx
                 } else {
                     let idx = self.slots.len();
                     self.slots.push(Slot {
                         owner: Some(group.root),
                         signature: None,
+                        pending_sig: 0,
+                        dirty: true,
+                        captured_origin: [0.0; 2],
+                        captured_bounds: [0; 4],
+                        draw_pos: [0.0; 2],
                         tmp: None,
                         out: None,
                     });
@@ -658,6 +715,11 @@ impl ContentBlur {
                 };
 
             let slot = &mut self.slots[slot_idx];
+            slot.draw_pos = [group.bounds[0] as f32, group.bounds[1] as f32];
+            if slot.signature.is_none() {
+                slot.captured_origin = group.origin_phys;
+                slot.captured_bounds = group.bounds;
+            }
             let (tmp_w, tmp_h) = group.tmp_size();
             Target::ensure(
                 &mut slot.tmp,
