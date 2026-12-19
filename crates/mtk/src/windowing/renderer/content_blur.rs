@@ -41,6 +41,10 @@ pub(crate) struct GroupPlan {
     pub bounds: [u32; 4],
     /// The Gaussian's standard deviation, in physical pixels.
     pub sigma: f32,
+    /// The blurred result is computed at 1/`downscale` of the resolution
+    /// on each axis (a power of two), and scaled back up when drawn: a
+    /// blur this wide has no detail it would lose.
+    pub downscale: u32,
     /// The clip the group is shown through (its root's), in physical
     /// pixels, for the scissor.
     pub clip: Option<Rect>,
@@ -114,6 +118,22 @@ fn intersect(a: Rect, b: Rect) -> Rect {
         w: (x1 - x0).max(0.0),
         h: (y1 - y0).max(0.0),
     }
+}
+
+/// Sigma, in pixels of the reduced resolution, a blur keeps at least: a
+/// blur scaled up by bilinear filtering from fewer pixels than this would
+/// show their grid.
+const MIN_REDUCED_SIGMA: f32 = 1.5;
+
+/// The power of two (up to 16) a blur of `sigma` physical pixels is
+/// computed at a fraction of: its sigma stays at least
+/// [`MIN_REDUCED_SIGMA`] there.
+pub(crate) fn downscale_for(sigma: f32) -> u32 {
+    let mut k = 1;
+    while k < 16 && sigma / (2 * k) as f32 >= MIN_REDUCED_SIGMA {
+        k *= 2;
+    }
+    k
 }
 
 /// The node's blur radius in logical pixels, 0 for none.
@@ -193,11 +213,13 @@ pub(crate) fn plan(
                     }
                     let world = context.layout.world_transform(root.0);
                     let det = (world.a * world.d - world.b * world.c).abs();
+                    let sigma = blur_of(context, root) * scale * det.sqrt();
                     groups.push(GroupPlan {
                         root,
                         items: Vec::new(),
                         bounds: [0; 4],
-                        sigma: blur_of(context, root) * scale * det.sqrt(),
+                        sigma,
+                        downscale: downscale_for(sigma),
                         clip: None,
                         clip_rect: [-1.0; 4],
                         clip_radii: [0.0; 4],
@@ -338,9 +360,18 @@ pub(crate) fn composite_immediate(
         vibrancy: 0.0,
         vibrancy_darkness: 0.0,
         passes: 0.0,
-        // The slot's texture may be larger than the group: the box maps to
-        // its top-left `w` × `h` texels.
-        image_rect: [0.0, 0.0, slot.out().width as f32, slot.out().height as f32],
+        // The slot's texture may be larger than the group, and is reduced
+        // by `downscale`: the box maps to its top-left `w` × `h` texels,
+        // scaled up.
+        image_rect: {
+            let k = group.downscale as f32;
+            [
+                0.0,
+                0.0,
+                slot.out().width as f32 * k,
+                slot.out().height as f32 * k,
+            ]
+        },
         transform: [1.0, 0.0, 0.0, 1.0],
         translate: [0.0; 2],
         _pad1: [0.0; 2],
@@ -354,14 +385,29 @@ pub(crate) fn composite_immediate(
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct BlurParams {
     src_origin: [f32; 2],
+    src_scale: [f32; 2],
     src_size: [f32; 2],
-    src_valid: [f32; 2],
     dir: [f32; 2],
+    src_valid: [f32; 4],
     sigma: f32,
     _pad: [f32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<BlurParams>() == 48);
+const _: () = assert!(std::mem::size_of::<BlurParams>() == 64);
+
+impl GroupPlan {
+    /// The size of the blur along x: reduced across x only (`w` / k × h).
+    fn tmp_size(&self) -> (u32, u32) {
+        let [_, _, w, h] = self.bounds;
+        (w.div_ceil(self.downscale), h)
+    }
+
+    /// The size of the result: reduced on both axes.
+    fn out_size(&self) -> (u32, u32) {
+        let [_, _, w, h] = self.bounds;
+        (w.div_ceil(self.downscale), h.div_ceil(self.downscale))
+    }
+}
 
 /// A texture a pass draws into and the next one reads from.
 pub(crate) struct Target {
@@ -570,10 +616,9 @@ impl ContentBlur {
         }
         let format = self.format;
         for (slot, group) in self.slots.iter_mut().zip(groups) {
-            let [_, _, w, h] = group.bounds;
-            for (t, label) in [
-                (&mut slot.tmp, "Content Blur Tmp"),
-                (&mut slot.out, "Content Blur Out"),
+            for (t, (w, h), label) in [
+                (&mut slot.tmp, group.tmp_size(), "Content Blur Tmp"),
+                (&mut slot.out, group.out_size(), "Content Blur Out"),
             ] {
                 Target::ensure(
                     t,
@@ -599,40 +644,53 @@ impl ContentBlur {
 
     /// Blurs what was drawn into the scratch texture for group `g` into its
     /// slot's `out` texture.
-    pub fn blur(&self, encoder: &mut wgpu::CommandEncoder, g: usize, group: &GroupPlan) {
+    pub fn blur(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        g: usize,
+        group: &GroupPlan,
+        mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
+    ) {
         let scratch = self.scratch.as_ref().expect("prepared");
         let slot = &self.slots[g];
         let (tmp, out) = (slot.tmp(), slot.out());
-        let [x, y, w, h] = group.bounds;
+        let [x, y, _, _] = group.bounds;
+        let k = group.downscale as f32;
+        let (tmp_w, tmp_h) = group.tmp_size();
         let passes = [
-            // Along x, from the group's place in the scratch texture.
+            // Along x, from the group's place in the scratch texture (all of
+            // it this group's), reduced along x.
             (
                 scratch,
                 tmp,
+                group.tmp_size(),
                 BlurParams {
                     src_origin: [x as f32, y as f32],
+                    src_scale: [k, 1.0],
                     src_size: [scratch.width as f32, scratch.height as f32],
-                    src_valid: [scratch.width as f32, scratch.height as f32],
                     dir: [1.0, 0.0],
+                    src_valid: [0.0, 0.0, scratch.width as f32, scratch.height as f32],
                     sigma: group.sigma,
                     _pad: [0.0; 3],
                 },
             ),
-            // Along y, from the top-left `w` × `h` of `tmp`.
+            // Along y, from the used part of `tmp`, reduced along y.
             (
                 tmp,
                 out,
+                group.out_size(),
                 BlurParams {
                     src_origin: [0.0, 0.0],
+                    src_scale: [1.0, k],
                     src_size: [tmp.width as f32, tmp.height as f32],
-                    src_valid: [w as f32, h as f32],
                     dir: [0.0, 1.0],
+                    src_valid: [0.0, 0.0, tmp_w as f32, tmp_h as f32],
                     sigma: group.sigma,
                     _pad: [0.0; 3],
                 },
             ),
         ];
-        for (src, dst, params) in passes {
+        for ((src, dst, (w, h), params), label) in passes.into_iter().zip(["blur x", "blur y"]) {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Content Blur Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -645,7 +703,7 @@ impl ContentBlur {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timer.as_deref_mut().map(|t| t.pass(label)),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

@@ -2423,6 +2423,7 @@ impl Renderer {
                 &self.image_textures,
                 &self.svg_textures,
                 &self.content_blur,
+                self.gpu_timer.as_mut(),
             );
         }
     }
@@ -2444,6 +2445,7 @@ fn encode_blur_groups(
     image_textures: &HashMap<crate::Node, ImageGpuResource>,
     svg_textures: &HashMap<crate::Node, SvgGpuResource>,
     content_blur: &ContentBlur,
+    mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
     for g in (0..plan.groups.len()).rev() {
         let group = &plan.groups[g];
@@ -2463,7 +2465,7 @@ fn encode_blur_groups(
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: timer.as_deref_mut().map(|t| t.pass("blur draw")),
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -2485,7 +2487,7 @@ fn encode_blur_groups(
                 None,
             );
         }
-        content_blur.blur(encoder, g, group);
+        content_blur.blur(encoder, g, group, timer.as_deref_mut());
     }
 }
 
@@ -4100,6 +4102,7 @@ mod content_blur_tests {
                 &images,
                 &svgs,
                 &content_blur,
+                None,
             );
         }
         {
@@ -4235,6 +4238,71 @@ mod content_blur_tests {
         }
         // An unblurred page around it stays as it was: nothing above.
         assert_eq!(at(50, 20)[3], 0);
+    }
+
+    /// The normal distribution's CDF (Abramowitz and Stegun 7.1.26 for erf,
+    /// to 1.5e-7).
+    fn phi(x: f64) -> f64 {
+        let z = x.abs() / std::f64::consts::SQRT_2;
+        let t = 1.0 / (1.0 + 0.3275911 * z);
+        let poly = t
+            * (0.254829592
+                + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        let erf = 1.0 - poly * (-z * z).exp();
+        0.5 * (1.0 + erf.copysign(x))
+    }
+
+    /// Across every reduced resolution (none at sigma 2, 1/4 at 8, 1/16 at
+    /// 24, and with strided samples at 60), a blurred box's profile stays
+    /// within a few levels of the exact Gaussian, and keeps its total.
+    #[test]
+    fn test_content_blur_matches_the_gaussian_at_every_scale() {
+        for sigma in [2.0f32, 8.0, 24.0, 60.0] {
+            let size = (5.0 * sigma).round();
+            let side = (size + 16.0 * sigma).round() as u32;
+            let origin = ((side as f32 - size) / 2.0).round();
+            let mut ctx = Context::new();
+            let root = page(&mut ctx, side as f32, side as f32);
+            let b = white(&mut ctx, origin, origin, size, size, sigma);
+            root.append(&mut ctx, b);
+            let Some(px) = render_page(&mut ctx, side, side) else {
+                eprintln!("no GPU adapter: skipped");
+                return;
+            };
+            let s = sigma as f64;
+            let (x0, x1) = (origin as f64, (origin + size) as f64);
+            let cover = |c: f64| phi((x1 - c) / s) - phi((x0 - c) / s);
+            let row = (origin + size / 2.0) as u32;
+            let across = cover(row as f64 + 0.5);
+            let mut total = 0.0;
+            let mut expected_total = 0.0;
+            for x in 0..side {
+                let got = px[(row * side + x) as usize][3] as f64;
+                let want = 255.0 * cover(x as f64 + 0.5) * across;
+                assert!(
+                    (got - want).abs() <= 6.0,
+                    "sigma {sigma}, x {x}: {got} for {want:.1}"
+                );
+                total += got;
+                expected_total += want;
+            }
+            let ratio = total / expected_total;
+            assert!(
+                (0.98..=1.02).contains(&ratio),
+                "sigma {sigma}: total off by {ratio}"
+            );
+        }
+    }
+
+    /// Each blur is reduced by the largest power of two that leaves it 1.5
+    /// pixels of sigma, up to 16.
+    #[test]
+    fn test_downscale_for() {
+        let k = content_blur::downscale_for;
+        assert_eq!(
+            [k(1.0), k(2.9), k(3.0), k(8.0), k(24.0), k(60.0), k(500.0)],
+            [1, 1, 2, 4, 16, 16, 16]
+        );
     }
 
     /// A blurred box half out of an `overflow: hidden` parent blurs in what
