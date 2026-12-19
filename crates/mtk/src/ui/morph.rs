@@ -444,22 +444,8 @@ pub fn apply_morph_step(
                 flight.target_placeholder = Some(hold_place(ctx, flight.target_node, t.w, t.h));
 
                 if flight.transition.morph_effects {
-                    ctx.morph_suppressed_nodes.insert(flight.source_node);
-                    ctx.morph_suppressed_nodes.insert(flight.target_node);
-
-                    let mut clear_s = s_eff.clone();
-                    clear_s.background = Color::transparent.into();
-                    clear_s.box_shadow = BoxShadow::default();
-                    clear_s.additional_shadows.clear();
-                    clear_s.border.color = Color::transparent;
-                    flight.source_node.set_effects(ctx, clear_s);
-
-                    let mut clear_t = t_eff.clone();
-                    clear_t.background = Color::transparent.into();
-                    clear_t.box_shadow = BoxShadow::default();
-                    clear_t.additional_shadows.clear();
-                    clear_t.border.color = Color::transparent;
-                    flight.target_node.set_effects(ctx, clear_t);
+                    clear_paint(ctx, flight.source_node);
+                    clear_paint(ctx, flight.target_node);
                 }
 
                 let shuttle = ctx.create_node();
@@ -596,34 +582,172 @@ pub fn apply_morph_step(
     }
 }
 
+/// Whether `node` exists: not yet destroyed by the view that owns it.
+fn alive(ctx: &Context, node: Node) -> bool {
+    ctx.layout.is_valid(node.0)
+}
+
+/// Whether `node` is flying, in its box of a shuttle.
+fn in_box(ctx: &Context, node: Node, shuttle_box: Option<Node>) -> bool {
+    shuttle_box.is_some() && alive(ctx, node) && node.parent(ctx) == shuttle_box
+}
+
+/// Takes off a flying node's background, shadows and border color: the
+/// shuttle draws them, eased between both ends.
+fn clear_paint(ctx: &mut Context, node: Node) {
+    ctx.morph_suppressed_nodes.insert(node);
+    node.update_effects(ctx, |e| {
+        e.background = Color::transparent.into();
+        e.box_shadow = BoxShadow::default();
+        e.additional_shadows.clear();
+        e.border.color = Color::transparent;
+    });
+}
+
+/// Gives a node back the paint [`clear_paint`] took, keeping what its view
+/// has set since (an opacity its presence eases, for one).
+fn restore_paint(ctx: &mut Context, node: Node, captured: &Effects) {
+    ctx.morph_suppressed_nodes.remove(&node);
+    node.update_effects(ctx, |e| {
+        e.background = captured.background.clone();
+        e.box_shadow = captured.box_shadow.clone();
+        e.additional_shadows = captured.additional_shadows.clone();
+        e.border.color = captured.border.color;
+    });
+}
+
+/// Puts `node` back where `placeholder` holds its place, if it is flying,
+/// then drops the placeholder.
+fn return_to_place(ctx: &mut Context, node: Node, placeholder: Option<Node>) {
+    let Some(ph) = placeholder else {
+        return;
+    };
+    if alive(ctx, node) && ph.parent(ctx).is_some() {
+        node.put_before(ctx, ph);
+    }
+    if alive(ctx, ph) {
+        ph.remove(ctx);
+        ctx.destroy_node(ph);
+    }
+}
+
+/// Puts the nodes of every flight back in their places, leaving their
+/// shuttles and progress as they are, so the views around them rebuild
+/// them where they built them. [`land_morphs`] flies them on after.
+pub(crate) fn lift_morphs(ctx: &mut Context, morphs: &mut [ActiveMorphFlight]) {
+    for flight in morphs.iter_mut() {
+        let ends = [
+            (
+                flight.source_node,
+                flight.source_placeholder,
+                flight.shuttle_source_box,
+                &flight.source_effects,
+            ),
+            (
+                flight.target_node,
+                flight.target_placeholder,
+                flight.shuttle_target_box,
+                &flight.target_effects,
+            ),
+        ];
+        for (node, ph, shuttle_box, captured) in ends {
+            let Some(ph) = ph else { continue };
+            if !in_box(ctx, node, shuttle_box) || ph.parent(ctx).is_none() {
+                continue;
+            }
+            node.put_before(ctx, ph);
+            ph.remove(ctx);
+            if flight.transition.morph_effects
+                && let Some(captured) = captured
+            {
+                restore_paint(ctx, node, captured);
+            }
+        }
+    }
+}
+
+/// Puts the nodes [`lift_morphs`] took out back in their shuttles, their
+/// placeholders where they are now. A flight one of whose nodes its view
+/// destroyed or took out of the tree meanwhile is settled.
+pub(crate) fn land_morphs(ctx: &mut Context, morphs: &mut Vec<ActiveMorphFlight>) {
+    let mut grounded = Vec::new();
+    let mut i = 0;
+    while i < morphs.len() {
+        let flight = &mut morphs[i];
+        if flight.shuttle_node.is_none() {
+            i += 1;
+            continue;
+        }
+        let placed = |ctx: &Context, node: Node, shuttle_box: Option<Node>| {
+            in_box(ctx, node, shuttle_box) || (alive(ctx, node) && node.parent(ctx).is_some())
+        };
+        if !placed(ctx, flight.source_node, flight.shuttle_source_box)
+            || !placed(ctx, flight.target_node, flight.shuttle_target_box)
+        {
+            grounded.push(morphs.remove(i));
+            continue;
+        }
+        let morph_effects = flight.transition.morph_effects;
+        let ends = [
+            (
+                flight.source_node,
+                flight.source_placeholder,
+                flight.shuttle_source_box,
+                &mut flight.source_effects,
+            ),
+            (
+                flight.target_node,
+                flight.target_placeholder,
+                flight.shuttle_target_box,
+                &mut flight.target_effects,
+            ),
+        ];
+        for (node, ph, shuttle_box, captured) in ends {
+            let (Some(ph), Some(shuttle_box)) = (ph, shuttle_box) else {
+                continue;
+            };
+            if in_box(ctx, node, Some(shuttle_box)) {
+                continue;
+            }
+            ph.put_before(ctx, node);
+            shuttle_box.append(ctx, node);
+            if morph_effects {
+                // The view may have repainted it: ease to what it shows now.
+                *captured = Some(node.get_effects(ctx).unwrap_or_default());
+                clear_paint(ctx, node);
+            }
+        }
+        i += 1;
+    }
+    settle_morphs(ctx, &mut grounded);
+}
+
 pub fn settle_morphs(ctx: &mut Context, morphs: &mut Vec<ActiveMorphFlight>) {
     let had_morphs = !morphs.is_empty();
     for flight in morphs.drain(..) {
-        ctx.morph_suppressed_nodes.remove(&flight.source_node);
-        ctx.morph_suppressed_nodes.remove(&flight.target_node);
+        let source_flying = in_box(ctx, flight.source_node, flight.shuttle_source_box);
+        let target_flying = in_box(ctx, flight.target_node, flight.shuttle_target_box);
 
-        if let Some(t_ph) = flight.target_placeholder {
-            if !flight.target_node.put_before(ctx, t_ph)
-                && let Some(parent) = t_ph.parent(ctx)
-            {
-                parent.append(ctx, flight.target_node);
-            }
-            t_ph.remove(ctx);
-            ctx.destroy_node(t_ph);
-        }
-        if let Some(s_ph) = flight.source_placeholder {
-            s_ph.remove(ctx);
-            ctx.destroy_node(s_ph);
-        }
-        if let Some(shuttle) = flight.shuttle_node {
+        // Both nodes go back to their views before the shuttle is destroyed,
+        // which would take them with it.
+        return_to_place(ctx, flight.source_node, flight.source_placeholder);
+        return_to_place(ctx, flight.target_node, flight.target_placeholder);
+        if let Some(shuttle) = flight.shuttle_node
+            && alive(ctx, shuttle)
+        {
             shuttle.remove(ctx);
             ctx.destroy_node(shuttle);
         }
-        if let Some(source_eff) = flight.source_effects {
-            flight.source_node.set_effects(ctx, source_eff);
-        }
-        if let Some(target_eff) = flight.target_effects {
-            flight.target_node.set_effects(ctx, target_eff);
+
+        ctx.morph_suppressed_nodes.remove(&flight.source_node);
+        ctx.morph_suppressed_nodes.remove(&flight.target_node);
+        if flight.transition.morph_effects {
+            if source_flying && let Some(eff) = &flight.source_effects {
+                restore_paint(ctx, flight.source_node, eff);
+            }
+            if target_flying && let Some(eff) = &flight.target_effects {
+                restore_paint(ctx, flight.target_node, eff);
+            }
         }
     }
     if had_morphs {
@@ -635,13 +759,15 @@ pub fn settle_finished_morphs(ctx: &mut Context, morphs: &mut Vec<ActiveMorphFli
     let mut any_animating = false;
     let mut i = 0;
     while i < morphs.len() {
-        let is_done = if morphs[i].shuttle_node.is_some() {
-            let elapsed = morphs[i].anim_start.elapsed().as_secs_f64() * 1000.0;
-            morphs[i].anim_progress.tick(elapsed);
-            !morphs[i].anim_progress.is_animating() || morphs[i].anim_progress.get() >= 0.999
-        } else {
-            false
-        };
+        let flight = &mut morphs[i];
+        let elapsed = flight.anim_start.elapsed().as_secs_f64() * 1000.0;
+        flight.anim_progress.tick(elapsed);
+        let finished = !flight.anim_progress.is_animating() || flight.anim_progress.get() >= 0.999;
+        // A flight that never took off (a node with no size, or gone) ends
+        // with its time, or as soon as one of its nodes is destroyed.
+        let is_done = finished
+            || (flight.shuttle_node.is_none()
+                && !(alive(ctx, flight.source_node) && alive(ctx, flight.target_node)));
 
         if is_done {
             let mut finished = vec![morphs.remove(i)];
@@ -683,7 +809,12 @@ impl<V> MorphScopeExt for V {}
 pub struct MorphScopeElement<V: View<State>, State> {
     pub(crate) container_node: Node,
     pub(crate) inner_el: V::Element,
+    /// The node of each id that a flight to a new node starts from: the
+    /// last one paired.
     pub(crate) known_nodes: HashMap<MorphId, Node>,
+    /// Every node of each id in the scope at the last (re)build: a node not
+    /// among them is new, and the only kind a flight may go to.
+    pub(crate) seen_nodes: HashMap<MorphId, Vec<Node>>,
     pub(crate) active_morphs: Vec<ActiveMorphFlight>,
     _marker: PhantomData<State>,
 }
@@ -706,8 +837,9 @@ impl<V> MorphScope<V> {
             }
         }
 
-        // Settle any active morphs from a previous rapid transition so all nodes are back in place
-        settle_morphs(ctx, &mut element.active_morphs);
+        // Flights run on through rebuilds: their nodes go back in place for
+        // the views to rebuild them there, and fly on after.
+        lift_morphs(ctx, &mut element.active_morphs);
 
         let prev_inner = prev.view.get_node(&element.inner_el);
         self.view.rebuild_with_parent(
@@ -732,7 +864,10 @@ impl<V> MorphScope<V> {
             .map(|(id, nodes)| (id.clone(), nodes.clone()))
             .collect();
 
-        // Discover matching morph pairs in this scope
+        // Pair each id from its known node to a node new in the scope. A node
+        // seen before is never a target: an outgoing node still alive while
+        // its presence exits would otherwise turn a flight back toward it.
+        let mut seen_nodes: HashMap<MorphId, Vec<Node>> = HashMap::new();
         for (id, nodes) in candidate_pairs {
             let in_scope: Vec<Node> = nodes
                 .into_iter()
@@ -740,46 +875,28 @@ impl<V> MorphScope<V> {
                     n.is_descendant_of(ctx, element.container_node) || *n == element.container_node
                 })
                 .collect();
+            let before = element.seen_nodes.remove(&id).unwrap_or_default();
 
             if in_scope.is_empty() {
                 element.known_nodes.remove(&id);
                 continue;
             }
 
-            let prev_node = element.known_nodes.get(&id).copied();
+            let fresh = in_scope.iter().copied().find(|n| !before.contains(n));
+            let known = element
+                .known_nodes
+                .get(&id)
+                .copied()
+                .filter(|n| in_scope.contains(n));
 
-            if let Some(old_node) = prev_node {
-                if let Some(&new_node) = in_scope.iter().find(|&&n| n != old_node) {
-                    // Settle any existing flight for this ID first
-                    let mut to_settle = Vec::new();
-                    element.active_morphs.retain_mut(|flight| {
-                        if flight.id == id {
-                            to_settle.push(std::mem::replace(
-                                flight,
-                                ActiveMorphFlight {
-                                    id: id.clone(),
-                                    source_node: Node::get_invalid(),
-                                    target_node: Node::get_invalid(),
-                                    source_placeholder: None,
-                                    target_placeholder: None,
-                                    transition: MorphTransition::default(),
-                                    curve: Curve::linear(),
-                                    source_rect: None,
-                                    target_rect: None,
-                                    source_effects: None,
-                                    target_effects: None,
-                                    shuttle_node: None,
-                                    shuttle_source_box: None,
-                                    shuttle_target_box: None,
-                                    anim_progress: AnimatedValue::new(1.0),
-                                    anim_start: Instant::now(),
-                                },
-                            ));
-                            false
-                        } else {
-                            true
-                        }
-                    });
+            match (known, fresh) {
+                (Some(old_node), Some(new_node)) if old_node != new_node => {
+                    // A flight already going for this id lands where it is.
+                    let (mut to_settle, keep): (Vec<_>, Vec<_>) =
+                        std::mem::take(&mut element.active_morphs)
+                            .into_iter()
+                            .partition(|flight| flight.id == id);
+                    element.active_morphs = keep;
                     settle_morphs(ctx, &mut to_settle);
 
                     let info = ctx
@@ -825,10 +942,22 @@ impl<V> MorphScope<V> {
                     element.known_nodes.insert(id.clone(), new_node);
                     ctx.request_frame();
                 }
-            } else if let Some(&first) = in_scope.first() {
-                element.known_nodes.insert(id.clone(), first);
+                (Some(_), _) => {}
+                // The known node is gone: nothing to fly from.
+                (None, _) => {
+                    element
+                        .known_nodes
+                        .insert(id.clone(), fresh.unwrap_or(in_scope[0]));
+                }
             }
+            seen_nodes.insert(id, in_scope);
         }
+        element
+            .known_nodes
+            .retain(|id, _| seen_nodes.contains_key(id));
+        element.seen_nodes = seen_nodes;
+
+        land_morphs(ctx, &mut element.active_morphs);
 
         // Flights share one z-index and paint in the order their shuttles are
         // created: follow the tree order of their targets, as the view does.
@@ -866,10 +995,12 @@ impl<State, V: View<State>> View<State> for MorphScope<V> {
         }
 
         let mut known_nodes = HashMap::new();
+        let mut seen_nodes: HashMap<MorphId, Vec<Node>> = HashMap::new();
         for (id, nodes) in &ctx.morph_nodes_by_id {
             for &node in nodes {
                 if node.is_descendant_of(ctx, container_node) || node == container_node {
                     known_nodes.insert(id.clone(), node);
+                    seen_nodes.entry(id.clone()).or_default().push(node);
                 }
             }
         }
@@ -878,6 +1009,7 @@ impl<State, V: View<State>> View<State> for MorphScope<V> {
             container_node,
             inner_el,
             known_nodes,
+            seen_nodes,
             active_morphs: Vec::new(),
             _marker: PhantomData,
         }
@@ -1210,6 +1342,108 @@ mod tests {
         View::<()>::teardown(&v2, &mut ctx, &mut el);
     }
 
+    /// An app rebuilds for unrelated reasons during a flight: the flight runs
+    /// on, from the compact node to the expanded one, and never turns back.
+    #[test]
+    fn test_morph_scope_flight_survives_rebuilds() {
+        use crate::ui::presence::presence;
+        use crate::ui::style::ViewStyleExt;
+        use crate::ui::widgets::column;
+        use crate::{Size, Style};
+
+        let scope = |expanded: bool| {
+            morph_scope(column((
+                presence(
+                    !expanded,
+                    text::<_, ()>("Compact")
+                        .style(Style::new().width(Size::px(100.0)).height(Size::px(50.0)))
+                        .morph("card"),
+                )
+                .duration_ms(300.0),
+                presence(
+                    expanded,
+                    text::<_, ()>("Expanded")
+                        .style(Style::new().width(Size::px(300.0)).height(Size::px(150.0)))
+                        .morph("card"),
+                )
+                .duration_ms(300.0),
+            )))
+        };
+
+        let mut ctx = Context::new();
+        let v1 = scope(false);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&v1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        let compact = el.known_nodes[&MorphId::new("card")];
+
+        let v2 = scope(true);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        let expanded = el.known_nodes[&MorphId::new("card")];
+        assert_ne!(compact, expanded);
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        let shuttle = el.active_morphs[0].shuttle_node.unwrap();
+
+        // Unrelated updates, mid-flight.
+        for _ in 0..3 {
+            let same = scope(true);
+            View::<()>::rebuild(&same, &v2, &mut ctx, &mut el);
+            ctx.compute_layout(800.0, 600.0);
+            View::<()>::handle_event(&same, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+
+            assert_eq!(el.active_morphs.len(), 1);
+            let flight = &el.active_morphs[0];
+            assert_eq!(flight.id, MorphId::new("card"));
+            assert_eq!(flight.source_node, compact);
+            assert_eq!(flight.target_node, expanded);
+            assert_eq!(flight.shuttle_node, Some(shuttle));
+            assert_eq!(compact.parent(&ctx), flight.shuttle_source_box);
+            assert_eq!(expanded.parent(&ctx), flight.shuttle_target_box);
+        }
+
+        // Landing gives both nodes back to their views, alive.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.4 }, &mut ctx);
+        assert!(el.active_morphs.is_empty());
+        assert!(ctx.layout.is_valid(expanded.0));
+        assert!(!ctx.layout.is_valid(shuttle.0));
+        View::<()>::teardown(&v2, &mut ctx, &mut el);
+    }
+
+    /// Settling a flight puts its source back where it was, instead of
+    /// destroying it with the shuttle under the view that owns it.
+    #[test]
+    fn test_settled_flight_returns_its_source() {
+        use crate::ui::presence::presence;
+        use crate::ui::widgets::column;
+
+        let scope = |b: bool| {
+            morph_scope(column((
+                presence(!b, text::<_, ()>("A").morph("card")).duration_ms(300.0),
+                presence(b, text::<_, ()>("B").morph("card")).duration_ms(300.0),
+            )))
+        };
+        let mut ctx = Context::new();
+        let v1 = scope(false);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&v1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        let a = el.known_nodes[&MorphId::new("card")];
+        let a_parent = a.parent(&ctx);
+
+        let v2 = scope(true);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.active_morphs[0].shuttle_node.is_some());
+
+        settle_morphs(&mut ctx, &mut el.active_morphs);
+        assert!(ctx.layout.is_valid(a.0));
+        assert_eq!(a.parent(&ctx), a_parent);
+        View::<()>::teardown(&v2, &mut ctx, &mut el);
+    }
+
     #[test]
     fn test_morph_scope_rapid_toggle_settles() {
         use crate::ui::presence::presence;
@@ -1234,6 +1468,7 @@ mod tests {
         )));
         View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
         assert_eq!(el.active_morphs.len(), 1);
+        let card_b = el.active_morphs[0].target_node;
 
         ctx.compute_layout(800.0, 600.0);
         View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.05 }, &mut ctx);
@@ -1245,6 +1480,13 @@ mod tests {
         )));
         View::<()>::rebuild(&v3, &v2, &mut ctx, &mut el);
         assert_eq!(el.active_morphs.len(), 1);
+        // The new flight goes from B to the A built again.
+        assert_eq!(el.active_morphs[0].source_node, card_b);
+        assert_eq!(
+            el.active_morphs[0].target_node,
+            el.known_nodes[&MorphId::new("card")]
+        );
+        assert_ne!(el.active_morphs[0].target_node, card_b);
 
         ctx.compute_layout(800.0, 600.0);
         View::<()>::handle_event(&v3, &mut el, &(), Event::Tick { dt: 0.05 }, &mut ctx);
