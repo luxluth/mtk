@@ -558,6 +558,16 @@ impl Animatable for Effects {
     }
 }
 
+impl Animatable for crate::effects::Transform {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        crate::effects::Transform::interpolate(start, end, t as f32)
+    }
+
+    fn is_finished(&self, target: &Self) -> bool {
+        transform_close(self, target)
+    }
+}
+
 fn transform_close(a: &crate::effects::Transform, b: &crate::effects::Transform) -> bool {
     let close = |x: f32, y: f32| (x - y).abs() < 1e-4;
     let close2 = |x: [f32; 2], y: [f32; 2]| close(x[0], y[0]) && close(x[1], y[1]);

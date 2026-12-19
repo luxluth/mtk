@@ -6,8 +6,10 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::animation::{AnimatedValue, Keyframes};
-use crate::style::{PositionStrategy, StyleFlags};
+use crate::animation::{Animatable, AnimatedValue, Curve, Keyframes};
+use crate::colors::{Background, Color};
+use crate::effects::{BackgroundClip, BoxShadow, Radius, Transform};
+use crate::style::{Length, LengthEdges, PositionStrategy, ScrollbarStyle, Size, StyleFlags};
 use crate::ui::event::EventResult;
 use crate::ui::{Event, View};
 use crate::{
@@ -70,17 +72,602 @@ pub struct StyledViewState {
     /// One running transition per declared property, each on its own clock
     /// and curve.
     pub transitions: Vec<StyleTransition>,
-    /// The style last applied: where a property that starts to transition
-    /// starts from.
-    pub shown: Option<Style>,
 }
 
-/// The transition of one property of a [`StyledView`]'s style. It animates
-/// a whole [`Style`], but only `property` is read from it: each property
-/// keeps the duration and curve it was given, whatever else changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlurValue(pub f32);
+
+impl Animatable for BlurValue {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        Self((start.0 + (end.0 - start.0) * t as f32).max(0.0))
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        (self.0 - target.0).abs() < 1e-3
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BorderValue {
+    pub widths: LengthEdges,
+    pub color: Color,
+}
+
+impl Animatable for BorderValue {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        Self {
+            widths: LengthEdges::interpolate(&start.widths, &end.widths, t),
+            color: Color::interpolate(&start.color, &end.color, t),
+        }
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        self.widths.is_finished(&target.widths) && self.color.is_finished(&target.color)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadowValue {
+    pub primary: BoxShadow,
+    pub additional: Vec<BoxShadow>,
+}
+
+impl Animatable for ShadowValue {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        Self {
+            primary: BoxShadow::interpolate(&start.primary, &end.primary, t),
+            additional: if t >= 0.5 {
+                end.additional.clone()
+            } else {
+                start.additional.clone()
+            },
+        }
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        self.primary.is_finished(&target.primary) && self.additional == target.additional
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SizePair(pub Size, pub Size);
+
+impl Animatable for SizePair {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        Self(
+            Size::interpolate(&start.0, &end.0, t),
+            Size::interpolate(&start.1, &end.1, t),
+        )
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        self.0.is_finished(&target.0) && self.1.is_finished(&target.1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GapPair(pub Length, pub Length);
+
+impl Animatable for GapPair {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        Self(
+            Length::interpolate(&start.0, &end.0, t),
+            Length::interpolate(&start.1, &end.1, t),
+        )
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        self.0.is_finished(&target.0) && self.1.is_finished(&target.1)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrollbarValue(pub Option<Box<ScrollbarStyle>>);
+
+impl Animatable for ScrollbarValue {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        Self(match (&start.0, &end.0) {
+            (Some(s), Some(e)) => Some(Box::new(ScrollbarStyle::interpolate(s, e, t))),
+            (Some(s), None) => Some(s.clone()),
+            (None, Some(e)) => Some(e.clone()),
+            (None, None) => None,
+        })
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        match (&self.0, &target.0) {
+            (Some(s), Some(t)) => s.is_finished(t),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackgroundClipValue(pub BackgroundClip);
+
+impl Animatable for BackgroundClipValue {
+    fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
+        if t >= 0.5 { *end } else { *start }
+    }
+    fn is_finished(&self, target: &Self) -> bool {
+        self.0 == target.0
+    }
+}
+
+/// Property-specific animated payload for a single [`StyleTransition`] lane.
+pub enum TransitionLane {
+    All(Box<AnimatedValue<Style>>),
+    Opacity(AnimatedValue<f32>),
+    Blur(AnimatedValue<BlurValue>),
+    Transform(AnimatedValue<Transform>),
+    Background(AnimatedValue<Background>),
+    BorderColor(AnimatedValue<Color>),
+    CornerRadius(AnimatedValue<Radius>),
+    Border(AnimatedValue<BorderValue>),
+    BoxShadow(AnimatedValue<ShadowValue>),
+    Padding(AnimatedValue<LengthEdges>),
+    Width(AnimatedValue<Size>),
+    Height(AnimatedValue<Size>),
+    Size(AnimatedValue<SizePair>),
+    Gap(AnimatedValue<GapPair>),
+    TextColor(AnimatedValue<Color>),
+    FontSize(AnimatedValue<Length>),
+    Scrollbar(AnimatedValue<ScrollbarValue>),
+    BackgroundClip(AnimatedValue<BackgroundClipValue>),
+    Position(AnimatedValue<PositionStrategy>),
+}
+
+impl TransitionLane {
+    fn from_style(prop: TransitionProperty, s: &Style) -> Self {
+        let e = &s.base_effects;
+        let c = &s.base_constraints;
+        match prop {
+            TransitionProperty::All => Self::All(Box::new(AnimatedValue::new(s.clone()))),
+            TransitionProperty::Opacity => Self::Opacity(AnimatedValue::new(e.opacity)),
+            TransitionProperty::Blur => Self::Blur(AnimatedValue::new(BlurValue(e.blur))),
+            TransitionProperty::Transform => {
+                Self::Transform(AnimatedValue::new(e.transform.clone()))
+            }
+            TransitionProperty::Background => {
+                Self::Background(AnimatedValue::new(e.background.clone()))
+            }
+            TransitionProperty::BorderColor => {
+                Self::BorderColor(AnimatedValue::new(e.border.color))
+            }
+            TransitionProperty::CornerRadius => {
+                Self::CornerRadius(AnimatedValue::new(e.border.radius.clone()))
+            }
+            TransitionProperty::Border => Self::Border(AnimatedValue::new(BorderValue {
+                widths: c.border.clone(),
+                color: e.border.color,
+            })),
+            TransitionProperty::BoxShadow => Self::BoxShadow(AnimatedValue::new(ShadowValue {
+                primary: e.box_shadow.clone(),
+                additional: e.additional_shadows.clone(),
+            })),
+            TransitionProperty::Padding => Self::Padding(AnimatedValue::new(c.padding.clone())),
+            TransitionProperty::Width => Self::Width(AnimatedValue::new(c.width.clone())),
+            TransitionProperty::Height => Self::Height(AnimatedValue::new(c.height.clone())),
+            TransitionProperty::Size => Self::Size(AnimatedValue::new(SizePair(
+                c.width.clone(),
+                c.height.clone(),
+            ))),
+            TransitionProperty::Gap => Self::Gap(AnimatedValue::new(GapPair(
+                c.row_gap.clone(),
+                c.column_gap.clone(),
+            ))),
+            TransitionProperty::TextColor => {
+                Self::TextColor(AnimatedValue::new(s.base_text_style.color))
+            }
+            TransitionProperty::FontSize => {
+                Self::FontSize(AnimatedValue::new(s.base_text_style.font_size.clone()))
+            }
+            TransitionProperty::Scrollbar => {
+                Self::Scrollbar(AnimatedValue::new(ScrollbarValue(s.scrollbar.clone())))
+            }
+            TransitionProperty::BackgroundClip => {
+                Self::BackgroundClip(AnimatedValue::new(BackgroundClipValue(e.background_clip)))
+            }
+            TransitionProperty::Position => {
+                Self::Position(AnimatedValue::new(c.positioning.clone()))
+            }
+        }
+    }
+
+    fn from_node(prop: TransitionProperty, ctx: &Context, node: Node, fallback: &Style) -> Self {
+        if prop == TransitionProperty::All {
+            return Self::from_style(prop, fallback);
+        }
+        let eff = ctx.effects.get(&node);
+        let cons = node.get_constraints(ctx);
+        let ts = node.get_text_userdata::<TextStyle>(ctx);
+        match prop {
+            TransitionProperty::Opacity => Self::Opacity(AnimatedValue::new(
+                eff.map_or(fallback.base_effects.opacity, |e| e.opacity),
+            )),
+            TransitionProperty::Blur => Self::Blur(AnimatedValue::new(BlurValue(
+                eff.map_or(fallback.base_effects.blur, |e| e.blur),
+            ))),
+            TransitionProperty::Transform => Self::Transform(AnimatedValue::new(eff.map_or_else(
+                || fallback.base_effects.transform.clone(),
+                |e| e.transform.clone(),
+            ))),
+            TransitionProperty::Background => {
+                Self::Background(AnimatedValue::new(eff.map_or_else(
+                    || fallback.base_effects.background.clone(),
+                    |e| e.background.clone(),
+                )))
+            }
+            TransitionProperty::BorderColor => Self::BorderColor(AnimatedValue::new(
+                eff.map_or(fallback.base_effects.border.color, |e| e.border.color),
+            )),
+            TransitionProperty::CornerRadius => {
+                Self::CornerRadius(AnimatedValue::new(eff.map_or_else(
+                    || fallback.base_effects.border.radius.clone(),
+                    |e| e.border.radius.clone(),
+                )))
+            }
+            TransitionProperty::Border => Self::Border(AnimatedValue::new(BorderValue {
+                widths: cons.as_ref().map_or_else(
+                    || fallback.base_constraints.border.clone(),
+                    |c| c.border.clone(),
+                ),
+                color: eff.map_or(fallback.base_effects.border.color, |e| e.border.color),
+            })),
+            TransitionProperty::BoxShadow => Self::BoxShadow(AnimatedValue::new(ShadowValue {
+                primary: eff.map_or_else(
+                    || fallback.base_effects.box_shadow.clone(),
+                    |e| e.box_shadow.clone(),
+                ),
+                additional: eff.map_or_else(
+                    || fallback.base_effects.additional_shadows.clone(),
+                    |e| e.additional_shadows.clone(),
+                ),
+            })),
+            TransitionProperty::Padding => {
+                Self::Padding(AnimatedValue::new(cons.as_ref().map_or_else(
+                    || fallback.base_constraints.padding.clone(),
+                    |c| c.padding.clone(),
+                )))
+            }
+            TransitionProperty::Width => {
+                Self::Width(AnimatedValue::new(cons.as_ref().map_or_else(
+                    || fallback.base_constraints.width.clone(),
+                    |c| c.width.clone(),
+                )))
+            }
+            TransitionProperty::Height => {
+                Self::Height(AnimatedValue::new(cons.as_ref().map_or_else(
+                    || fallback.base_constraints.height.clone(),
+                    |c| c.height.clone(),
+                )))
+            }
+            TransitionProperty::Size => Self::Size(AnimatedValue::new(SizePair(
+                cons.as_ref().map_or_else(
+                    || fallback.base_constraints.width.clone(),
+                    |c| c.width.clone(),
+                ),
+                cons.as_ref().map_or_else(
+                    || fallback.base_constraints.height.clone(),
+                    |c| c.height.clone(),
+                ),
+            ))),
+            TransitionProperty::Gap => Self::Gap(AnimatedValue::new(GapPair(
+                cons.as_ref().map_or_else(
+                    || fallback.base_constraints.row_gap.clone(),
+                    |c| c.row_gap.clone(),
+                ),
+                cons.as_ref().map_or_else(
+                    || fallback.base_constraints.column_gap.clone(),
+                    |c| c.column_gap.clone(),
+                ),
+            ))),
+            TransitionProperty::TextColor => Self::TextColor(AnimatedValue::new(
+                ts.map_or(fallback.base_text_style.color, |t| t.color),
+            )),
+            TransitionProperty::FontSize => Self::FontSize(AnimatedValue::new(ts.map_or_else(
+                || fallback.base_text_style.font_size.clone(),
+                |t| t.font_size.clone(),
+            ))),
+            TransitionProperty::Scrollbar => Self::Scrollbar(AnimatedValue::new(ScrollbarValue(
+                ctx.scrollbars
+                    .get(&node)
+                    .cloned()
+                    .map(Box::new)
+                    .or_else(|| fallback.scrollbar.clone()),
+            ))),
+            TransitionProperty::BackgroundClip => {
+                Self::BackgroundClip(AnimatedValue::new(BackgroundClipValue(
+                    eff.map_or(fallback.base_effects.background_clip, |e| e.background_clip),
+                )))
+            }
+            TransitionProperty::Position => {
+                Self::Position(AnimatedValue::new(cons.as_ref().map_or_else(
+                    || fallback.base_constraints.positioning.clone(),
+                    |c| c.positioning.clone(),
+                )))
+            }
+            TransitionProperty::All => unreachable!(),
+        }
+    }
+
+    fn update_target(&mut self, target: &Style, now: f64, duration_ms: f64, curve: Curve) {
+        let e = &target.base_effects;
+        let c = &target.base_constraints;
+        match self {
+            Self::All(a) => a.set_target(target.clone(), now, duration_ms, curve),
+            Self::Opacity(a) => {
+                if (a.target - e.opacity).abs() > 1e-4 {
+                    a.start = a.current;
+                    a.target = e.opacity;
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Blur(a) => {
+                if (a.target.0 - e.blur).abs() > 1e-4 {
+                    a.start = a.current;
+                    a.target = BlurValue(e.blur);
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Transform(a) => {
+                if a.target != e.transform {
+                    a.start = a.current.clone();
+                    a.target = e.transform.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Background(a) => {
+                if a.target != e.background {
+                    a.start = a.current.clone();
+                    a.target = e.background.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::BorderColor(a) => {
+                if a.target != e.border.color {
+                    a.start = a.current;
+                    a.target = e.border.color;
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::CornerRadius(a) => {
+                if a.target != e.border.radius {
+                    a.start = a.current.clone();
+                    a.target = e.border.radius.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Border(a) => {
+                if a.target.widths != c.border || a.target.color != e.border.color {
+                    a.start = a.current.clone();
+                    a.target = BorderValue {
+                        widths: c.border.clone(),
+                        color: e.border.color,
+                    };
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::BoxShadow(a) => {
+                if a.target.primary != e.box_shadow || a.target.additional != e.additional_shadows {
+                    a.start = a.current.clone();
+                    a.target = ShadowValue {
+                        primary: e.box_shadow.clone(),
+                        additional: e.additional_shadows.clone(),
+                    };
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Padding(a) => {
+                if a.target != c.padding {
+                    a.start = a.current.clone();
+                    a.target = c.padding.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Width(a) => {
+                if a.target != c.width {
+                    a.start = a.current.clone();
+                    a.target = c.width.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Height(a) => {
+                if a.target != c.height {
+                    a.start = a.current.clone();
+                    a.target = c.height.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Size(a) => {
+                if a.target.0 != c.width || a.target.1 != c.height {
+                    a.start = a.current.clone();
+                    a.target = SizePair(c.width.clone(), c.height.clone());
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Gap(a) => {
+                if a.target.0 != c.row_gap || a.target.1 != c.column_gap {
+                    a.start = a.current.clone();
+                    a.target = GapPair(c.row_gap.clone(), c.column_gap.clone());
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::TextColor(a) => {
+                if a.target != target.base_text_style.color {
+                    a.start = a.current;
+                    a.target = target.base_text_style.color;
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::FontSize(a) => {
+                if a.target != target.base_text_style.font_size {
+                    a.start = a.current.clone();
+                    a.target = target.base_text_style.font_size.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Scrollbar(a) => {
+                if a.target.0 != target.scrollbar {
+                    a.start = a.current.clone();
+                    a.target = ScrollbarValue(target.scrollbar.clone());
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::BackgroundClip(a) => {
+                if a.target.0 != e.background_clip {
+                    a.start = a.current;
+                    a.target = BackgroundClipValue(e.background_clip);
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+            Self::Position(a) => {
+                if a.target != c.positioning {
+                    a.start = a.current.clone();
+                    a.target = c.positioning.clone();
+                    a.start_time = now;
+                    a.duration = duration_ms;
+                    a.curve = curve;
+                }
+            }
+        }
+    }
+
+    fn tick(&mut self, now: f64) -> bool {
+        match self {
+            Self::All(a) => a.tick(now),
+            Self::Opacity(a) => a.tick(now),
+            Self::Blur(a) => a.tick(now),
+            Self::Transform(a) => a.tick(now),
+            Self::Background(a) => a.tick(now),
+            Self::BorderColor(a) => a.tick(now),
+            Self::CornerRadius(a) => a.tick(now),
+            Self::Border(a) => a.tick(now),
+            Self::BoxShadow(a) => a.tick(now),
+            Self::Padding(a) => a.tick(now),
+            Self::Width(a) => a.tick(now),
+            Self::Height(a) => a.tick(now),
+            Self::Size(a) => a.tick(now),
+            Self::Gap(a) => a.tick(now),
+            Self::TextColor(a) => a.tick(now),
+            Self::FontSize(a) => a.tick(now),
+            Self::Scrollbar(a) => a.tick(now),
+            Self::BackgroundClip(a) => a.tick(now),
+            Self::Position(a) => a.tick(now),
+        }
+    }
+
+    fn write_to_style(&self, to: &mut Style) {
+        let te = &mut to.base_effects;
+        let tc = &mut to.base_constraints;
+        match self {
+            Self::All(a) => *to = a.current.clone(),
+            Self::Opacity(a) => te.opacity = a.current,
+            Self::Blur(a) => te.blur = a.current.0,
+            Self::Transform(a) => te.transform = a.current.clone(),
+            Self::Background(a) => te.background = a.current.clone(),
+            Self::BorderColor(a) => te.border.color = a.current,
+            Self::CornerRadius(a) => te.border.radius = a.current.clone(),
+            Self::Border(a) => {
+                tc.border = a.current.widths.clone();
+                te.border.color = a.current.color;
+            }
+            Self::BoxShadow(a) => {
+                te.box_shadow = a.current.primary.clone();
+                te.additional_shadows = a.current.additional.clone();
+            }
+            Self::Padding(a) => tc.padding = a.current.clone(),
+            Self::Width(a) => tc.width = a.current.clone(),
+            Self::Height(a) => tc.height = a.current.clone(),
+            Self::Size(a) => {
+                tc.width = a.current.0.clone();
+                tc.height = a.current.1.clone();
+            }
+            Self::Gap(a) => {
+                tc.row_gap = a.current.0.clone();
+                tc.column_gap = a.current.1.clone();
+            }
+            Self::TextColor(a) => to.base_text_style.color = a.current,
+            Self::FontSize(a) => to.base_text_style.font_size = a.current.clone(),
+            Self::Scrollbar(a) => to.scrollbar = a.current.0.clone(),
+            Self::BackgroundClip(a) => te.background_clip = a.current.0,
+            Self::Position(a) => tc.positioning = a.current.clone(),
+        }
+    }
+
+    fn meta(&self) -> (f64, Curve, f64) {
+        match self {
+            Self::All(a) => (a.duration, a.curve, a.start_time),
+            Self::Opacity(a) => (a.duration, a.curve, a.start_time),
+            Self::Blur(a) => (a.duration, a.curve, a.start_time),
+            Self::Transform(a) => (a.duration, a.curve, a.start_time),
+            Self::Background(a) => (a.duration, a.curve, a.start_time),
+            Self::BorderColor(a) => (a.duration, a.curve, a.start_time),
+            Self::CornerRadius(a) => (a.duration, a.curve, a.start_time),
+            Self::Border(a) => (a.duration, a.curve, a.start_time),
+            Self::BoxShadow(a) => (a.duration, a.curve, a.start_time),
+            Self::Padding(a) => (a.duration, a.curve, a.start_time),
+            Self::Width(a) => (a.duration, a.curve, a.start_time),
+            Self::Height(a) => (a.duration, a.curve, a.start_time),
+            Self::Size(a) => (a.duration, a.curve, a.start_time),
+            Self::Gap(a) => (a.duration, a.curve, a.start_time),
+            Self::TextColor(a) => (a.duration, a.curve, a.start_time),
+            Self::FontSize(a) => (a.duration, a.curve, a.start_time),
+            Self::Scrollbar(a) => (a.duration, a.curve, a.start_time),
+            Self::BackgroundClip(a) => (a.duration, a.curve, a.start_time),
+            Self::Position(a) => (a.duration, a.curve, a.start_time),
+        }
+    }
+}
+
+/// The transition of one property of a [`StyledView`]'s style. Each lane
+/// holds only its property's animated value on its own clock and curve.
 pub struct StyleTransition {
     pub property: TransitionProperty,
-    pub anim: AnimatedValue<Style>,
+    pub lane: TransitionLane,
+}
+
+impl StyleTransition {
+    pub fn duration(&self) -> f64 {
+        self.lane.meta().0
+    }
+
+    pub fn curve(&self) -> Curve {
+        self.lane.meta().1
+    }
+
+    pub fn start_time(&self) -> f64 {
+        self.lane.meta().2
+    }
 }
 
 impl StyledViewState {
@@ -93,7 +680,6 @@ impl StyledViewState {
             is_disabled: false,
             is_animating: false,
             transitions: Vec::new(),
-            shown: None,
         }
     }
 }
@@ -177,8 +763,15 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
 
         let mut view_state = StyledViewState::new();
         view_state.is_focused = Some(node) == ctx.focused_node();
-        if !self.style.transitions.is_empty() {
-            view_state.shown = Some(self.style.clone());
+        let declared = &self.style.transitions;
+        for (i, t) in declared.iter().enumerate() {
+            if declared[i + 1..].iter().any(|u| u.property == t.property) {
+                continue;
+            }
+            view_state.transitions.push(StyleTransition {
+                property: t.property,
+                lane: TransitionLane::from_style(t.property, &self.style),
+            });
         }
 
         (child_el, view_state)
@@ -273,11 +866,11 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
 
         let is_tick = matches!(event, Event::Tick { .. });
 
-        if state_changed || (is_tick && element.1.is_animating) {
+        if state_changed {
             element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
-            if state_changed {
-                ctx.request_frame();
-            }
+            ctx.request_frame();
+        } else if is_tick && element.1.is_animating {
+            element.1.is_animating = self.tick_transitions(ctx, &mut element.1, node);
         }
 
         res
@@ -290,94 +883,6 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         ctx: &mut Context,
     ) {
         self.inner.on_layout(&mut element.0, computed, ctx);
-    }
-}
-
-fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
-    match prop {
-        TransitionProperty::All => true,
-        TransitionProperty::Opacity => {
-            (a.base_effects.opacity - b.base_effects.opacity).abs() > 1e-4
-        }
-        TransitionProperty::Blur => (a.base_effects.blur - b.base_effects.blur).abs() > 1e-4,
-        TransitionProperty::Transform => a.base_effects.transform != b.base_effects.transform,
-        TransitionProperty::Background => a.base_effects.background != b.base_effects.background,
-        TransitionProperty::BorderColor => {
-            a.base_effects.border.color != b.base_effects.border.color
-        }
-        TransitionProperty::CornerRadius => {
-            a.base_effects.border.radius != b.base_effects.border.radius
-        }
-        TransitionProperty::Border => {
-            a.base_constraints.border != b.base_constraints.border
-                || a.base_effects.border.color != b.base_effects.border.color
-        }
-        TransitionProperty::BoxShadow => {
-            a.base_effects.box_shadow != b.base_effects.box_shadow
-                || a.base_effects.additional_shadows != b.base_effects.additional_shadows
-        }
-        TransitionProperty::Padding => a.base_constraints.padding != b.base_constraints.padding,
-        TransitionProperty::Width => a.base_constraints.width != b.base_constraints.width,
-        TransitionProperty::Height => a.base_constraints.height != b.base_constraints.height,
-        TransitionProperty::Size => {
-            a.base_constraints.width != b.base_constraints.width
-                || a.base_constraints.height != b.base_constraints.height
-        }
-        TransitionProperty::Gap => {
-            a.base_constraints.row_gap != b.base_constraints.row_gap
-                || a.base_constraints.column_gap != b.base_constraints.column_gap
-        }
-        TransitionProperty::TextColor => a.base_text_style.color != b.base_text_style.color,
-        TransitionProperty::FontSize => a.base_text_style.font_size != b.base_text_style.font_size,
-        TransitionProperty::Scrollbar => a.scrollbar != b.scrollbar,
-        TransitionProperty::BackgroundClip => {
-            a.base_effects.background_clip != b.base_effects.background_clip
-        }
-        TransitionProperty::Position => {
-            a.base_constraints.positioning != b.base_constraints.positioning
-        }
-    }
-}
-
-/// Copies what `prop` covers (as [`property_changed`] compares it) from
-/// `from` into `to`.
-fn copy_property(prop: TransitionProperty, from: &Style, to: &mut Style) {
-    let (fe, te) = (&from.base_effects, &mut to.base_effects);
-    let (fc, tc) = (&from.base_constraints, &mut to.base_constraints);
-    match prop {
-        TransitionProperty::All => *to = from.clone(),
-        TransitionProperty::Opacity => te.opacity = fe.opacity,
-        TransitionProperty::Blur => te.blur = fe.blur,
-        TransitionProperty::Transform => te.transform = fe.transform.clone(),
-        TransitionProperty::Background => te.background = fe.background.clone(),
-        TransitionProperty::BorderColor => te.border.color = fe.border.color,
-        TransitionProperty::CornerRadius => te.border.radius = fe.border.radius.clone(),
-        TransitionProperty::Border => {
-            tc.border = fc.border.clone();
-            te.border.color = fe.border.color;
-        }
-        TransitionProperty::BoxShadow => {
-            te.box_shadow = fe.box_shadow.clone();
-            te.additional_shadows = fe.additional_shadows.clone();
-        }
-        TransitionProperty::Padding => tc.padding = fc.padding.clone(),
-        TransitionProperty::Width => tc.width = fc.width.clone(),
-        TransitionProperty::Height => tc.height = fc.height.clone(),
-        TransitionProperty::Size => {
-            tc.width = fc.width.clone();
-            tc.height = fc.height.clone();
-        }
-        TransitionProperty::Gap => {
-            tc.row_gap = fc.row_gap.clone();
-            tc.column_gap = fc.column_gap.clone();
-        }
-        TransitionProperty::TextColor => to.base_text_style.color = from.base_text_style.color,
-        TransitionProperty::FontSize => {
-            to.base_text_style.font_size = from.base_text_style.font_size.clone()
-        }
-        TransitionProperty::Scrollbar => to.scrollbar = from.scrollbar.clone(),
-        TransitionProperty::BackgroundClip => te.background_clip = fe.background_clip,
-        TransitionProperty::Position => tc.positioning = fc.positioning.clone(),
     }
 }
 
@@ -417,71 +922,7 @@ impl<V> StyledView<V> {
         target
     }
 
-    fn apply_style(&self, ctx: &mut Context, view_state: &mut StyledViewState, node: Node) -> bool {
-        let target_style = self.compute_target_style(view_state);
-        let mut is_animating = false;
-
-        let active_style = if self.style.transitions.is_empty() {
-            view_state.transitions.clear();
-            view_state.shown = None;
-            target_style
-        } else {
-            let now = now_ms();
-            let shown = view_state
-                .shown
-                .take()
-                .unwrap_or_else(|| target_style.clone());
-            let declared = &self.style.transitions;
-            // A property no longer declared stops where its target is.
-            view_state
-                .transitions
-                .retain(|l| declared.iter().any(|t| t.property == l.property));
-
-            for (i, t) in declared.iter().enumerate() {
-                // As in CSS, the last rule for a property wins.
-                if declared[i + 1..].iter().any(|u| u.property == t.property) {
-                    continue;
-                }
-                let lanes = &mut view_state.transitions;
-                let k = match lanes.iter().position(|l| l.property == t.property) {
-                    Some(k) => k,
-                    None => {
-                        lanes.push(StyleTransition {
-                            property: t.property,
-                            anim: AnimatedValue::new(shown.clone()),
-                        });
-                        lanes.len() - 1
-                    }
-                };
-                let lane = &mut lanes[k];
-                // A lane restarts only when its own property changes: a
-                // spring on the transform runs on while the opacity moves.
-                if property_changed(t.property, &lane.anim.target, &target_style) {
-                    lane.anim
-                        .set_target(target_style.clone(), now, t.duration_ms, t.curve);
-                }
-                if lane.anim.tick(now) {
-                    is_animating = true;
-                }
-            }
-
-            // Undeclared properties jump to their target; `All` moves the
-            // ones no rule of their own claims.
-            let lanes = &view_state.transitions;
-            let mut active = match lanes.iter().find(|l| l.property == TransitionProperty::All) {
-                Some(all) => all.anim.current.clone(),
-                None => target_style,
-            };
-            for lane in lanes {
-                if lane.property != TransitionProperty::All {
-                    copy_property(lane.property, &lane.anim.current, &mut active);
-                }
-            }
-            view_state.shown = Some(active.clone());
-            active
-        };
-
-        // Apply constraints
+    fn apply_resolved_style(ctx: &mut Context, node: Node, active_style: &Style) {
         node.update_constraints(ctx, |c| {
             let overflow = c.overflow;
             let scroll = c.scroll;
@@ -522,7 +963,6 @@ impl<V> StyledView<V> {
             }
         });
 
-        // Apply effects
         if ctx.morph_suppressed_nodes.contains(&node) {
             let mut suppressed = active_style.base_effects.clone();
             suppressed.background = crate::Color::transparent.into();
@@ -534,34 +974,243 @@ impl<V> StyledView<V> {
             node.set_effects(ctx, active_style.base_effects.clone());
         }
 
-        // The constraints above may make the node a grid: give it the template.
         active_style.sync_grid_template(ctx, node);
         active_style.sync_cursor(ctx, node);
 
-        // Apply scrollbar style
         if let Some(sb) = &active_style.scrollbar {
             node.set_scrollbar_style(ctx, (**sb).clone());
-            if sb.visibility == ScrollbarVisibility::Never {
-                node.update_constraints(ctx, |c| c.scrollbar_visible = false);
-            } else {
-                node.update_constraints(ctx, |c| c.scrollbar_visible = true);
-            }
+            node.update_constraints(ctx, |c| {
+                c.scrollbar_visible = sb.visibility != ScrollbarVisibility::Never;
+            });
         }
 
-        // Apply text style
-        if let Some(text) = node.get_text(ctx) {
-            let text_owned = text.to_string();
-            if active_style.base_text_style != TextStyle::default()
-                && node.get_text_userdata::<TextRenderInfo>(ctx).is_none()
-            {
-                node.set_text_with_userdata(ctx, &text_owned, active_style.base_text_style.clone());
+        node.sync_text_style(ctx, &active_style.base_text_style);
+    }
+
+    fn apply_style(&self, ctx: &mut Context, view_state: &mut StyledViewState, node: Node) -> bool {
+        let target_style = self.compute_target_style(view_state);
+        let mut is_animating = false;
+
+        let active_style = if self.style.transitions.is_empty() {
+            view_state.transitions.clear();
+            target_style
+        } else {
+            let now = now_ms();
+            let declared = &self.style.transitions;
+            // A property no longer declared stops where its target is.
+            view_state
+                .transitions
+                .retain(|l| declared.iter().any(|t| t.property == l.property));
+
+            for (i, t) in declared.iter().enumerate() {
+                // As in CSS, the last rule for a property wins.
+                if declared[i + 1..].iter().any(|u| u.property == t.property) {
+                    continue;
+                }
+                let k = match view_state
+                    .transitions
+                    .iter()
+                    .position(|l| l.property == t.property)
+                {
+                    Some(k) => k,
+                    None => {
+                        let initial =
+                            TransitionLane::from_node(t.property, ctx, node, &target_style);
+                        view_state.transitions.push(StyleTransition {
+                            property: t.property,
+                            lane: initial,
+                        });
+                        view_state.transitions.len() - 1
+                    }
+                };
+                let entry = &mut view_state.transitions[k];
+                entry
+                    .lane
+                    .update_target(&target_style, now, t.duration_ms, t.curve);
+                if entry.lane.tick(now) {
+                    is_animating = true;
+                }
             }
-        }
+
+            // Undeclared properties jump to their target; `All` moves the
+            // ones no rule of their own claims.
+            let mut active = match view_state.transitions.iter().find_map(|l| match &l.lane {
+                TransitionLane::All(all) => Some(all.current.clone()),
+                _ => None,
+            }) {
+                Some(all) => all,
+                None => target_style,
+            };
+            for entry in &view_state.transitions {
+                if entry.property != TransitionProperty::All {
+                    entry.lane.write_to_style(&mut active);
+                }
+            }
+            active
+        };
+
+        Self::apply_resolved_style(ctx, node, &active_style);
 
         if is_animating {
             ctx.request_frame();
         }
 
+        is_animating
+    }
+
+    /// Advances running transition lanes on `Event::Tick` without cloning or
+    /// re-merging the full [`Style`] when no `TransitionProperty::All` lane is active.
+    fn tick_transitions(
+        &self,
+        ctx: &mut Context,
+        view_state: &mut StyledViewState,
+        node: Node,
+    ) -> bool {
+        let now = now_ms();
+        let mut is_animating = false;
+        let mut has_all = false;
+        let mut has_effects = false;
+        let mut has_constraints = false;
+        let mut has_text = false;
+        let mut has_scrollbar = false;
+
+        for entry in &mut view_state.transitions {
+            if entry.lane.tick(now) {
+                is_animating = true;
+            }
+            match &entry.lane {
+                TransitionLane::All(_) => has_all = true,
+                TransitionLane::Opacity(_)
+                | TransitionLane::Blur(_)
+                | TransitionLane::Transform(_)
+                | TransitionLane::Background(_)
+                | TransitionLane::BorderColor(_)
+                | TransitionLane::CornerRadius(_)
+                | TransitionLane::BoxShadow(_)
+                | TransitionLane::BackgroundClip(_) => has_effects = true,
+                TransitionLane::Border(_) => {
+                    has_effects = true;
+                    has_constraints = true;
+                }
+                TransitionLane::Padding(_)
+                | TransitionLane::Width(_)
+                | TransitionLane::Height(_)
+                | TransitionLane::Size(_)
+                | TransitionLane::Gap(_)
+                | TransitionLane::Position(_) => has_constraints = true,
+                TransitionLane::TextColor(_) | TransitionLane::FontSize(_) => has_text = true,
+                TransitionLane::Scrollbar(_) => has_scrollbar = true,
+            }
+        }
+
+        if has_all {
+            let mut active = view_state
+                .transitions
+                .iter()
+                .find_map(|l| match &l.lane {
+                    TransitionLane::All(all) => Some(all.current.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.compute_target_style(view_state));
+            for entry in &view_state.transitions {
+                if entry.property != TransitionProperty::All {
+                    entry.lane.write_to_style(&mut active);
+                }
+            }
+            Self::apply_resolved_style(ctx, node, &active);
+            if is_animating {
+                ctx.request_frame();
+            }
+            return is_animating;
+        }
+
+        if has_effects {
+            let suppressed = ctx.morph_suppressed_nodes.contains(&node);
+            node.update_effects(ctx, |eff| {
+                for entry in &view_state.transitions {
+                    match &entry.lane {
+                        TransitionLane::Opacity(a) => eff.opacity = a.current,
+                        TransitionLane::Blur(a) => eff.blur = a.current.0,
+                        TransitionLane::Transform(a) => eff.transform = a.current.clone(),
+                        TransitionLane::Background(a) if !suppressed => {
+                            eff.background = a.current.clone();
+                        }
+                        TransitionLane::BorderColor(a) if !suppressed => {
+                            eff.border.color = a.current;
+                        }
+                        TransitionLane::Border(a) if !suppressed => {
+                            eff.border.color = a.current.color;
+                        }
+                        TransitionLane::CornerRadius(a) => {
+                            eff.border.radius = a.current.clone();
+                        }
+                        TransitionLane::BoxShadow(a) if !suppressed => {
+                            eff.box_shadow = a.current.primary.clone();
+                            eff.additional_shadows = a.current.additional.clone();
+                        }
+                        TransitionLane::BackgroundClip(a) => {
+                            eff.background_clip = a.current.0;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+
+        if has_constraints {
+            node.update_constraints(ctx, |c| {
+                for entry in &view_state.transitions {
+                    match &entry.lane {
+                        TransitionLane::Border(a) => c.border = a.current.widths.clone(),
+                        TransitionLane::Padding(a) => c.padding = a.current.clone(),
+                        TransitionLane::Width(a) => c.width = a.current.clone(),
+                        TransitionLane::Height(a) => c.height = a.current.clone(),
+                        TransitionLane::Size(a) => {
+                            c.width = a.current.0.clone();
+                            c.height = a.current.1.clone();
+                        }
+                        TransitionLane::Gap(a) => {
+                            c.row_gap = a.current.0.clone();
+                            c.column_gap = a.current.1.clone();
+                        }
+                        TransitionLane::Position(a) => c.positioning = a.current.clone(),
+                        _ => {}
+                    }
+                }
+            });
+        }
+
+        if has_scrollbar {
+            for entry in &view_state.transitions {
+                if let TransitionLane::Scrollbar(a) = &entry.lane
+                    && let Some(sb) = &a.current.0
+                {
+                    node.set_scrollbar_style(ctx, (**sb).clone());
+                    node.update_constraints(ctx, |c| {
+                        c.scrollbar_visible = sb.visibility != ScrollbarVisibility::Never;
+                    });
+                }
+            }
+        }
+
+        if has_text {
+            let mut ts = node
+                .get_text_userdata::<TextStyle>(ctx)
+                .cloned()
+                .unwrap_or_else(|| self.style.base_text_style.clone());
+            for entry in &view_state.transitions {
+                match &entry.lane {
+                    TransitionLane::TextColor(a) => ts.color = a.current,
+                    TransitionLane::FontSize(a) => ts.font_size = a.current.clone(),
+                    _ => {}
+                }
+            }
+            node.sync_text_style(ctx, &ts);
+        }
+
+        if is_animating {
+            ctx.request_frame();
+        }
         is_animating
     }
 }
@@ -690,13 +1339,7 @@ impl<V> KeyframedView<V> {
         node.set_effects(ctx, style.base_effects.clone());
         style.sync_grid_template(ctx, node);
         style.sync_cursor(ctx, node);
-
-        if let Some(text) = node.get_text(ctx) {
-            let text_owned = text.to_string();
-            if node.get_text_userdata::<TextRenderInfo>(ctx).is_none() {
-                node.set_text_with_userdata(ctx, &text_owned, style.base_text_style.clone());
-            }
-        }
+        node.sync_text_style(ctx, &style.base_text_style);
     }
 }
 
@@ -1286,9 +1929,9 @@ mod tests {
 
         assert!(el.1.is_hovered);
         assert_eq!(el.1.transitions.len(), 1);
-        let anim = &el.1.transitions[0].anim;
-        assert_eq!(anim.duration, 150.0);
-        assert_eq!(anim.curve, Curve::ease_in_out());
+        let tr = &el.1.transitions[0];
+        assert_eq!(tr.duration(), 150.0);
+        assert_eq!(tr.curve(), Curve::ease_in_out());
     }
 
     fn hover<V: View<()>>(view: &V, el: &mut V::Element, ctx: &mut Context) {
@@ -1365,7 +2008,7 @@ mod tests {
 
         let lane = |el: &(_, StyledViewState), p| {
             let l: &StyleTransition = el.1.transitions.iter().find(|l| l.property == p).unwrap();
-            (l.anim.duration, l.anim.curve, l.anim.start_time)
+            (l.duration(), l.curve(), l.start_time())
         };
         let (d, c, _) = lane(&el, TransitionProperty::Opacity);
         assert_eq!((d, c), (4000.0, Curve::ease_out()));
@@ -1647,5 +2290,113 @@ mod tests {
             effects.background,
             crate::Background::Color(crate::rgb!(200, 0, 0))
         );
+    }
+
+    #[test]
+    fn test_paint_only_transition_skips_layout() {
+        let make_lyrics = |active: usize| {
+            let lines: Vec<_> = (0usize..80)
+                .map(|i| {
+                    let dist = i.abs_diff(active) as f32;
+                    text::<_, ()>(format!("Lyric line number {i} across the harbour water")).style(
+                        Style::new()
+                            .font_size(22.0)
+                            .text_color(crate::rgb!(241, 245, 249))
+                            .opacity((1.0_f32 - dist * 0.15).max(0.2))
+                            .blur((dist * 1.1).min(4.0))
+                            .transition(TransitionProperty::Opacity, 320.0, Curve::ease_out())
+                            .transition(TransitionProperty::Blur, 320.0, Curve::ease_out()),
+                    )
+                })
+                .collect();
+            column(lines)
+        };
+
+        let mut ctx = Context::new();
+        let v1 = make_lyrics(10);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&v1, &el));
+        ctx.compute_layout(800.0, 2000.0);
+        assert!(!ctx.has_dirties());
+
+        // Start a 320 ms opacity + blur + text-color transition across the lines.
+        let v2 = make_lyrics(40);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        assert!(
+            !ctx.has_dirties(),
+            "paint-only rebuild on styled text must not dirty layout"
+        );
+
+        let mut tick_total = std::time::Duration::ZERO;
+        let mut layout_total = std::time::Duration::ZERO;
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let t0 = std::time::Instant::now();
+            let _ =
+                View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+            tick_total += t0.elapsed();
+            assert!(
+                !ctx.has_dirties(),
+                "paint-only transition tick on styled text must leave layout.dirties empty"
+            );
+            let t1 = std::time::Instant::now();
+            ctx.compute_layout(800.0, 2000.0);
+            layout_total += t1.elapsed();
+        }
+        eprintln!(
+            "[bench 80-line opacity+blur 20 frames] tick avg {:.3}ms | layout avg {:.3}ms | dirtied_layout=false",
+            tick_total.as_secs_f64() * 1000.0 / 20.0,
+            layout_total.as_secs_f64() * 1000.0 / 20.0,
+        );
+
+        // Single styled text animating opacity + text color + shadow leaves has_dirties() false.
+        let mut single_ctx = Context::new();
+        let s1 = text::<_, ()>("Chorus").style(
+            Style::new()
+                .font_size(20.0)
+                .text_color(crate::Color::white)
+                .opacity(1.0)
+                .blur(0.0)
+                .box_shadow(crate::BoxShadow::new(crate::Color::black).blur(8.0))
+                .on_hover(|s| {
+                    s.opacity(0.3)
+                        .blur(3.0)
+                        .text_color(crate::rgb!(120, 180, 255))
+                        .box_shadow(crate::BoxShadow::new(crate::Color::black).blur(16.0))
+                })
+                .transition(TransitionProperty::Opacity, 300.0, Curve::ease_out())
+                .transition(TransitionProperty::Blur, 300.0, Curve::ease_out())
+                .transition(TransitionProperty::TextColor, 300.0, Curve::ease_out())
+                .transition(TransitionProperty::BoxShadow, 300.0, Curve::ease_out()),
+        );
+        let mut s_el = View::<()>::build(&s1, &mut single_ctx);
+        let s_node = View::<()>::get_node(&s1, &s_el);
+        single_ctx.root_attach(s_node);
+        single_ctx.compute_layout(400.0, 200.0);
+        assert!(!single_ctx.has_dirties());
+
+        let _ = View::<()>::handle_event(
+            &s1,
+            &mut s_el,
+            &(),
+            Event::CursorMoved {
+                x: 5.0,
+                y: 5.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![s_node],
+            },
+            &mut single_ctx,
+        );
+        assert!(!single_ctx.has_dirties());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let _ = View::<()>::handle_event(
+            &s1,
+            &mut s_el,
+            &(),
+            Event::Tick { dt: 0.016 },
+            &mut single_ctx,
+        );
+        assert!(!single_ctx.has_dirties());
     }
 }

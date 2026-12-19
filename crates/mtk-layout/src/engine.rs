@@ -566,6 +566,32 @@ impl LayoutEngine {
         }
     }
 
+    /// Clears `node`'s cached text measurement and marks it layout-dirty
+    /// without reallocating its text string or userdata box.
+    pub fn invalidate_text_measurement(&mut self, node: NodeId) {
+        if let Some(t) = self.texts.get_mut(node) {
+            t.cache = None;
+            self.set_dirty(node);
+        }
+    }
+
+    /// Replaces `node`'s text userdata in place without cloning its string,
+    /// marking layout dirty only when `affects_layout` is `true`.
+    pub fn set_text_userdata_only<T: 'static>(
+        &mut self,
+        node: NodeId,
+        userdata: T,
+        affects_layout: bool,
+    ) {
+        if let Some(t) = self.texts.get_mut(node) {
+            t.userdata = Some(Box::new(userdata));
+            if affects_layout {
+                t.cache = None;
+                self.set_dirty(node);
+            }
+        }
+    }
+
     pub fn unset_text(&mut self, node: NodeId) {
         if self.is_valid(node) {
             self.texts.remove(node);

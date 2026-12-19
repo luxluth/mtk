@@ -215,15 +215,16 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
         }
     }
 
-    fn rebuild(&self, _prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+    fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         let text_changed = element.current_text != self.text;
         let spans_changed = element.current_spans != self.spans;
+        let style_changed = self.text_style != prev.text_style;
 
         if text_changed {
             element.current_text = self.text.clone();
         }
 
-        if spans_changed || self.text_style.is_some() || text_changed {
+        if spans_changed || style_changed || text_changed {
             if spans_changed || text_changed {
                 element.current_spans = self.spans.clone();
                 element.hovered_span_idx = None;

@@ -63,6 +63,22 @@ pub struct TextStyle {
     pub underline: bool,
 }
 
+impl TextStyle {
+    /// Returns `true` if `self` and `other` differ in any metric that can
+    /// change glyph advances, line breaking, alignment, or box measurement.
+    pub fn layout_differs(&self, other: &Self) -> bool {
+        self.font_size != other.font_size
+            || self.line_height != other.line_height
+            || self.font_family != other.font_family
+            || self.font_weight != other.font_weight
+            || self.font_style != other.font_style
+            || self.alignment != other.alignment
+            || self.vertical_alignment != other.vertical_alignment
+            || self.wrap != other.wrap
+            || self.overflow_wrap != other.overflow_wrap
+    }
+}
+
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
@@ -918,15 +934,12 @@ impl Style {
         self.sync_grid_template(ctx, node);
         self.sync_cursor(ctx, node);
 
-        if let Some(text) = node.get_text(ctx) {
-            let text_owned = text.to_string();
-            if node
-                .get_text_userdata::<crate::TextRenderInfo>(ctx)
-                .is_none()
-                && node.get_text_userdata::<TextStyle>(ctx).is_none()
-            {
-                node.set_text_with_userdata(ctx, &text_owned, self.base_text_style.clone());
-            }
+        if node
+            .get_text_userdata::<crate::TextRenderInfo>(ctx)
+            .is_none()
+            && node.get_text_userdata::<TextStyle>(ctx).is_none()
+        {
+            node.sync_text_style(ctx, &self.base_text_style);
         }
     }
 

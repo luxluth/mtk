@@ -184,6 +184,9 @@ impl Node {
 
     /// Set effects on a node.
     pub fn set_effects(&self, ctxt: &mut Context, effects: Effects) {
+        if ctxt.effects.get(self) == Some(&effects) {
+            return;
+        }
         let transform = effects.transform.clone();
         let ink = ink_of(&effects);
         ctxt.effects.insert(*self, effects);
@@ -209,24 +212,36 @@ impl Node {
     where
         F: FnOnce(&mut Effects),
     {
-        let (before, after, ink) = if let Some(effects) = ctxt.effects.get_mut(self) {
-            let before = effects.transform.clone();
-            update_fn(effects);
+        let (changed, transform_changed, after_transform, ink) =
+            if let Some(effects) = ctxt.effects.get_mut(self) {
+                let before = effects.clone();
+                update_fn(effects);
+                if *effects == before {
+                    (false, false, crate::effects::Transform::IDENTITY, None)
+                } else {
+                    let t_changed = before.transform != effects.transform;
+                    (true, t_changed, effects.transform.clone(), ink_of(effects))
+                }
+            } else {
+                let mut effects = Effects::default();
+                update_fn(&mut effects);
+                if effects == Effects::default() {
+                    (false, false, crate::effects::Transform::IDENTITY, None)
+                } else {
+                    let after_t = effects.transform.clone();
+                    let t_changed = after_t != crate::effects::Transform::IDENTITY;
+                    let ink = ink_of(&effects);
+                    ctxt.effects.insert(*self, effects);
+                    (true, t_changed, after_t, ink)
+                }
+            };
+        if changed {
             ctxt.dirty_effects.insert(*self);
-            (before, effects.transform.clone(), ink_of(effects))
-        } else {
-            let mut effects = Effects::default();
-            update_fn(&mut effects);
-            let after = effects.transform.clone();
-            let ink = ink_of(&effects);
-            ctxt.effects.insert(*self, effects);
-            ctxt.dirty_effects.insert(*self);
-            (crate::effects::Transform::IDENTITY, after, ink)
-        };
-        if before != after {
-            self.sync_transform(ctxt, &after);
+            if transform_changed {
+                self.sync_transform(ctxt, &after_transform);
+            }
+            ctxt.layout.set_ink(self.0, ink);
         }
-        ctxt.layout.set_ink(self.0, ink);
     }
 
     /// Builder method to add effects or overwrite the current existing effects on a node.
@@ -299,6 +314,37 @@ impl Node {
     pub fn set_text_with_userdata<T: 'static>(&self, ctxt: &mut Context, text: &str, userdata: T) {
         ctxt.layout
             .set_text(self.0, text.to_string(), Some(Box::new(userdata)));
+    }
+
+    /// Synchronizes `target` onto a plain text node (one without [`crate::TextRenderInfo`])
+    /// without reallocating its text string, marking layout dirty only when
+    /// geometry-affecting fields actually changed.
+    pub(crate) fn sync_text_style(&self, ctxt: &mut Context, target: &crate::style::TextStyle) {
+        if !ctxt.layout.texts.has(self.0)
+            || self
+                .get_text_userdata::<crate::TextRenderInfo>(ctxt)
+                .is_some()
+        {
+            return;
+        }
+        if let Some(existing) = self.get_text_userdata_mut::<crate::style::TextStyle>(ctxt) {
+            if existing == target {
+                return;
+            }
+            let relayout = existing.layout_differs(target);
+            *existing = target.clone();
+            if relayout {
+                ctxt.layout.invalidate_text_measurement(self.0);
+            }
+        } else {
+            let default_ts = crate::style::TextStyle::default();
+            if *target == default_ts {
+                return;
+            }
+            let relayout = target.layout_differs(&default_ts);
+            ctxt.layout
+                .set_text_userdata_only(self.0, target.clone(), relayout);
+        }
     }
 
     /// Remove text from a node.
