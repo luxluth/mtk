@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod ink;
 mod layout;
 pub mod length;
 pub mod quadtree;
@@ -10,6 +11,7 @@ pub mod types;
 mod grid_tests;
 
 pub use engine::LayoutEngine;
+pub use ink::{InkOverflow, InkShadow};
 pub use quadtree::{QuadItem, QuadNode, Quadtree};
 pub use sparse_set::{NodeId, SPARSE_NULL, SparseSet};
 pub use transform::{Affine, NodeTransform};

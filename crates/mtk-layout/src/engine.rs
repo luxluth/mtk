@@ -1,3 +1,4 @@
+use super::ink::InkOverflow;
 use super::quadtree::Quadtree;
 use super::sparse_set::{NodeId, SparseSet};
 use super::transform::{Affine, NodeTransform};
@@ -30,6 +31,8 @@ pub struct LayoutEngine {
     /// World transforms of the nodes the last render list drew transformed:
     /// layout space to screen space, ancestors' transforms included.
     pub world_transforms: SparseSet<Affine>,
+    /// What each node paints outside its box (see [`LayoutEngine::set_ink`]).
+    pub ink: SparseSet<InkOverflow>,
 
     pub available_ids: Vec<NodeId>,
     pub next_numeral: u32,
@@ -71,6 +74,7 @@ impl LayoutEngine {
             grids: SparseSet::new(),
             transforms: SparseSet::new(),
             world_transforms: SparseSet::new(),
+            ink: SparseSet::new(),
 
             available_ids: Vec::new(),
             next_numeral: 0,
@@ -152,6 +156,7 @@ impl LayoutEngine {
         self.grids.remove(node);
         self.transforms.remove(node);
         self.world_transforms.remove(node);
+        self.ink.remove(node);
 
         self.available_ids.push(node);
         self.layout_order_dirty = true;
@@ -183,6 +188,22 @@ impl LayoutEngine {
             Some(t) => self.transforms.insert(node, t),
             None => {
                 self.transforms.remove(node);
+            }
+        }
+        self.render_list_dirty = true;
+    }
+
+    /// Sets what `node` paints outside its box, or `None` for nothing.
+    /// Culling grows the node's box by it, so a node out of view still
+    /// draws the shadow that reaches in; picking ignores it.
+    pub fn set_ink(&mut self, node: NodeId, ink: Option<InkOverflow>) {
+        if !node.is_valid() || self.ink.get(node) == ink.as_ref() {
+            return;
+        }
+        match ink {
+            Some(i) => self.ink.insert(node, i),
+            None => {
+                self.ink.remove(node);
             }
         }
         self.render_list_dirty = true;
@@ -1011,12 +1032,26 @@ impl LayoutEngine {
             new_clip_node = Some(node);
         }
 
+        // Culled on its ink: the box grown by the shadows it casts, which
+        // show where the box itself does not.
+        let ink_bounds = match self.ink.get(node) {
+            Some(ink) => {
+                let [l, t, r, b] = ink.outsets(comp.w, comp.h, &self.layout_units());
+                world.bounds(Rect {
+                    x: comp.x - l,
+                    y: comp.y - t,
+                    w: comp.w + l + r,
+                    h: comp.h + t + b,
+                })
+            }
+            None => box_bounds,
+        };
         let mut visible = true;
         if has_clip
-            && (box_bounds.x >= current_clip.x + current_clip.w
-                || box_bounds.x + box_bounds.w <= current_clip.x
-                || box_bounds.y >= current_clip.y + current_clip.h
-                || box_bounds.y + box_bounds.h <= current_clip.y)
+            && (ink_bounds.x >= current_clip.x + current_clip.w
+                || ink_bounds.x + ink_bounds.w <= current_clip.x
+                || ink_bounds.y >= current_clip.y + current_clip.h
+                || ink_bounds.y + ink_bounds.h <= current_clip.y)
         {
             visible = false;
         }
@@ -2014,6 +2049,85 @@ mod tests {
 
         let hit_outside = engine.pick(500.0, 500.0);
         assert!(hit_outside.is_empty());
+    }
+
+    /// A box just outside its clip is still drawn when its shadow reaches
+    /// in, and culled when it casts none. Picking keeps the plain box.
+    #[test]
+    fn test_ink_keeps_shadow_of_box_outside_clip() {
+        use crate::{InkOverflow, InkShadow};
+        let mut engine = LayoutEngine::new();
+        let root = engine.create_node();
+        let clip = engine.create_node();
+        let card = engine.create_node();
+
+        let mut root_cons = Constraints::default();
+        root_cons.width = Size::px(800.0);
+        root_cons.height = Size::px(600.0);
+        engine.set_constraints(root, root_cons);
+
+        let mut clip_cons = Constraints::default();
+        clip_cons.width = Size::px(100.0);
+        clip_cons.height = Size::px(100.0);
+        clip_cons.overflow = Overflow::Hidden;
+        engine.set_constraints(clip, clip_cons);
+
+        // 10 px below the clip; a 20 px blur, offset 4 px up, reaches
+        // 20 * 1.5 + 1 + 4 = 35 px above the card.
+        let mut card_cons = Constraints::default();
+        card_cons.width = Size::px(50.0);
+        card_cons.height = Size::px(50.0);
+        card_cons.positioning = PositionStrategy::Absolute {
+            top: Length::Px(110.0),
+            left: Length::Px(10.0),
+            bottom: Length::Auto,
+            right: Length::Auto,
+        };
+        engine.set_constraints(card, card_cons);
+
+        engine.append(root, clip);
+        engine.append(clip, card);
+        engine.root_attach(root);
+
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        engine.compute_layout(800.0, 600.0, dummy_measure);
+        engine.build_render_list(viewport);
+        let drawn = |e: &LayoutEngine| e.render_list.iter().any(|c| c.node == card);
+        assert!(!drawn(&engine), "no ink: the card is culled");
+
+        engine.set_ink(
+            card,
+            Some(InkOverflow {
+                shadows: vec![InkShadow {
+                    offset: [Length::ZERO, Length::Px(-4.0)],
+                    blur_radius: Length::Px(20.0),
+                    spread_radius: Length::ZERO,
+                }],
+            }),
+        );
+        engine.build_render_list(viewport);
+        assert!(drawn(&engine), "its shadow reaches into the clip");
+        // The shadow is not hit: the point is inside the clip, above the card.
+        assert!(!engine.pick(30.0, 95.0).contains(&card));
+
+        engine.set_ink(card, None);
+        engine.build_render_list(viewport);
+        assert!(!drawn(&engine));
+    }
+
+    #[test]
+    fn test_ink_outsets_follow_offset_and_box() {
+        use crate::{InkOverflow, InkShadow};
+        let ink = InkOverflow {
+            shadows: vec![InkShadow {
+                offset: [Length::Px(3.0), Length::Percent(0.1)],
+                blur_radius: Length::Px(10.0),
+                spread_radius: Length::Px(2.0),
+            }],
+        };
+        // reach = 2 + 10 * 1.5 + 1 = 18; offset (3, 10% of 100).
+        let o = ink.outsets(200.0, 100.0, &UnitContext::default());
+        assert_eq!(o, [15.0, 8.0, 21.0, 28.0]);
     }
 
     #[test]

@@ -185,9 +185,11 @@ impl Node {
     /// Set effects on a node.
     pub fn set_effects(&self, ctxt: &mut Context, effects: Effects) {
         let transform = effects.transform.clone();
+        let ink = ink_of(&effects);
         ctxt.effects.insert(*self, effects);
         ctxt.dirty_effects.insert(*self);
         self.sync_transform(ctxt, &transform);
+        ctxt.layout.set_ink(self.0, ink);
     }
 
     /// Hands a changed transform to the layout engine, which draws and picks
@@ -207,22 +209,24 @@ impl Node {
     where
         F: FnOnce(&mut Effects),
     {
-        let (before, after) = if let Some(effects) = ctxt.effects.get_mut(self) {
+        let (before, after, ink) = if let Some(effects) = ctxt.effects.get_mut(self) {
             let before = effects.transform.clone();
             update_fn(effects);
             ctxt.dirty_effects.insert(*self);
-            (before, effects.transform.clone())
+            (before, effects.transform.clone(), ink_of(effects))
         } else {
             let mut effects = Effects::default();
             update_fn(&mut effects);
             let after = effects.transform.clone();
+            let ink = ink_of(&effects);
             ctxt.effects.insert(*self, effects);
             ctxt.dirty_effects.insert(*self);
-            (crate::effects::Transform::IDENTITY, after)
+            (crate::effects::Transform::IDENTITY, after, ink)
         };
         if before != after {
             self.sync_transform(ctxt, &after);
         }
+        ctxt.layout.set_ink(self.0, ink);
     }
 
     /// Builder method to add effects or overwrite the current existing effects on a node.
@@ -353,5 +357,49 @@ impl Node {
             &ctx.text_context,
             spans,
         )
+    }
+}
+
+/// What `effects` paint outside the box, for culling: the outer shadows
+/// that show (a transparent or inset one adds nothing).
+fn ink_of(effects: &Effects) -> Option<crate::layout::InkOverflow> {
+    let casts = |s: &&crate::effects::BoxShadow| !s.inset && s.color.a > 0.0;
+    let all = || std::iter::once(&effects.box_shadow).chain(&effects.additional_shadows);
+    if !all().any(|s| casts(&s)) {
+        return None;
+    }
+    let shadows = all()
+        .filter(casts)
+        .map(|s| crate::layout::InkShadow {
+            offset: s.offset.clone(),
+            blur_radius: s.blur_radius.clone(),
+            spread_radius: s.spread_radius.clone(),
+        })
+        .collect();
+    Some(crate::layout::InkOverflow { shadows })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{BoxShadow, Context, Style};
+
+    /// A style's outer shadow reaches the layout engine as ink, for culling;
+    /// an inset one, or none, leaves no ink.
+    #[test]
+    fn test_shadow_syncs_ink_to_layout() {
+        let mut ctx = Context::new();
+        let node = ctx.create_node();
+        let ink = |ctx: &Context| ctx.layout.ink.get(node.0).cloned();
+
+        Style::new()
+            .box_shadow(BoxShadow::drop(crate::rgba!(0, 0, 0, 90)).blur(20.0))
+            .apply_to_node(&mut ctx, node);
+        assert_eq!(ink(&ctx).map(|i| i.shadows.len()), Some(1));
+
+        node.update_effects(&mut ctx, |e| e.box_shadow.inset = true);
+        assert_eq!(ink(&ctx), None);
+
+        Style::new().apply_to_node(&mut ctx, node);
+        assert_eq!(ink(&ctx), None);
     }
 }
