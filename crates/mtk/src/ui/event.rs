@@ -803,6 +803,20 @@ pub trait ViewEventExt<State>: View<State> + Sized {
     where
         F: Fn(&State, ScrollContext) -> Option<Self::Message> + 'static;
 
+    /// Attaches a raw wheel listener, fired for each wheel notch or touchpad
+    /// scroll step while the pointer is over this view, with the deltas
+    /// before any scroll view uses them: for a view that moves its own
+    /// content (a translated column, a zoomable canvas).
+    ///
+    /// When the closure returns a message, the scroll is this view's: no
+    /// scroll view around it (or inside it) scrolls, and no `on_wheel`
+    /// further out fires, as when a web page cancels a `wheel` event. When it
+    /// returns `None`, the scroll goes on as if the listener were not there.
+    /// Of nested listeners, the innermost answers first.
+    fn on_wheel<F>(self, handler: F) -> WheelHandler<State, Self, F>
+    where
+        F: Fn(&State, WheelContext) -> Option<Self::Message> + 'static;
+
     /// Attaches a focus blur listener fired when this view loses keyboard focus.
     fn on_focus_lost<F>(self, handler: F) -> EventHandler<State, Self, F>
     where
@@ -1027,6 +1041,17 @@ impl<State, V: View<State>> ViewEventExt<State> for V {
         F: Fn(&State, ScrollContext) -> Option<Self::Message> + 'static,
     {
         ScrollHandler {
+            inner: self,
+            handler: Rc::new(handler),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn on_wheel<F>(self, handler: F) -> WheelHandler<State, Self, F>
+    where
+        F: Fn(&State, WheelContext) -> Option<Self::Message> + 'static,
+    {
+        WheelHandler {
             inner: self,
             handler: Rc::new(handler),
             _marker: std::marker::PhantomData,
@@ -1355,6 +1380,132 @@ where
         {
             let msg = (self.handler)(state, context);
             if inner_msg.is_none() && msg.is_some() {
+                ctx.event_handled_node = Some(self_node);
+            }
+            return (EventResult::Handled, merge_messages(inner_msg, msg, ctx));
+        }
+
+        (inner_res, inner_msg)
+    }
+
+    fn on_layout(
+        &self,
+        element: &mut Self::Element,
+        computed: crate::layout::Computed,
+        ctx: &mut Context,
+    ) {
+        self.inner.on_layout(element, computed, ctx);
+    }
+}
+
+/// The raw wheel or touchpad scroll delivered to [`ViewEventExt::on_wheel`]
+/// listeners, before any scroll view turns it into an offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WheelContext {
+    /// Horizontal displacement in logical pixels (a wheel's notch counts
+    /// 20). Positive when the content should move right, as for
+    /// [`Event::MouseWheel`].
+    pub delta_x: f32,
+    /// Vertical displacement in logical pixels (a wheel's notch counts 20).
+    /// Positive when the content should move down: a scroll view subtracts
+    /// it from its offset.
+    pub delta_y: f32,
+    /// `true` if the scroll comes from a touchpad (or its momentum), `false`
+    /// for a notched wheel.
+    pub is_touchpad: bool,
+    /// The touchpad gesture's phase: `Started`, `Moved`, then `Ended` when
+    /// the fingers lift. A wheel's notches come as `Moved`.
+    pub phase: winit::event::TouchPhase,
+    /// Active keyboard modifier state (Shift, Ctrl, Alt, Super).
+    pub modifiers: winit::keyboard::ModifiersState,
+}
+
+/// A wrapper view that attaches a raw wheel listener to an inner view.
+///
+/// Created via [`ViewEventExt::on_wheel`].
+pub struct WheelHandler<State, V, F> {
+    pub(crate) inner: V,
+    pub(crate) handler: Rc<F>,
+    pub(crate) _marker: std::marker::PhantomData<State>,
+}
+
+impl<State, V: View<State>, F> View<State> for WheelHandler<State, V, F>
+where
+    V::Message: 'static,
+    F: Fn(&State, WheelContext) -> Option<V::Message> + 'static,
+{
+    type Element = V::Element;
+    type Message = V::Message;
+
+    fn build(&self, ctx: &mut Context) -> Self::Element {
+        self.inner.build(ctx)
+    }
+
+    fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+        self.inner.rebuild(&prev.inner, ctx, element);
+    }
+
+    fn rebuild_with_parent(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut Self::Element,
+        parent: Node,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .rebuild_with_parent(&prev.inner, ctx, element, parent, next_sibling);
+    }
+
+    fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
+        self.inner.teardown(ctx, element);
+    }
+
+    fn get_node(&self, element: &Self::Element) -> Node {
+        self.inner.get_node(element)
+    }
+
+    fn handle_event(
+        &self,
+        element: &mut Self::Element,
+        state: &State,
+        event: Event,
+        ctx: &mut Context,
+    ) -> (EventResult, Option<Self::Message>) {
+        let (inner_res, inner_msg) = self.inner.handle_event(element, state, event.clone(), ctx);
+        let self_node = self.get_node(element);
+        if inner_msg.is_some() && ctx.event_handled_node != Some(self_node) {
+            return (inner_res, inner_msg);
+        }
+        // A wheel listener deeper in the tree took this scroll.
+        if ctx.wheel_claimed_by.is_some_and(|n| n != self_node) {
+            return (inner_res, inner_msg);
+        }
+
+        if let Event::MouseWheel {
+            delta_x,
+            delta_y,
+            is_touchpad,
+            phase,
+            hit_nodes,
+        } = &event
+            && hit_nodes.contains(&self_node)
+        {
+            let msg = (self.handler)(
+                state,
+                WheelContext {
+                    delta_x: *delta_x,
+                    delta_y: *delta_y,
+                    is_touchpad: *is_touchpad,
+                    phase: *phase,
+                    modifiers: ctx.modifiers,
+                },
+            );
+            if msg.is_none() {
+                return (inner_res, inner_msg);
+            }
+            ctx.wheel_claimed_by = Some(self_node);
+            if inner_msg.is_none() {
                 ctx.event_handled_node = Some(self_node);
             }
             return (EventResult::Handled, merge_messages(inner_msg, msg, ctx));
@@ -2461,6 +2612,62 @@ mod tests {
         assert_eq!(other_msg, None);
     }
 
+    /// `on_wheel` fires over its view only; of nested listeners the innermost
+    /// that returns a message takes the wheel, and one returning `None`
+    /// leaves it to the next one out.
+    #[test]
+    fn test_wheel_handler() {
+        let mut ctx = Context::new();
+        // Whether the inner listener takes the wheel.
+        let view = row((
+            row((text::<_, &'static str>("inner"),)).on_wheel(|takes: &bool, w| {
+                takes.then_some(if w.delta_y < 0.0 {
+                    "inner down"
+                } else {
+                    "inner up"
+                })
+            }),
+        ))
+        .on_wheel(|_, _| Some("outer"));
+        let mut element = View::<bool>::build(&view, &mut ctx);
+        let outer = View::<bool>::get_node(&view, &element);
+        let inner = View::<bool>::get_node(&view.inner.children.0, &element.1.0);
+
+        let mut wheel = |takes: bool, hit_nodes: Vec<Node>| {
+            ctx.event_handled_node = None;
+            ctx.wheel_claimed_by = None;
+            let (res, msg) = view.handle_event(
+                &mut element,
+                &takes,
+                Event::MouseWheel {
+                    delta_x: 0.0,
+                    delta_y: -20.0,
+                    is_touchpad: false,
+                    phase: winit::event::TouchPhase::Moved,
+                    hit_nodes,
+                },
+                &mut ctx,
+            );
+            let extra = ctx.drain_extra_messages::<&'static str>();
+            assert!(extra.is_empty(), "only one listener answers: {extra:?}");
+            (res, msg, ctx.wheel_claimed_by)
+        };
+
+        assert_eq!(
+            wheel(true, vec![inner, outer]),
+            (EventResult::Handled, Some("inner down"), Some(inner))
+        );
+        assert_eq!(
+            wheel(false, vec![inner, outer]),
+            (EventResult::Handled, Some("outer"), Some(outer))
+        );
+        assert_eq!(
+            wheel(true, vec![outer]),
+            (EventResult::Handled, Some("outer"), Some(outer))
+        );
+        assert_eq!(wheel(true, vec![]), (EventResult::Ignored, None, None));
+    }
+
     #[test]
     fn test_scroll_handler() {
         use crate::ui::widgets::button;
@@ -3252,6 +3459,10 @@ mod resize_tests {
             (
                 "on_scroll",
                 resize_message(wrap(sized_target()).on_scroll(|_, _| None)),
+            ),
+            (
+                "on_wheel",
+                resize_message(wrap(sized_target()).on_wheel(|_, _| None)),
             ),
             (
                 "on_thumb_scroll",

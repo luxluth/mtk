@@ -1008,6 +1008,9 @@ where
                 mtk_event.clone(),
                 &mut self.context,
             );
+            // An `on_wheel` listener that took the wheel keeps it from the
+            // scroll views (read now: later passes reset the claim).
+            let wheel_claimed = self.context.wheel_claimed_by.is_some();
             if was_content_drag {
                 pending_msgs.clear();
             }
@@ -1081,6 +1084,7 @@ where
                     let latched = self.touch_scroll_latch.map(|(n, _)| n);
                     let latched_only;
                     let targets: &[Node] = match latched {
+                        _ if wheel_claimed => &[],
                         Some(n) => {
                             latched_only = [n];
                             &latched_only
@@ -2373,6 +2377,7 @@ where
 {
     ctx.event_handled_node = None;
     ctx.press_claimed_by = None;
+    ctx.wheel_claimed_by = None;
     ctx.clear_extra_messages();
     let (result, msg) = view.handle_event(element, state, event, ctx);
     let mut msgs: Vec<V::Message> = msg.into_iter().collect();
@@ -2640,6 +2645,80 @@ mod tests {
         swipe!(TouchPhase::Started, 0.0);
         swipe!(TouchPhase::Moved, -40.0);
         assert!(scroll_y!(page) > 0.0, "a new gesture should reach the page");
+    }
+
+    /// A wheel taken by an `on_wheel` listener (one that returns a message)
+    /// does not scroll the scroll view around it; one it lets go does.
+    #[test]
+    fn test_claimed_wheel_does_not_scroll_the_scroll_view_around() {
+        use crate::style::{Overflow, Size, Style};
+        use crate::ui::ViewEventExt;
+        use crate::ui::ViewStyleExt;
+        use crate::ui::widgets::{column, text};
+
+        // (whether the listener takes the wheel, the deltas it was given)
+        let mut window = Window::with(
+            (true, 0.0f32),
+            |state: &mut (bool, f32), delta: f32| state.1 += delta,
+            |_state: &(bool, f32)| {
+                column((column((
+                    text("Line 1").style(Style::new().height(Size::px(200.0))),
+                    text("Line 2").style(Style::new().height(Size::px(200.0))),
+                ))
+                .style(Style::new().width(Size::px(300.0)))
+                .on_wheel(|state: &(bool, f32), wheel| state.0.then_some(wheel.delta_y)),))
+                .style(
+                    Style::new()
+                        .width(Size::px(300.0))
+                        .height(Size::px(100.0))
+                        .overflow(Overflow::Scroll),
+                )
+            },
+        );
+        window.context.compute_layout(800.0, 600.0);
+        window.context.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        });
+        let hit_nodes = window.context.pick(50.0, 50.0);
+        let scroller = *hit_nodes
+            .iter()
+            .find(|n| {
+                n.get_constraints(&window.context).map(|c| c.overflow) == Some(Overflow::Scroll)
+            })
+            .expect("the scroll view is under the pointer");
+        // A notch sets the scroll view going; the ticks after it move it.
+        let wheel = |window: &mut Window<_, _>| {
+            window.dispatch_and_rebuild(Event::MouseWheel {
+                delta_x: 0.0,
+                delta_y: -20.0,
+                is_touchpad: false,
+                phase: winit::event::TouchPhase::Moved,
+                hit_nodes: hit_nodes.clone(),
+            });
+            for _ in 0..30 {
+                window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+            }
+        };
+        let scroll_y =
+            |window: &Window<_, _>| scroller.get_constraints(&window.context).unwrap().scroll.y;
+
+        wheel(&mut window);
+        assert_eq!(window.state.1, -20.0, "the listener got the delta");
+        assert_eq!(scroll_y(&window), 0.0, "a taken wheel scrolled the view");
+
+        window.state.0 = false;
+        wheel(&mut window);
+        assert_eq!(
+            window.state.1, -20.0,
+            "a listener returning None sent a message"
+        );
+        assert!(
+            scroll_y(&window) > 0.0,
+            "a wheel let go should scroll the view"
+        );
     }
 
     #[test]

@@ -55,9 +55,10 @@ pub use crate::ui::{
     OsDraggableElement, OsDraggableExt, Overlay, OverlayElement, OverlayPlacement, PageTransition,
     Presence, PresenceViewExt, ResizeElement, ResizeHandler, Router, ScrollContext, ScrollHandler,
     ScrollSource, ThumbScrollContext, ThumbScrollHandler, Transition, TransitionOrder,
-    ViewEitherExt, ViewEventExt, ViewOverlayExt, ViewStyleExt, WindowControls,
-    WindowControlsElement, action_buttons, adaptive, boxed, compute_overlay_position, csd_frame,
-    either, keyed, keyed_sequence, os_draggable, overlay, presence, router, window_controls,
+    ViewEitherExt, ViewEventExt, ViewOverlayExt, ViewStyleExt, WheelContext, WheelHandler,
+    WindowControls, WindowControlsElement, action_buttons, adaptive, boxed,
+    compute_overlay_position, csd_frame, either, keyed, keyed_sequence, os_draggable, overlay,
+    presence, router, window_controls,
 };
 pub use accesskit::{Action, ActionData, ActionRequest, Role, TreeUpdate};
 use std::cell::RefCell;
@@ -177,6 +178,9 @@ pub struct Context {
     /// answers its release, or the press itself), reset for each event: a
     /// styled view shows its pressed style when the press is its own.
     pub(crate) press_claimed_by: Option<Node>,
+    /// The node whose `on_wheel` listener took the current wheel event,
+    /// reset for each event: no scroll view scrolls with it then.
+    pub(crate) wheel_claimed_by: Option<Node>,
     pub theme: Option<Theme>,
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
@@ -271,6 +275,7 @@ impl Context {
             extra_messages: Vec::new(),
             event_handled_node: None,
             press_claimed_by: None,
+            wheel_claimed_by: None,
             theme: None,
             close_requested: false,
             window_tiled_override: None,

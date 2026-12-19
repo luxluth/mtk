@@ -34,7 +34,7 @@ pub use event::{
     DragContext, DragElement, DragHandler, DragPhase, EventKind, KeyActionKind, KeyEventContext,
     KeyHandler, KeyScope, MouseActionKind, MouseEventContext, MouseHandler, ResizeElement,
     ResizeHandler, ScrollContext, ScrollHandler, ScrollSource, ThemeHandler, ThumbScrollContext,
-    ThumbScrollHandler, TickHandler, ViewEventExt,
+    ThumbScrollHandler, TickHandler, ViewEventExt, WheelContext, WheelHandler,
 };
 pub use focus::{Focusable, FocusableExt};
 pub use keyed::{Keyed, KeyedViewSequence, keyed, keyed_sequence};
