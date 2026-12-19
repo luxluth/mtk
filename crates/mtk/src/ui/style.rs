@@ -6,7 +6,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::animation::{AnimatedValue, Curve, Keyframes};
+use crate::animation::{AnimatedValue, Keyframes};
 use crate::style::{PositionStrategy, StyleFlags};
 use crate::ui::event::EventResult;
 use crate::ui::{Event, View};
@@ -67,8 +67,20 @@ pub struct StyledViewState {
     pub is_disabled: bool,
     /// `true` if any property transition animation is currently progressing.
     pub is_animating: bool,
-    /// Active animation state interpolating the computed style.
-    pub style_anim: Option<AnimatedValue<Style>>,
+    /// One running transition per declared property, each on its own clock
+    /// and curve.
+    pub transitions: Vec<StyleTransition>,
+    /// The style last applied: where a property that starts to transition
+    /// starts from.
+    pub shown: Option<Style>,
+}
+
+/// The transition of one property of a [`StyledView`]'s style. It animates
+/// a whole [`Style`], but only `property` is read from it: each property
+/// keeps the duration and curve it was given, whatever else changes.
+pub struct StyleTransition {
+    pub property: TransitionProperty,
+    pub anim: AnimatedValue<Style>,
 }
 
 impl StyledViewState {
@@ -80,7 +92,8 @@ impl StyledViewState {
             is_focused: false,
             is_disabled: false,
             is_animating: false,
-            style_anim: None,
+            transitions: Vec::new(),
+            shown: None,
         }
     }
 }
@@ -165,7 +178,7 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         let mut view_state = StyledViewState::new();
         view_state.is_focused = Some(node) == ctx.focused_node();
         if !self.style.transitions.is_empty() {
-            view_state.style_anim = Some(AnimatedValue::new(self.style.clone()));
+            view_state.shown = Some(self.style.clone());
         }
 
         (child_el, view_state)
@@ -325,6 +338,47 @@ fn property_changed(prop: TransitionProperty, a: &Style, b: &Style) -> bool {
     }
 }
 
+/// Copies what `prop` covers (as [`property_changed`] compares it) from
+/// `from` into `to`.
+fn copy_property(prop: TransitionProperty, from: &Style, to: &mut Style) {
+    let (fe, te) = (&from.base_effects, &mut to.base_effects);
+    let (fc, tc) = (&from.base_constraints, &mut to.base_constraints);
+    match prop {
+        TransitionProperty::All => *to = from.clone(),
+        TransitionProperty::Opacity => te.opacity = fe.opacity,
+        TransitionProperty::Transform => te.transform = fe.transform.clone(),
+        TransitionProperty::Background => te.background = fe.background.clone(),
+        TransitionProperty::BorderColor => te.border.color = fe.border.color,
+        TransitionProperty::CornerRadius => te.border.radius = fe.border.radius.clone(),
+        TransitionProperty::Border => {
+            tc.border = fc.border.clone();
+            te.border.color = fe.border.color;
+        }
+        TransitionProperty::BoxShadow => {
+            te.box_shadow = fe.box_shadow.clone();
+            te.additional_shadows = fe.additional_shadows.clone();
+        }
+        TransitionProperty::Padding => tc.padding = fc.padding.clone(),
+        TransitionProperty::Width => tc.width = fc.width.clone(),
+        TransitionProperty::Height => tc.height = fc.height.clone(),
+        TransitionProperty::Size => {
+            tc.width = fc.width.clone();
+            tc.height = fc.height.clone();
+        }
+        TransitionProperty::Gap => {
+            tc.row_gap = fc.row_gap.clone();
+            tc.column_gap = fc.column_gap.clone();
+        }
+        TransitionProperty::TextColor => to.base_text_style.color = from.base_text_style.color,
+        TransitionProperty::FontSize => {
+            to.base_text_style.font_size = from.base_text_style.font_size.clone()
+        }
+        TransitionProperty::Scrollbar => to.scrollbar = from.scrollbar.clone(),
+        TransitionProperty::BackgroundClip => te.background_clip = fe.background_clip,
+        TransitionProperty::Position => tc.positioning = fc.positioning.clone(),
+    }
+}
+
 impl<V> StyledView<V> {
     fn compute_target_style(&self, view_state: &StyledViewState) -> Style {
         if self.style.interaction.is_none() {
@@ -365,60 +419,64 @@ impl<V> StyledView<V> {
         let target_style = self.compute_target_style(view_state);
         let mut is_animating = false;
 
-        let active_style = if !self.style.transitions.is_empty() {
-            let current_style = view_state
-                .style_anim
-                .as_ref()
-                .map(|a| &a.current)
-                .unwrap_or(&self.style);
+        let active_style = if self.style.transitions.is_empty() {
+            view_state.transitions.clear();
+            view_state.shown = None;
+            target_style
+        } else {
+            let now = now_ms();
+            let shown = view_state
+                .shown
+                .take()
+                .unwrap_or_else(|| target_style.clone());
+            let declared = &self.style.transitions;
+            // A property no longer declared stops where its target is.
+            view_state
+                .transitions
+                .retain(|l| declared.iter().any(|t| t.property == l.property));
 
-            let mut matching_transition = None;
-
-            for t in &self.style.transitions {
-                if t.property == TransitionProperty::All
-                    || property_changed(t.property, current_style, &target_style)
-                {
-                    match matching_transition {
-                        Some((dur, _)) if t.duration_ms > dur => {
-                            matching_transition = Some((t.duration_ms, t.curve));
-                        }
-                        None => {
-                            matching_transition = Some((t.duration_ms, t.curve));
-                        }
-                        _ => {}
+            for (i, t) in declared.iter().enumerate() {
+                // As in CSS, the last rule for a property wins.
+                if declared[i + 1..].iter().any(|u| u.property == t.property) {
+                    continue;
+                }
+                let lanes = &mut view_state.transitions;
+                let k = match lanes.iter().position(|l| l.property == t.property) {
+                    Some(k) => k,
+                    None => {
+                        lanes.push(StyleTransition {
+                            property: t.property,
+                            anim: AnimatedValue::new(shown.clone()),
+                        });
+                        lanes.len() - 1
                     }
+                };
+                let lane = &mut lanes[k];
+                // A lane restarts only when its own property changes: a
+                // spring on the transform runs on while the opacity moves.
+                if property_changed(t.property, &lane.anim.target, &target_style) {
+                    lane.anim
+                        .set_target(target_style.clone(), now, t.duration_ms, t.curve);
+                }
+                if lane.anim.tick(now) {
+                    is_animating = true;
                 }
             }
 
-            let (transition_duration, transition_curve) =
-                matching_transition.unwrap_or_else(|| {
-                    self.style
-                        .transitions
-                        .first()
-                        .map(|t| (t.duration_ms, t.curve))
-                        .unwrap_or((200.0, Curve::ease_out()))
-                });
-
-            if view_state.style_anim.is_none() {
-                view_state.style_anim = Some(AnimatedValue::new(target_style.clone()));
+            // Undeclared properties jump to their target; `All` moves the
+            // ones no rule of their own claims.
+            let lanes = &view_state.transitions;
+            let mut active = match lanes.iter().find(|l| l.property == TransitionProperty::All) {
+                Some(all) => all.anim.current.clone(),
+                None => target_style,
+            };
+            for lane in lanes {
+                if lane.property != TransitionProperty::All {
+                    copy_property(lane.property, &lane.anim.current, &mut active);
+                }
             }
-
-            let anim = view_state.style_anim.as_mut().unwrap();
-            anim.set_target(
-                target_style.clone(),
-                now_ms(),
-                transition_duration,
-                transition_curve,
-            );
-
-            if anim.tick(now_ms()) {
-                is_animating = true;
-                anim.current.clone()
-            } else {
-                target_style.clone()
-            }
-        } else {
-            target_style.clone()
+            view_state.shown = Some(active.clone());
+            active
         };
 
         // Apply constraints
@@ -644,6 +702,7 @@ impl<V> KeyframedView<V> {
 mod tests {
     use super::*;
     use crate::Edges;
+    use crate::animation::{Curve, Spring};
     use crate::FlexDirection;
     use crate::ui::widgets::{column, row, text};
 
@@ -1224,10 +1283,89 @@ mod tests {
         );
 
         assert!(el.1.is_hovered);
-        assert!(el.1.style_anim.is_some());
-        let anim = el.1.style_anim.as_ref().unwrap();
+        assert_eq!(el.1.transitions.len(), 1);
+        let anim = &el.1.transitions[0].anim;
         assert_eq!(anim.duration, 150.0);
         assert_eq!(anim.curve, Curve::ease_in_out());
+    }
+
+    fn hover<V: View<()>>(view: &V, el: &mut V::Element, ctx: &mut Context) {
+        let node = view.get_node(el);
+        let _ = view.handle_event(
+            el,
+            &(),
+            Event::CursorMoved {
+                x: 0.0,
+                y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![node],
+            },
+            ctx,
+        );
+    }
+
+    /// Two rules, two clocks: a 4 s fade and a 350 ms spring changed
+    /// together each keep their own duration and curve, and a property no
+    /// rule names jumps to its target.
+    #[test]
+    fn test_each_transition_keeps_its_own_duration_and_curve() {
+        let spring = Spring::new(1.0, 140.0, 21.0);
+        let mut ctx = Context::new();
+        let styled = crate::ui::widgets::container((text::<_, ()>("test"),)).style(
+            Style::new()
+                .opacity(0.2)
+                .bg_color(crate::Color::from_rgba8(0, 0, 0, 255))
+                .on_hover(|s| {
+                    s.opacity(1.0)
+                        .scale(1.5)
+                        .bg_color(crate::Color::from_rgba8(255, 255, 255, 255))
+                })
+                .transition(TransitionProperty::Opacity, 4000.0, Curve::ease_out())
+                .transition(TransitionProperty::Transform, 350.0, Curve::spring(spring)),
+        );
+        let mut el = View::<()>::build(&styled, &mut ctx);
+        let node = View::<()>::get_node(&styled, &el);
+        hover(&styled, &mut el, &mut ctx);
+
+        let lane = |el: &(_, StyledViewState), p| {
+            let l: &StyleTransition = el.1.transitions.iter().find(|l| l.property == p).unwrap();
+            (l.anim.duration, l.anim.curve, l.anim.start_time)
+        };
+        let (d, c, _) = lane(&el, TransitionProperty::Opacity);
+        assert_eq!((d, c), (4000.0, Curve::ease_out()));
+        let (d, c, started) = lane(&el, TransitionProperty::Transform);
+        assert_eq!((d, c), (350.0, Curve::spring(spring)));
+
+        // Background has no rule: it is already white, not fading in.
+        let e = node.get_effects(&ctx).unwrap();
+        assert_eq!(
+            e.background,
+            crate::Color::from_rgba8(255, 255, 255, 255).into()
+        );
+        // Both are still on their way.
+        assert!(e.opacity < 1.0);
+        assert!(el.1.is_animating);
+
+        // A rebuild that changes only the opacity restarts the fade and
+        // leaves the spring's clock alone.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let refaded = crate::ui::widgets::container((text::<_, ()>("test"),)).style(
+            Style::new()
+                .opacity(0.2)
+                .bg_color(crate::Color::from_rgba8(0, 0, 0, 255))
+                .on_hover(|s| {
+                    s.opacity(0.6)
+                        .scale(1.5)
+                        .bg_color(crate::Color::from_rgba8(255, 255, 255, 255))
+                })
+                .transition(TransitionProperty::Opacity, 4000.0, Curve::ease_out())
+                .transition(TransitionProperty::Transform, 350.0, Curve::spring(spring)),
+        );
+        let (_, _, faded) = lane(&el, TransitionProperty::Opacity);
+        View::<()>::rebuild(&refaded, &styled, &mut ctx, &mut el);
+        assert_eq!(lane(&el, TransitionProperty::Transform).2, started);
+        assert!(lane(&el, TransitionProperty::Opacity).2 > faded);
     }
 
     #[test]
@@ -1267,7 +1405,7 @@ mod tests {
 
         assert!(el.1.is_hovered);
         assert!(el.1.is_animating);
-        assert!(el.1.style_anim.is_some());
+        assert_eq!(el.1.transitions.len(), 1);
 
         // Advance animation by tick
         let _ = View::<()>::handle_event(&styled, &mut el, &(), Event::Tick { dt: 0.05 }, &mut ctx);
