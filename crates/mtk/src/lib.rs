@@ -190,6 +190,9 @@ pub struct Context {
     pub morph_registry: HashMap<Node, MorphInfo>,
     pub morph_nodes_by_id: HashMap<MorphId, Vec<Node>>,
     pub morph_suppressed_nodes: HashSet<Node>,
+    /// The two ends of every flight going on, and the placeholders holding
+    /// their places: what [`Context::is_morph_active_for`] looks for.
+    pub(crate) morph_flight_nodes: HashSet<Node>,
 
     // Core-level Super Layers and User Intermediate Layers
     pub base_layer: InternalLayer,
@@ -284,6 +287,7 @@ impl Context {
             morph_registry: HashMap::new(),
             morph_nodes_by_id: HashMap::new(),
             morph_suppressed_nodes: HashSet::new(),
+            morph_flight_nodes: HashSet::new(),
 
             base_layer: InternalLayer::new(true),
             intermediate_layers: Vec::new(),
@@ -1117,6 +1121,7 @@ impl Context {
         let morph_registry = &mut self.morph_registry;
         let morph_nodes_by_id = &mut self.morph_nodes_by_id;
         let morph_suppressed_nodes = &mut self.morph_suppressed_nodes;
+        let morph_flight_nodes = &mut self.morph_flight_nodes;
 
         self.layout.destroy_node_with(node.0, |destroyed_id| {
             let n = Node(destroyed_id);
@@ -1133,6 +1138,7 @@ impl Context {
             node_cursors.remove(&n);
             widget_cursors.remove(&n);
             morph_suppressed_nodes.remove(&n);
+            morph_flight_nodes.remove(&n);
             if let Some(info) = morph_registry.remove(&n)
                 && let Some(list) = morph_nodes_by_id.get_mut(&info.id)
             {
@@ -1488,17 +1494,19 @@ impl Context {
         pairs
     }
 
-    /// Returns true if `node` or any of its descendants is currently part of an active morph flight.
+    /// Returns true if a morph flight goes from or to `node` or one of its
+    /// descendants, whether the flying node is still in place or already in
+    /// its shuttle (its placeholder is where it was).
     pub fn is_morph_active_for(&self, node: Node) -> bool {
-        if self.morph_suppressed_nodes.is_empty() {
-            return false;
-        }
-        if self.morph_suppressed_nodes.contains(&node) {
-            return true;
-        }
-        self.morph_suppressed_nodes
+        self.morph_flight_nodes
             .iter()
-            .any(|&n| n.is_descendant_of(self, node))
+            .any(|&n| self.layout.is_valid(n.0) && n.is_descendant_of(self, node))
+    }
+
+    /// Returns true if `node` itself is an end of a morph flight: its shuttle,
+    /// not its view, animates it until the flight lands.
+    pub fn is_morph_flying(&self, node: Node) -> bool {
+        self.morph_flight_nodes.contains(&node)
     }
 
     /// Returns the currently attached root node of the layout tree, if any.

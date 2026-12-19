@@ -235,24 +235,15 @@ where
                     let mut anim_progress = AnimatedValue::new(0.0);
                     anim_progress.set_target(1.0, 0.0, duration as f64, Curve::linear());
                     let flight_curve = p.target.transition.curve_or(curve);
-                    ActiveMorphFlight {
-                        id: p.id,
-                        source_node: p.source.node,
-                        target_node: p.target.node,
-                        source_placeholder: None,
-                        target_placeholder: None,
-                        transition: p.target.transition,
-                        curve: flight_curve,
-                        source_rect: None,
-                        target_rect: None,
-                        source_effects: None,
-                        target_effects: None,
-                        shuttle_node: None,
-                        shuttle_source_box: None,
-                        shuttle_target_box: None,
+                    ActiveMorphFlight::new(
+                        ctx,
+                        p.id,
+                        p.source.node,
+                        p.target.node,
+                        p.target.transition,
+                        flight_curve,
                         anim_progress,
-                        anim_start: Instant::now(),
-                    }
+                    )
                 })
                 .collect();
 

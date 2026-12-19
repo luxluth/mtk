@@ -374,6 +374,41 @@ pub struct ActiveMorphFlight {
     pub anim_start: Instant,
 }
 
+impl ActiveMorphFlight {
+    /// A flight from `source_node` to `target_node`, not yet taken off,
+    /// known to the context until [`settle_morphs`] lands it.
+    pub(crate) fn new(
+        ctx: &mut Context,
+        id: MorphId,
+        source_node: Node,
+        target_node: Node,
+        transition: MorphTransition,
+        curve: Curve,
+        anim_progress: AnimatedValue<f32>,
+    ) -> Self {
+        ctx.morph_flight_nodes.insert(source_node);
+        ctx.morph_flight_nodes.insert(target_node);
+        Self {
+            id,
+            source_node,
+            target_node,
+            source_placeholder: None,
+            target_placeholder: None,
+            transition,
+            curve,
+            source_rect: None,
+            target_rect: None,
+            source_effects: None,
+            target_effects: None,
+            shuttle_node: None,
+            shuttle_source_box: None,
+            shuttle_target_box: None,
+            anim_progress,
+            anim_start: Instant::now(),
+        }
+    }
+}
+
 /// Puts an empty node where `node` sits, holding its place while `node`
 /// flies in a shuttle: same size, and everything that decides how it sits
 /// in its parent (positioning, margins, self-alignment, grid placement).
@@ -399,6 +434,7 @@ fn hold_place(ctx: &mut Context, node: Node, w: f32, h: f32) -> Node {
     {
         parent.append(ctx, ph);
     }
+    ctx.morph_flight_nodes.insert(ph);
     ph
 }
 
@@ -741,6 +777,17 @@ pub fn settle_morphs(ctx: &mut Context, morphs: &mut Vec<ActiveMorphFlight>) {
 
         ctx.morph_suppressed_nodes.remove(&flight.source_node);
         ctx.morph_suppressed_nodes.remove(&flight.target_node);
+        for node in [
+            Some(flight.source_node),
+            Some(flight.target_node),
+            flight.source_placeholder,
+            flight.target_placeholder,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ctx.morph_flight_nodes.remove(&node);
+        }
         if flight.transition.morph_effects {
             if source_flying && let Some(eff) = &flight.source_effects {
                 restore_paint(ctx, flight.source_node, eff);
@@ -920,24 +967,16 @@ impl<V> MorphScope<V> {
                     );
                     let curve = info.transition.curve_or(Curve::spring(Spring::gentle()));
 
-                    element.active_morphs.push(ActiveMorphFlight {
-                        id: id.clone(),
-                        source_node: old_node,
-                        target_node: new_node,
-                        source_placeholder: None,
-                        target_placeholder: None,
-                        transition: info.transition,
+                    let flight = ActiveMorphFlight::new(
+                        ctx,
+                        id.clone(),
+                        old_node,
+                        new_node,
+                        info.transition,
                         curve,
-                        source_rect: None,
-                        target_rect: None,
-                        source_effects: None,
-                        target_effects: None,
-                        shuttle_node: None,
-                        shuttle_source_box: None,
-                        shuttle_target_box: None,
                         anim_progress,
-                        anim_start: Instant::now(),
-                    });
+                    );
+                    element.active_morphs.push(flight);
 
                     element.known_nodes.insert(id.clone(), new_node);
                     ctx.request_frame();
@@ -1521,5 +1560,152 @@ mod tests {
         assert_eq!(parent.children(&ctx).len(), 3);
 
         View::<()>::teardown(&v, &mut ctx, &mut el);
+    }
+
+    /// What does not fly in an outgoing presence plays its exit motion while
+    /// the flight leaves it, and the presence is torn down only once the
+    /// flight lands.
+    #[test]
+    fn test_outgoing_presence_exits_during_its_flight() {
+        use crate::ui::presence::presence;
+        use crate::ui::style::ViewStyleExt;
+        use crate::ui::transition::Motion;
+        use crate::ui::widgets::column;
+        use crate::{Size, Style};
+
+        let scope = |expanded: bool| {
+            morph_scope(column((
+                presence(
+                    !expanded,
+                    column((
+                        text::<_, ()>("Compact")
+                            .style(Style::new().width(Size::px(100.0)).height(Size::px(50.0)))
+                            .morph("card"),
+                        text::<_, ()>("Header"),
+                    )),
+                )
+                .exit(Motion::fade_out())
+                .duration_ms(200.0)
+                .curve(Curve::linear()),
+                presence(
+                    expanded,
+                    text::<_, ()>("Expanded")
+                        .style(Style::new().width(Size::px(300.0)).height(Size::px(150.0)))
+                        .morph("card")
+                        .transition(MorphTransition::new().duration_ms(600.0)),
+                )
+                .duration_ms(200.0),
+            )))
+        };
+
+        let mut ctx = Context::new();
+        let v1 = scope(false);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&v1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        let compact = el.known_nodes[&MorphId::new("card")];
+        let outgoing = compact.parent(&ctx).unwrap();
+        assert!(!ctx.is_morph_active_for(outgoing));
+
+        let v2 = scope(true);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(el.active_morphs[0].shuttle_node.is_some());
+        assert!(
+            !compact.is_descendant_of(&ctx, outgoing) && ctx.is_morph_active_for(outgoing),
+            "the flight is known to leave the outgoing view from its shuttle"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.1 }, &mut ctx);
+        assert_eq!(el.active_morphs.len(), 1, "the flight is still going");
+        let opacity = outgoing.get_effects(&ctx).unwrap_or_default().opacity;
+        assert!(
+            opacity < 0.9,
+            "the outgoing view fades during the flight: {opacity}"
+        );
+
+        // The fade ends before the flight: the outgoing view stays (faded
+        // out) until the flight lands, for the source to return to it.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.15 }, &mut ctx);
+        assert_eq!(el.active_morphs.len(), 1, "the flight is still going");
+        assert!(
+            ctx.layout.is_valid(outgoing.0),
+            "held until the flight lands"
+        );
+        assert_eq!(outgoing.get_effects(&ctx).unwrap_or_default().opacity, 0.0);
+
+        while !el.active_morphs.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.05 }, &mut ctx);
+        }
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(!ctx.layout.is_valid(outgoing.0), "torn down once landed");
+        assert!(ctx.morph_flight_nodes.is_empty());
+        View::<()>::teardown(&v2, &mut ctx, &mut el);
+    }
+
+    /// A presence whose node flies itself leaves its motion to the shuttle
+    /// while it flies, and the entering node ends fully shown.
+    #[test]
+    fn test_presence_of_a_flying_node_leaves_it_to_the_shuttle() {
+        use crate::ui::presence::presence;
+        use crate::ui::style::ViewStyleExt;
+        use crate::ui::transition::Motion;
+        use crate::ui::widgets::column;
+        use crate::{Size, Style};
+
+        let scope = |expanded: bool| {
+            morph_scope(column((
+                presence(
+                    !expanded,
+                    text::<_, ()>("Compact")
+                        .style(Style::new().width(Size::px(100.0)).height(Size::px(50.0)))
+                        .morph("card"),
+                )
+                .exit(Motion::fade_out())
+                .duration_ms(100.0),
+                presence(
+                    expanded,
+                    text::<_, ()>("Expanded")
+                        .style(Style::new().width(Size::px(300.0)).height(Size::px(150.0)))
+                        .morph("card")
+                        .transition(MorphTransition::new().duration_ms(300.0)),
+                )
+                .enter(Motion::fade_in())
+                .duration_ms(100.0),
+            )))
+        };
+
+        let mut ctx = Context::new();
+        let v1 = scope(false);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&v1, &el));
+        ctx.compute_layout(800.0, 600.0);
+        let compact = el.known_nodes[&MorphId::new("card")];
+
+        let v2 = scope(true);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        let expanded = el.known_nodes[&MorphId::new("card")];
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(ctx.is_morph_flying(compact) && ctx.is_morph_flying(expanded));
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.06 }, &mut ctx);
+        assert_eq!(el.active_morphs.len(), 1);
+        // The shuttle's boxes cross-fade them: no fade of their own on top.
+        assert_eq!(compact.get_effects(&ctx).unwrap_or_default().opacity, 1.0);
+
+        while !el.active_morphs.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.05 }, &mut ctx);
+        }
+        View::<()>::handle_event(&v2, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        assert!(!ctx.layout.is_valid(compact.0), "the outgoing node is gone");
+        assert_eq!(expanded.get_effects(&ctx).unwrap_or_default().opacity, 1.0);
+        View::<()>::teardown(&v2, &mut ctx, &mut el);
     }
 }

@@ -339,40 +339,47 @@ where
                 if element.is_entering {
                     if let Some((node, _)) = &element.child {
                         let node = *node;
-                        if ctx.is_morph_active_for(node) {
-                            if !animating || progress >= 0.999 {
-                                element.is_entering = false;
-                            } else {
-                                ctx.request_frame();
-                            }
-                        } else {
+                        let done = !animating || progress >= 0.999;
+                        // A node that flies itself is eased by its shuttle:
+                        // its motion waits for it to land. What it holds
+                        // that does not fly plays the motion meanwhile.
+                        if done || !ctx.is_morph_flying(node) {
                             let (w, h) = resolve_node_bounds(ctx, node);
-                            self.enter_motion.apply(ctx, node, progress, w, h);
-                            if !animating || progress >= 0.999 {
-                                self.enter_motion.apply(ctx, node, 1.0, w, h);
-                            } else {
-                                ctx.request_frame();
-                            }
+                            self.enter_motion.apply(
+                                ctx,
+                                node,
+                                if done { 1.0 } else { progress },
+                                w,
+                                h,
+                            );
+                        }
+                        if done {
+                            element.is_entering = false;
+                        } else {
+                            ctx.request_frame();
                         }
                     }
                 } else if let Some((out_node, _)) = &element.outgoing {
                     let out_node = *out_node;
-                    if ctx.is_morph_active_for(out_node) {
-                        ctx.request_frame();
-                    } else {
+                    let done = !animating || progress >= 0.999;
+                    // What does not fly plays the exit motion as the flights
+                    // leave: they are in their shuttles, out of its reach.
+                    if !ctx.is_morph_flying(out_node) {
                         let (w, h) = resolve_node_bounds(ctx, out_node);
                         self.exit_motion.apply(ctx, out_node, progress, w, h);
-                        if !animating || progress >= 0.999 {
-                            if let Some((node, mut el)) = element.outgoing.take() {
-                                self.view.teardown(ctx, &mut el);
-                                if node.is_valid() {
-                                    node.remove(ctx);
-                                    ctx.destroy_node(node);
-                                }
+                    }
+                    // The view stays until every flight from it has landed,
+                    // for each flying node to come back to its place.
+                    if done && !ctx.is_morph_active_for(out_node) {
+                        if let Some((node, mut el)) = element.outgoing.take() {
+                            self.view.teardown(ctx, &mut el);
+                            if node.is_valid() {
+                                node.remove(ctx);
+                                ctx.destroy_node(node);
                             }
-                        } else {
-                            ctx.request_frame();
                         }
+                    } else {
+                        ctx.request_frame();
                     }
                 }
             } else if let Some((out_node, _)) = &element.outgoing {
