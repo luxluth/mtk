@@ -1568,19 +1568,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gainforge"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b19495d6a495ca8c15f98d6604e49a0f80534ce6f40abd6e879d0f2b8fee76e"
-dependencies = [
- "moxcms 0.9.3",
- "num-traits",
- "pxfm",
- "quick-xml 0.42.0",
- "serde",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1781,17 +1768,6 @@ dependencies = [
  "rayon",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "hayro-jpeg2000"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e5e5f2b3de970707fc22fd956d8f44211602939d5e4588603afa919cb7b3740"
-dependencies = [
- "fearless_simd",
- "image",
- "moxcms 0.8.2",
 ]
 
 [[package]]
@@ -2113,18 +2089,6 @@ checksum = "cb68373c0d6620ef8105e855e7745e18b0d00d3bdb07fb532e434244cdb9a714"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
-]
-
-[[package]]
-name = "image"
-version = "0.25.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
-dependencies = [
- "bytemuck",
- "byteorder-lite",
- "moxcms 0.8.2",
- "num-traits",
 ]
 
 [[package]]
@@ -2733,26 +2697,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "moxcms"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191"
-dependencies = [
- "num-traits",
- "pxfm",
-]
-
-[[package]]
-name = "moxcms"
-version = "0.9.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3bde630df94effd8757e7c27b9d9871141a5f79f1b39727c7ace2e47c5a0bf"
-dependencies = [
- "num-traits",
- "pxfm",
-]
-
-[[package]]
 name = "mtk-layout"
 version = "0.1.0-beta.4"
 dependencies = [
@@ -2790,7 +2734,7 @@ dependencies = [
  "swash",
  "wgpu",
  "winit",
- "zune-core 0.5.5",
+ "zune-core",
  "zune-image",
 ]
 
@@ -3237,7 +3181,7 @@ dependencies = [
  "itertools",
  "parking_lot",
  "percent-encoding",
- "quick-xml 0.39.4",
+ "quick-xml",
  "rand 0.10.2",
  "reqwest",
  "ring",
@@ -4389,12 +4333,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pxfm"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
-
-[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4405,16 +4343,6 @@ name = "quick-xml"
 version = "0.39.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
-dependencies = [
- "memchr",
- "serde",
-]
-
-[[package]]
-name = "quick-xml"
-version = "0.42.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
@@ -4867,7 +4795,7 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg 0.5.15",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5363,12 +5291,6 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "spin"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "spirv"
@@ -6396,7 +6318,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c324a910fd86ebdc364a3e61ec1f11737d3b1d6c273c0239ee8ff4bc0d24b4a"
 dependencies = [
  "proc-macro2",
- "quick-xml 0.39.4",
+ "quick-xml",
  "quote",
 ]
 
@@ -7518,21 +7440,18 @@ dependencies = [
 [[package]]
 name = "zune-bmp"
 version = "0.5.2"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b77b890dbf6b1a32fc57d9f1f30e22175694c454581de7c6e466f2853cf9fe3"
 dependencies = [
- "zune-core 0.5.5",
+ "log",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-core"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb8a0807f7c01457d0379ba880ba6322660448ddebc890ce29bb64da71fb40f9"
-
-[[package]]
-name = "zune-core"
 version = "0.5.5"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
 dependencies = [
  "log",
  "serde",
@@ -7541,84 +7460,52 @@ dependencies = [
 [[package]]
 name = "zune-farbfeld"
 version = "0.5.2"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46689bf6c90702cba18ef876cc0d29affa8cda58e82a1246fced3a820e0e4c3d"
 dependencies = [
- "zune-core 0.5.5",
-]
-
-[[package]]
-name = "zune-gif"
-version = "0.5.0"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
-dependencies = [
- "zune-core 0.5.5",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-hdr"
 version = "0.5.2"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34f7d50f1e3f3a95efa12c3c5048ad84e9d7fd8b1bc5faf01fd35b8df1f103e9"
 dependencies = [
- "zune-core 0.5.5",
-]
-
-[[package]]
-name = "zune-heic"
-version = "0.5.1"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
-dependencies = [
- "zune-core 0.5.5",
- "zune-inflate",
- "zune-isobmff",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-image"
-version = "0.5.1"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d67f66717c2ca4f5fe18894e4724c7d22076dea8f245ea5386a05a4b6b8f4a53"
 dependencies = [
  "bytemuck",
- "gainforge",
- "hayro-jpeg2000",
  "image-webp",
  "jpeg-encoder",
  "jxl-oxide",
  "kamadak-exif",
- "moxcms 0.9.3",
- "num-traits",
- "rayon",
  "serde",
- "spin",
  "zune-bmp",
- "zune-core 0.5.5",
+ "zune-core",
  "zune-farbfeld",
- "zune-gif",
  "zune-hdr",
- "zune-heic",
- "zune-jpeg 0.5.17",
+ "zune-jpeg",
  "zune-jpegxl",
  "zune-png",
  "zune-ppm",
  "zune-psd",
  "zune-qoi",
- "zune-tga",
- "zune-tiff",
 ]
 
 [[package]]
 name = "zune-inflate"
 version = "0.2.55"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "486bacec05a987e052652dcf937e695b83e3920e19c02e01836b2d2dc561eac9"
 dependencies = [
  "simd-adler32",
-]
-
-[[package]]
-name = "zune-isobmff"
-version = "0.5.0"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
-dependencies = [
- "zune-core 0.5.5",
 ]
 
 [[package]]
@@ -7627,76 +7514,53 @@ version = "0.5.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
 dependencies = [
- "zune-core 0.5.1",
-]
-
-[[package]]
-name = "zune-jpeg"
-version = "0.5.17"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
-dependencies = [
- "zune-core 0.5.5",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-jpegxl"
 version = "0.5.4"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b2625a125796c4670314f351d630e2fd1a37e5f0d5647a6fc815b5f7f61bab3"
 dependencies = [
- "zune-core 0.5.5",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-png"
 version = "0.5.3"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3cc0598326592f6349f172a1c7a2acc04add286c12dc671dae1a01cab782ab8d"
 dependencies = [
- "bytemuck",
- "zune-core 0.5.5",
+ "zune-core",
  "zune-inflate",
 ]
 
 [[package]]
 name = "zune-ppm"
 version = "0.5.1"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fa3b8ca5bfe13b58735c3c8e56442390946e8e0e0ff50e12b9215afd278d422"
 dependencies = [
- "zune-core 0.5.5",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-psd"
 version = "0.5.1"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a518b7a7bee76246a6c783d795c56204cd9184ce0e2e4483717f1b9438c902c"
 dependencies = [
- "zune-core 0.5.5",
+ "zune-core",
 ]
 
 [[package]]
 name = "zune-qoi"
 version = "0.5.2"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdfb703f475bc1190ebece625c1ddf162214933188a3572af8e8f697ad043d5a"
 dependencies = [
- "zune-core 0.5.5",
-]
-
-[[package]]
-name = "zune-tga"
-version = "0.5.0"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
-dependencies = [
- "zune-core 0.5.5",
-]
-
-[[package]]
-name = "zune-tiff"
-version = "0.5.0"
-source = "git+https://github.com/etemesi254/zune-image?rev=dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc#dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc"
-dependencies = [
- "bytemuck",
- "zune-core 0.5.5",
- "zune-inflate",
- "zune-jpeg 0.5.17",
+ "zune-core",
 ]
 
 [[package]]
