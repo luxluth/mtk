@@ -1208,11 +1208,6 @@ fn push_solid_quad(
     }
 }
 
-/// The corner radii (tl, tr, br, bl, logical pixels) of the rounded clip a
-/// command is drawn through: `clip` (logical, screen space) rounded at each
-/// corner it shares with the padding box of a rounded `overflow: hidden`
-/// ancestor, starting from `clip_node`, the innermost one. A corner an outer
-/// clip cuts off stays square, as does one under a rotated or skewed clip.
 /// Whether `node` gets the focus ring: it holds focus and no modal or
 /// blocking layer that leaves it out is showing.
 fn focus_ring_visible(context: &crate::Context, node: crate::Node) -> bool {
@@ -1235,12 +1230,21 @@ fn focus_ring_visible(context: &crate::Context, node: crate::Node) -> bool {
     }
 }
 
+/// The corner radii (tl, tr, br, bl, logical pixels) of the rounded clip a
+/// command is drawn through: `clip` (logical, screen space) rounded at each
+/// corner it shares with the padding box of a rounded `overflow: hidden`
+/// ancestor of `clip_node`. Every clipping ancestor up to an unclipped one
+/// counts, and a corner keeps the largest radius among them, since the clips
+/// intersect. Corners match within half a device pixel, as pixel snapping
+/// moves box edges but not borders; the radius shrinks by the offset. A
+/// corner an outer clip cuts off stays square, as does one under a rotated
+/// or skewed clip.
 fn rounded_clip_radii(
     context: &crate::Context,
     clip_node: crate::Node,
     clip: crate::style::Rect,
 ) -> [f32; 4] {
-    const EPS: f32 = 0.01;
+    let eps = 0.5 / context.scale_factor.max(0.1) + 0.01;
     let corners = [
         (clip.x, clip.y),
         (clip.x + clip.w, clip.y),
@@ -1248,7 +1252,6 @@ fn rounded_clip_radii(
         (clip.x, clip.y + clip.h),
     ];
     let mut radii = [0.0f32; 4];
-    let mut resolved = [false; 4];
     let mut current = Some(clip_node);
     while let Some(node) = current {
         // Borrowed, not cloned: this runs for every clipped command.
@@ -1259,56 +1262,74 @@ fn rounded_clip_radii(
                 crate::style::Overflow::Hidden | crate::style::Overflow::Scroll
             )
         }) && let Some(comp) = node.get_computed(context)
+            && let Some(eff) = context.effects.get(&node)
         {
-            let world = context.layout.world_transform(node.0);
-            // Only axis-aligned clips under a uniform scale keep round corners.
-            let scale = world.a;
-            let uniform = world.b == 0.0 && world.c == 0.0 && (world.a - world.d).abs() < 1e-4;
-            let r = context
-                .effects
-                .get(&node)
-                .map(|e| e.border.radius.resolve(comp.w, comp.h, &context.units()))
-                .unwrap_or_default();
-            let outer = css_corner_radii([r.tl, r.tr, r.br, r.bl], comp.w, comp.h);
-            let bd = comp.border;
-            // `overflow-clip-margin` grows the clip, and a round corner
-            // with it, the way a shadow's spread does.
-            let m = cons
-                .filter(|c| c.overflow == crate::style::Overflow::Hidden)
-                .map_or(0.0, |c| c.overflow_clip_margin.max(0.0));
-            let grow = |r: f32| if r > 0.0 { r + m } else { 0.0 };
-            let inner_radii = [
-                grow((outer[0] - bd.top.max(bd.left)).max(0.0)),
-                grow((outer[1] - bd.top.max(bd.right)).max(0.0)),
-                grow((outer[2] - bd.bottom.max(bd.right)).max(0.0)),
-                grow((outer[3] - bd.bottom.max(bd.left)).max(0.0)),
-            ];
-            let inner = world.bounds(crate::style::Rect {
-                x: comp.x + bd.left - m,
-                y: comp.y + bd.top - m,
-                w: comp.w - bd.left - bd.right + 2.0 * m,
-                h: comp.h - bd.top - bd.bottom + 2.0 * m,
-            });
-            let inner_corners = [
-                (inner.x, inner.y),
-                (inner.x + inner.w, inner.y),
-                (inner.x + inner.w, inner.y + inner.h),
-                (inner.x, inner.y + inner.h),
-            ];
-            for k in 0..4 {
-                if resolved[k]
-                    || (inner_corners[k].0 - corners[k].0).abs() > EPS
-                    || (inner_corners[k].1 - corners[k].1).abs() > EPS
-                {
-                    continue;
-                }
-                resolved[k] = true;
+            let r = eff.border.radius.resolve(comp.w, comp.h, &context.units());
+            if r.tl > 0.0 || r.tr > 0.0 || r.br > 0.0 || r.bl > 0.0 {
+                let world = context.layout.world_transform(node.0);
+                // Only axis-aligned clips under a uniform scale keep round corners.
+                let scale = world.a;
+                let uniform = world.b == 0.0 && world.c == 0.0 && (world.a - world.d).abs() < 1e-4;
                 if uniform && scale > 0.0 {
-                    radii[k] = inner_radii[k] * scale;
+                    let outer = css_corner_radii([r.tl, r.tr, r.br, r.bl], comp.w, comp.h);
+                    let bd = comp.border;
+                    // `overflow-clip-margin` grows the clip, and a round corner
+                    // with it, the way a shadow's spread does.
+                    let m = cons
+                        .filter(|c| c.overflow == crate::style::Overflow::Hidden)
+                        .map_or(0.0, |c| c.overflow_clip_margin.max(0.0));
+                    let grow = |v: f32| if v > 0.0 { v + m } else { 0.0 };
+                    let inner_radii = [
+                        grow((outer[0] - bd.top.max(bd.left)).max(0.0)),
+                        grow((outer[1] - bd.top.max(bd.right)).max(0.0)),
+                        grow((outer[2] - bd.bottom.max(bd.right)).max(0.0)),
+                        grow((outer[3] - bd.bottom.max(bd.left)).max(0.0)),
+                    ];
+                    let inner = world.bounds(crate::style::Rect {
+                        x: comp.x + bd.left - m,
+                        y: comp.y + bd.top - m,
+                        w: comp.w - bd.left - bd.right + 2.0 * m,
+                        h: comp.h - bd.top - bd.bottom + 2.0 * m,
+                    });
+                    let inner_corners = [
+                        (inner.x, inner.y),
+                        (inner.x + inner.w, inner.y),
+                        (inner.x + inner.w, inner.y + inner.h),
+                        (inner.x, inner.y + inner.h),
+                    ];
+                    for k in 0..4 {
+                        if inner_radii[k] <= 0.0
+                            || (inner_corners[k].0 - corners[k].0).abs() > eps
+                            || (inner_corners[k].1 - corners[k].1).abs() > eps
+                        {
+                            continue;
+                        }
+                        let (dx, dy) = match k {
+                            0 => (
+                                corners[0].0 - inner_corners[0].0,
+                                corners[0].1 - inner_corners[0].1,
+                            ),
+                            1 => (
+                                inner_corners[1].0 - corners[1].0,
+                                corners[1].1 - inner_corners[1].1,
+                            ),
+                            2 => (
+                                inner_corners[2].0 - corners[2].0,
+                                inner_corners[2].1 - corners[2].1,
+                            ),
+                            _ => (
+                                corners[3].0 - inner_corners[3].0,
+                                inner_corners[3].1 - corners[3].1,
+                            ),
+                        };
+                        let inset = dx.max(0.0).max(dy.max(0.0));
+                        let rad = (inner_radii[k] * scale - inset).max(0.0);
+                        radii[k] = radii[k].max(rad);
+                    }
                 }
             }
         }
-        if resolved.iter().all(|r| *r) || cons.is_some_and(|c| c.unclipped) {
+        if cons.is_some_and(|c| c.unclipped) {
             break;
         }
         current = node.parent(context);
@@ -3556,6 +3577,114 @@ mod tests {
         let fill = fill_quad(&collect_quads(&mut ctx, 800, 200));
         assert_eq!(fill.clip_rect, [0.0, 0.0, 600.0, 20.0]);
         assert_eq!(unpack_clip_radii(&fill), [14.0, 14.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn test_nested_square_clip_inherits_outer_rounded_clip_across_scales() {
+        use crate::style::Overflow;
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let mut ctx = Context::new();
+            ctx.scale_factor = scale;
+
+            let frame = ctx.create_node();
+            crate::Style::new()
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
+                .border(1.0, crate::Color::from_rgba8(0, 0, 0, 255))
+                .corner_radius(12.0)
+                .overflow(Overflow::Hidden)
+                .bg_color(crate::Color::from_rgba8(15, 23, 42, 255))
+                .apply_to_node(&mut ctx, frame);
+
+            let router = ctx.create_node();
+            crate::Style::new()
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
+                .overflow(Overflow::Hidden)
+                .apply_to_node(&mut ctx, router);
+
+            let fill = ctx.create_node();
+            crate::Style::new()
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
+                .bg_color(crate::Color::from_rgba8(255, 255, 255, 255))
+                .apply_to_node(&mut ctx, fill);
+
+            router.append(&mut ctx, fill);
+            frame.append(&mut ctx, router);
+            ctx.root_attach(frame);
+
+            let (phys_w, phys_h) = (600_u32, 400_u32);
+            let (logical_w, logical_h) = (phys_w as f32 / scale, phys_h as f32 / scale);
+            ctx.compute_layout(logical_w, logical_h);
+            ctx.build_render_list(crate::style::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: logical_w,
+                h: logical_h,
+            });
+            let mut quads = Vec::new();
+            let mut batches = Vec::new();
+            prepare_command_slice(
+                ctx.render_list().enumerate(),
+                phys_w,
+                phys_h,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                &ctx,
+                &mut quads,
+                &mut batches,
+            );
+
+            let radii = unpack_clip_radii(&fill_quad(&quads));
+            if (scale - 1.0).abs() < f32::EPSILON {
+                assert_eq!(radii, [11.0; 4]);
+            }
+            for r in radii {
+                assert!(
+                    r >= 11.0 * scale - 0.75 && r <= 11.0 * scale + 0.25,
+                    "scale {scale}: unexpected clip radius {r} (radii = {radii:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_nested_rounded_clips_keep_tightest_corner_radius() {
+        use crate::style::Overflow;
+        let mut ctx = Context::new();
+
+        let outer = ctx.create_node();
+        crate::Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(100.0))
+            .corner_radius(16.0)
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, outer);
+
+        let inner = ctx.create_node();
+        crate::Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(100.0))
+            .corner_radius(6.0)
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, inner);
+
+        let fill = ctx.create_node();
+        crate::Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(100.0))
+            .bg_color(crate::Color::from_rgba8(255, 255, 255, 255))
+            .apply_to_node(&mut ctx, fill);
+
+        inner.append(&mut ctx, fill);
+        outer.append(&mut ctx, inner);
+        ctx.root_attach(outer);
+
+        let quads = collect_quads(&mut ctx, 400, 200);
+        assert_eq!(unpack_clip_radii(&fill_quad(&quads)), [16.0; 4]);
     }
 
     #[test]
