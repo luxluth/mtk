@@ -194,6 +194,15 @@ impl<Msg: Clone> ActionButtons<Msg> {
         self
     }
 
+    fn apply_container_style(&self, ctx: &mut Context, node: Node) {
+        Style::new()
+            .flex_direction(FlexDirection::Row)
+            .align_items(AlignItems::Center)
+            .gap(self.gap)
+            .height(Size::px(self.circle_size))
+            .apply_to_node(ctx, node);
+    }
+
     fn create_button_view(&self, kind: ActionButton, is_maximized: bool) -> ButtonView<Msg> {
         let svg_markup = match kind {
             ActionButton::Hide => HIDE_ICON_SVG,
@@ -266,12 +275,7 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
             ctx.set_node_source(container_node, loc);
         }
 
-        Style::new()
-            .flex_direction(FlexDirection::Row)
-            .align_items(AlignItems::Center)
-            .gap(self.gap)
-            .height(Size::px(self.circle_size))
-            .apply_to_node(ctx, container_node);
+        self.apply_container_style(ctx, container_node);
 
         let is_maximized = ctx.is_window_maximized();
         let mut slots = Vec::with_capacity(self.buttons.len());
@@ -296,17 +300,37 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
         }
     }
 
-    fn rebuild(&self, _prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
-        let current_max = ctx.is_window_maximized();
+    fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+        if self.gap != prev.gap || self.circle_size != prev.circle_size {
+            self.apply_container_style(ctx, element.container_node);
+        }
 
-        if current_max != element.is_maximized {
-            element.is_maximized = current_max;
-            for slot in &mut element.slots {
-                if slot.kind == ActionButton::Expand {
-                    let new_view = self.create_button_view(slot.kind, current_max);
-                    View::<State>::rebuild(&new_view, &slot.view, ctx, &mut slot.element);
-                    slot.view = new_view;
-                }
+        let current_max = ctx.is_window_maximized();
+        element.is_maximized = current_max;
+
+        let buttons_changed = element.slots.len() != self.buttons.len()
+            || element
+                .slots
+                .iter()
+                .zip(&self.buttons)
+                .any(|(slot, &kind)| slot.kind != kind);
+
+        if buttons_changed {
+            for mut slot in element.slots.drain(..) {
+                View::<State>::teardown(&slot.view, ctx, &mut slot.element);
+            }
+
+            for &kind in &self.buttons {
+                let view = self.create_button_view(kind, current_max);
+                let btn_element = View::<State>::build(&view, ctx);
+                let btn_node = View::<State>::get_node(&view, &btn_element);
+                element.container_node.append(ctx, btn_node);
+
+                element.slots.push(ButtonSlot {
+                    kind,
+                    view,
+                    element: btn_element,
+                });
             }
         } else {
             for slot in &mut element.slots {
@@ -923,6 +947,98 @@ mod tests {
         assert_eq!(up_msg, Some(TestMsg::Close));
 
         View::<()>::teardown(&buttons, &mut ctx, &mut element);
+    }
+
+    #[test]
+    fn test_action_buttons_rebuild_updates_buttons_and_order() {
+        let make = |list: &[ActionButton]| {
+            action_buttons::<TestMsg>()
+                .buttons(list)
+                .on_close(TestMsg::Close)
+                .on_minimize(TestMsg::Minimize)
+                .on_maximize(TestMsg::Maximize)
+        };
+
+        let mut ctx = Context::new();
+        let initial = make(&[]);
+        let mut element = View::<()>::build(&initial, &mut ctx);
+        let container_node = View::<()>::get_node(&initial, &element);
+        assert!(element.slots.is_empty());
+        assert!(container_node.children(&ctx).is_empty());
+
+        let three = make(&[
+            ActionButton::Hide,
+            ActionButton::Expand,
+            ActionButton::Close,
+        ]);
+        View::<()>::rebuild(&three, &initial, &mut ctx, &mut element);
+        assert_eq!(
+            element.slots.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![
+                ActionButton::Hide,
+                ActionButton::Expand,
+                ActionButton::Close
+            ]
+        );
+        let three_nodes: Vec<Node> = element
+            .slots
+            .iter()
+            .map(|s| View::<()>::get_node(&s.view, &s.element))
+            .collect();
+        assert_eq!(container_node.children(&ctx), three_nodes);
+
+        let reordered = make(&[ActionButton::Close, ActionButton::Hide]);
+        View::<()>::rebuild(&reordered, &three, &mut ctx, &mut element);
+        for old_node in three_nodes {
+            assert!(!ctx.layout.is_valid(old_node.0));
+        }
+        assert_eq!(
+            element.slots.iter().map(|s| s.kind).collect::<Vec<_>>(),
+            vec![ActionButton::Close, ActionButton::Hide]
+        );
+        let two_nodes: Vec<Node> = element
+            .slots
+            .iter()
+            .map(|s| View::<()>::get_node(&s.view, &s.element))
+            .collect();
+        assert_eq!(container_node.children(&ctx), two_nodes);
+
+        let close_node = two_nodes[0];
+        let _ = View::<()>::handle_event(
+            &reordered,
+            &mut element,
+            &(),
+            Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: true,
+                x: 0.0,
+                y: 0.0,
+                hit_nodes: vec![close_node],
+            },
+            &mut ctx,
+        );
+        let (up_res, up_msg) = View::<()>::handle_event(
+            &reordered,
+            &mut element,
+            &(),
+            Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: false,
+                x: 0.0,
+                y: 0.0,
+                hit_nodes: vec![close_node],
+            },
+            &mut ctx,
+        );
+        assert_eq!(up_res, EventResult::Handled);
+        assert_eq!(up_msg, Some(TestMsg::Close));
+
+        let empty = make(&[]);
+        View::<()>::rebuild(&empty, &reordered, &mut ctx, &mut element);
+        assert!(element.slots.is_empty());
+        assert!(container_node.children(&ctx).is_empty());
+
+        View::<()>::teardown(&empty, &mut ctx, &mut element);
     }
 
     #[test]
