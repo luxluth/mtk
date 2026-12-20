@@ -142,6 +142,7 @@ pub struct Context {
     pub accessibility_nodes: HashMap<Node, AccessibleInfo>,
     pub dirty_accessibility: HashSet<Node>,
     pub scrollbars: HashMap<Node, ScrollbarStyle>,
+    pub(crate) style_layers: HashMap<Node, Vec<Style>>,
     pub text_context: SharedTextContext,
     pub focused_node: Option<Node>,
     pub focusable_nodes: Vec<Node>,
@@ -254,6 +255,7 @@ impl Context {
             accessibility_nodes: HashMap::new(),
             dirty_accessibility: HashSet::new(),
             scrollbars: HashMap::new(),
+            style_layers: HashMap::new(),
             text_context: Arc::new(Mutex::new(TextContext::new())),
             focused_node: None,
             focusable_nodes: Vec::new(),
@@ -1110,6 +1112,7 @@ impl Context {
         let images = &self.images;
         let svgs = &self.svgs;
         let scrollbars = &mut self.scrollbars;
+        let style_layers = &mut self.style_layers;
         let ensure_visible_requests = &mut self.ensure_visible_requests;
         let node_sources = &mut self.node_sources;
         let node_cursors = &mut self.node_cursors;
@@ -1133,6 +1136,7 @@ impl Context {
             images.borrow_mut().remove(&n);
             svgs.borrow_mut().remove(&n);
             scrollbars.remove(&n);
+            style_layers.remove(&n);
             ensure_visible_requests.remove(&n);
             node_sources.remove(&n);
             node_cursors.remove(&n);
@@ -1159,6 +1163,37 @@ impl Context {
             }
             focusable_nodes.retain(|&x| x != n);
         });
+    }
+
+    pub(crate) fn push_style_layer(&mut self, node: Node, style: Style) -> usize {
+        let layers = self.style_layers.entry(node).or_default();
+        let index = layers.len();
+        layers.push(style);
+        index
+    }
+
+    pub(crate) fn set_style_layer(&mut self, node: Node, index: usize, style: Style) {
+        if let Some(slot) = self
+            .style_layers
+            .get_mut(&node)
+            .and_then(|l| l.get_mut(index))
+        {
+            *slot = style;
+        }
+    }
+
+    pub(crate) fn style_layer_count(&self, node: Node) -> usize {
+        self.style_layers.get(&node).map_or(0, Vec::len)
+    }
+
+    pub(crate) fn merged_style_layers(&self, node: Node) -> Option<Style> {
+        let layers = self.style_layers.get(&node)?;
+        let mut iter = layers.iter();
+        let mut merged = iter.next()?.clone();
+        for layer in iter {
+            merged = merged.merge(layer.clone());
+        }
+        Some(merged)
     }
 
     /// Attaches or updates semantic accessibility metadata for `node`.

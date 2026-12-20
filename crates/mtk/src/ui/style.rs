@@ -72,6 +72,8 @@ pub struct StyledViewState {
     /// One running transition per declared property, each on its own clock
     /// and curve.
     pub transitions: Vec<StyleTransition>,
+    /// This view's slot in the node's style layers.
+    pub layer: Option<(Node, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -680,6 +682,7 @@ impl StyledViewState {
             is_disabled: false,
             is_animating: false,
             transitions: Vec::new(),
+            layer: None,
         }
     }
 }
@@ -716,52 +719,56 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         let child_el = self.inner.build(ctx);
         let node = self.inner.get_node(&child_el);
 
+        let layer = ctx.push_style_layer(node, self.style.clone());
+        let merged = if layer == 0 {
+            None
+        } else {
+            ctx.merged_style_layers(node)
+        };
+        let style = merged.as_ref().unwrap_or(&self.style);
+
         node.update_constraints(ctx, |c| {
             let overflow = c.overflow;
             let scroll = c.scroll;
-            let flex_dir = self.style.flex_direction.unwrap_or(c.flex_direction);
-            let is_both_fixed = self.style.base_constraints.width.length().is_some()
-                && self.style.base_constraints.height.length().is_some();
-            let aspect_ratio = if self.style.base_constraints.aspect_ratio > 0.0 {
-                self.style.base_constraints.aspect_ratio
+            let flex_dir = style.flex_direction.unwrap_or(c.flex_direction);
+            let is_both_fixed = style.base_constraints.width.length().is_some()
+                && style.base_constraints.height.length().is_some();
+            let aspect_ratio = if style.base_constraints.aspect_ratio > 0.0 {
+                style.base_constraints.aspect_ratio
             } else if is_both_fixed {
                 0.0
             } else {
                 c.aspect_ratio
             };
-            *c = self.style.base_constraints.clone();
+            *c = style.base_constraints.clone();
             c.flex_direction = flex_dir;
             c.aspect_ratio = aspect_ratio;
 
-            if self.style.base_constraints.overflow == Overflow::Visible
-                && overflow != Overflow::Visible
+            if style.base_constraints.overflow == Overflow::Visible && overflow != Overflow::Visible
             {
                 c.overflow = overflow;
             }
             c.scroll = scroll;
         });
 
-        node.set_effects(ctx, self.style.base_effects.clone());
-        self.style.sync_grid_template(ctx, node);
-        self.style.sync_cursor(ctx, node);
+        node.set_effects(ctx, style.base_effects.clone());
+        style.sync_grid_template(ctx, node);
+        style.sync_cursor(ctx, node);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
-            if self.style.base_text_style != TextStyle::default() {
+            if style.base_text_style != TextStyle::default() {
                 if let Some(mut info) = node.get_text_userdata::<TextRenderInfo>(ctx).cloned() {
-                    info.style = self.style.base_text_style.clone();
+                    info.style = style.base_text_style.clone();
                     node.set_text_with_userdata(ctx, &text_owned, info);
                 } else {
-                    node.set_text_with_userdata(
-                        ctx,
-                        &text_owned,
-                        self.style.base_text_style.clone(),
-                    );
+                    node.set_text_with_userdata(ctx, &text_owned, style.base_text_style.clone());
                 }
             }
         }
 
         let mut view_state = StyledViewState::new();
+        view_state.layer = Some((node, layer));
         view_state.is_focused = Some(node) == ctx.focused_node();
         let declared = &self.style.transitions;
         for (i, t) in declared.iter().enumerate() {
@@ -808,7 +815,9 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
+        let node = self.inner.get_node(&element.0);
         self.inner.teardown(ctx, &mut element.0);
+        ctx.style_layers.remove(&node);
     }
 
     fn get_node(&self, element: &Self::Element) -> Node {
@@ -987,6 +996,31 @@ impl<V> StyledView<V> {
         node.sync_text_style(ctx, &active_style.base_text_style);
     }
 
+    fn commit_style(
+        ctx: &mut Context,
+        view_state: &mut StyledViewState,
+        node: Node,
+        active: Style,
+    ) {
+        let index = match view_state.layer {
+            Some((n, i)) if n == node && i < ctx.style_layer_count(node) => i,
+            _ => {
+                let i = ctx.push_style_layer(node, Style::new());
+                view_state.layer = Some((node, i));
+                i
+            }
+        };
+        if ctx.style_layer_count(node) == 1 {
+            Self::apply_resolved_style(ctx, node, &active);
+            ctx.set_style_layer(node, index, active);
+        } else {
+            ctx.set_style_layer(node, index, active);
+            if let Some(merged) = ctx.merged_style_layers(node) {
+                Self::apply_resolved_style(ctx, node, &merged);
+            }
+        }
+    }
+
     fn apply_style(&self, ctx: &mut Context, view_state: &mut StyledViewState, node: Node) -> bool {
         let target_style = self.compute_target_style(view_state);
         let mut is_animating = false;
@@ -1049,7 +1083,7 @@ impl<V> StyledView<V> {
             active
         };
 
-        Self::apply_resolved_style(ctx, node, &active_style);
+        Self::commit_style(ctx, view_state, node, active_style);
 
         if is_animating {
             ctx.request_frame();
@@ -1103,7 +1137,7 @@ impl<V> StyledView<V> {
             }
         }
 
-        if has_all {
+        if has_all || ctx.style_layer_count(node) > 1 {
             let mut active = view_state
                 .transitions
                 .iter()
@@ -1117,7 +1151,7 @@ impl<V> StyledView<V> {
                     entry.lane.write_to_style(&mut active);
                 }
             }
-            Self::apply_resolved_style(ctx, node, &active);
+            Self::commit_style(ctx, view_state, node, active);
             if is_animating {
                 ctx.request_frame();
             }
@@ -2398,5 +2432,122 @@ mod tests {
             &mut single_ctx,
         );
         assert!(!single_ctx.has_dirties());
+    }
+
+    #[test]
+    fn test_stacked_styled_views_keep_inner_text_style_on_hover() {
+        let mut ctx = Context::new();
+        let inner =
+            text::<_, ()>("WORKSPACE").style(Style::new().font_size(11.0).text_color(Color::white));
+        let view = ViewStyleExt::style(inner, Style::new().padding(Edges::all(4.0)));
+
+        let mut el = View::<()>::build(&view, &mut ctx);
+        let node = View::<()>::get_node(&view, &el);
+
+        let ts = node.get_text_userdata::<TextStyle>(&ctx).unwrap();
+        assert_eq!(ts.font_size, Length::Px(11.0));
+        assert_eq!(ts.color, Color::white);
+        let cons = node.get_constraints(&ctx).unwrap();
+        assert_eq!(cons.padding.top, Length::Px(4.0));
+
+        let _ = View::<()>::handle_event(
+            &view,
+            &mut el,
+            &(),
+            Event::CursorMoved {
+                x: 0.0,
+                y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![node],
+            },
+            &mut ctx,
+        );
+
+        let ts = node.get_text_userdata::<TextStyle>(&ctx).unwrap();
+        assert_eq!(ts.font_size, Length::Px(11.0));
+        assert_eq!(ts.color, Color::white);
+        let cons = node.get_constraints(&ctx).unwrap();
+        assert_eq!(cons.padding.top, Length::Px(4.0));
+    }
+
+    #[test]
+    fn test_stacked_inner_hover_text_color_reverts() {
+        let mut ctx = Context::new();
+        let inner = text::<_, ()>("Item").style(
+            Style::new()
+                .font_size(11.0)
+                .on_hover(|s| s.text_color(Color::white)),
+        );
+        let view = ViewStyleExt::style(inner, Style::new().padding(Edges::all(4.0)));
+
+        let mut el = View::<()>::build(&view, &mut ctx);
+        let node = View::<()>::get_node(&view, &el);
+
+        let _ = View::<()>::handle_event(
+            &view,
+            &mut el,
+            &(),
+            Event::CursorMoved {
+                x: 0.0,
+                y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![node],
+            },
+            &mut ctx,
+        );
+
+        let ts = node.get_text_userdata::<TextStyle>(&ctx).unwrap();
+        assert_eq!(ts.font_size, Length::Px(11.0));
+        assert_eq!(ts.color, Color::white);
+
+        let _ = View::<()>::handle_event(
+            &view,
+            &mut el,
+            &(),
+            Event::CursorMoved {
+                x: 0.0,
+                y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![],
+            },
+            &mut ctx,
+        );
+
+        let ts = node.get_text_userdata::<TextStyle>(&ctx).unwrap();
+        assert_eq!(ts.font_size, Length::Px(11.0));
+        assert_eq!(ts.color, TextStyle::default().color);
+    }
+
+    #[test]
+    fn test_stacked_outer_layer_wins_on_conflict() {
+        let mut ctx = Context::new();
+        let inner = text::<_, ()>("Item").style(Style::new().padding(Edges::all(2.0)));
+        let view = ViewStyleExt::style(inner, Style::new().padding(Edges::all(8.0)));
+
+        let mut el = View::<()>::build(&view, &mut ctx);
+        let node = View::<()>::get_node(&view, &el);
+
+        let cons = node.get_constraints(&ctx).unwrap();
+        assert_eq!(cons.padding.top, Length::Px(8.0));
+
+        let _ = View::<()>::handle_event(
+            &view,
+            &mut el,
+            &(),
+            Event::CursorMoved {
+                x: 0.0,
+                y: 0.0,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![node],
+            },
+            &mut ctx,
+        );
+
+        let cons = node.get_constraints(&ctx).unwrap();
+        assert_eq!(cons.padding.top, Length::Px(8.0));
     }
 }
