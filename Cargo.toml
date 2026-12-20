@@ -33,8 +33,12 @@ resvg = "0.51.0"
 swash = "0.2.10"
 wgpu = "31.0.1"
 winit = { git = "https://github.com/luxluth/winit", rev = "a8f4904148fe5eee1d8650d26a971d78d83bd0cd" } # branch feat/tiled-event-wayland, upstream PR pending
-zune-image = "0.5"
-zune-core = "0.5"
+zune-image = { git = "https://github.com/etemesi254/zune-image", rev = "dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc", features = [
+  "std",
+] } # branch dev
+zune-core = { git = "https://github.com/etemesi254/zune-image", rev = "dbfccfe6b7c16c30cd4e5d7132a2000cfd6dd6cc", features = [
+  "std",
+] } # branch dev
 accesskit = "0.25.2"
 hashbrown = "0.17.2"
 foldhash = "0.2"
