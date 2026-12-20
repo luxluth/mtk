@@ -637,6 +637,19 @@ impl LayoutEngine {
         self.layout_order_dirty = false;
     }
 
+    /// The scroll offset `v` (logical pixels) as boxes are moved by it: on
+    /// the device-pixel grid when snapping is on. Every box under a scroll
+    /// container then moves by whole device pixels, so snapping each one
+    /// gives the same rounding at any offset and nothing shifts against its
+    /// neighbours while scrolling. The stored offset stays exact.
+    pub(crate) fn applied_scroll(&self, v: f32) -> f32 {
+        if self.pixel_snapping {
+            snap_px(v, self.scale_factor)
+        } else {
+            v
+        }
+    }
+
     fn shift_subtree(&mut self, node: NodeId, dx: f32, dy: f32) {
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
@@ -810,7 +823,7 @@ impl LayoutEngine {
     /// carries from a parent to its children.
     fn snap_to_pixels(&mut self) {
         let scale = self.scale_factor;
-        let snap = |v: f32| (v * scale).round() / scale;
+        let snap = |v: f32| snap_px(v, scale);
         // Up to the next device pixel, past float noise on an exact one.
         let grow = |v: f32| ((v * scale) - 1e-3).ceil().max(0.0) / scale;
         for i in 0..self.dirties.len() {
@@ -864,9 +877,18 @@ impl LayoutEngine {
             let mut max_w = comp.w;
             let mut max_h = comp.h;
 
-            // A negative offset is a percentage-encoded one: none here.
-            let scroll_x = if scroll.x < 0.0 { 0.0 } else { scroll.x };
-            let scroll_y = if scroll.y < 0.0 { 0.0 } else { scroll.y };
+            // A negative offset is a percentage-encoded one: none here. The
+            // children were moved by the applied (snapped) offset.
+            let scroll_x = if scroll.x < 0.0 {
+                0.0
+            } else {
+                self.applied_scroll(scroll.x)
+            };
+            let scroll_y = if scroll.y < 0.0 {
+                0.0
+            } else {
+                self.applied_scroll(scroll.y)
+            };
 
             if self.texts.has(node) {
                 let off_w = comp.inset_w();
@@ -942,6 +964,7 @@ impl LayoutEngine {
                 }
             }
 
+            let (dx, dy) = (-self.applied_scroll(-dx), -self.applied_scroll(-dy));
             if dx != 0.0 || dy != 0.0 {
                 self.shift_subtree(node, dx, dy);
             }
@@ -1311,6 +1334,15 @@ impl LayoutEngine {
         }
         true
     }
+}
+
+/// `v` (logical pixels) on the nearest device pixel at `scale`. Shifting `v`
+/// by whole device pixels shifts the result by the same: halves always round
+/// up, negative ones too, and float noise from the shift (52.4999 against
+/// 52.5) is ground off first. Scrolled boxes keep their snapped shape.
+fn snap_px(v: f32, scale: f32) -> f32 {
+    let d = ((v * scale) * 1024.0).round() / 1024.0;
+    (d + 0.5).floor() / scale
 }
 
 #[cfg(test)]
@@ -2355,6 +2387,70 @@ mod tests {
         engine.compute_layout(800.0, 600.0, measure);
         assert_eq!(calls.get(), 0);
         assert_eq!(engine.get_computed(first_row).unwrap().y, y_before - 100.0);
+    }
+
+    /// Scrolling moves the content by whole device pixels: boxes of
+    /// fractional height keep the same snapped sizes and gaps at every
+    /// offset, so nothing jiggles against its neighbours.
+    #[test]
+    fn test_scrolling_keeps_snapped_boxes_steady() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let mut engine = LayoutEngine::new();
+            engine.set_scale_factor(scale);
+            let root = engine.create_node();
+            engine.set_constraints(
+                root,
+                Constraints {
+                    width: Size::px(200.0),
+                    height: Size::px(100.0),
+                    overflow: Overflow::Scroll,
+                    ..Default::default()
+                },
+            );
+            engine.root_attach(root);
+            let rows: Vec<NodeId> = [10.4, 13.7, 7.3, 21.1, 18.45, 9.9, 30.25, 12.6]
+                .into_iter()
+                .map(|h| {
+                    let row = engine.create_node();
+                    engine.set_constraints(
+                        row,
+                        Constraints {
+                            width: Size::percent(1.0),
+                            height: Size::px(h),
+                            ..Default::default()
+                        },
+                    );
+                    engine.append(root, row);
+                    row
+                })
+                .collect();
+            engine.compute_layout(200.0, 100.0, dummy_measure);
+            // In device pixels, where snapped edges are whole numbers.
+            let shape = |engine: &LayoutEngine| -> Vec<(i32, i32)> {
+                let px = |v: f32| {
+                    let d = v * scale;
+                    assert!((d - d.round()).abs() < 1e-3, "{d} off the device grid");
+                    d.round() as i32
+                };
+                let first = px(engine.get_computed(rows[0]).unwrap().y);
+                rows.iter()
+                    .map(|&r| {
+                        let c = engine.get_computed(r).unwrap();
+                        (px(c.y) - first, px(c.h))
+                    })
+                    .collect()
+            };
+            let at_rest = shape(&engine);
+
+            let mut s = 0.0_f32;
+            while s < 30.0 {
+                engine.get_constraints_mut(root).unwrap().scroll.y = s;
+                engine.set_dirty(root);
+                engine.compute_layout(200.0, 100.0, dummy_measure);
+                assert_eq!(shape(&engine), at_rest, "scale {scale}, scroll {s}");
+                s += 0.07;
+            }
+        }
     }
 
     fn fixed_box(engine: &mut LayoutEngine, parent: NodeId, w: u32, h: u32) -> NodeId {

@@ -919,7 +919,10 @@ impl LayoutEngine {
                         .constraints
                         .get(parent)
                         .map_or(Vector2 { x: 0.0, y: 0.0 }, |c| c.scroll);
-                    (p.x - scroll.x.max(0.0), p.y - scroll.y.max(0.0))
+                    (
+                        p.x - self.applied_scroll(scroll.x.max(0.0)),
+                        p.y - self.applied_scroll(scroll.y.max(0.0)),
+                    )
                 }
                 None => (0.0, 0.0),
             };
