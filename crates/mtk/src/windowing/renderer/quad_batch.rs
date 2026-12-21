@@ -221,6 +221,13 @@ impl QuadBatch {
             queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(instances));
         }
     }
+
+    pub fn upload_range(&self, queue: &wgpu::Queue, start: usize, instances: &[QuadInstance]) {
+        if !instances.is_empty() {
+            let byte_offset = (start * std::mem::size_of::<QuadInstance>()) as u64;
+            queue.write_buffer(&self.buffer, byte_offset, bytemuck::cast_slice(instances));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -216,8 +216,6 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     let b = in.fragQuadSize * 0.5;
     // Edge softness: 0.75 screen pixels, in the box's own units.
     let aa = 0.75 * pixel_in_local();
-    let dist = sdRoundedBox(p, b, in.fragBorderRadii);
-    let outer_alpha = clamp(1.0 - smoothstep(-aa, aa, dist), 0.0, 1.0);
 
     var rect = vec4<f32>(0.0, 0.0, in.fragQuadSize);
     if imm.image_rect.z > 0.0 && imm.image_rect.w > 0.0 {
@@ -240,6 +238,14 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     sampled = sampled * imm.color * select(0.0, 1.0, inside);
 
     let has_border = imm.border_widths.x > 0.0 || imm.border_widths.y > 0.0 || imm.border_widths.z > 0.0 || imm.border_widths.w > 0.0;
+    let r = in.fragBorderRadii;
+    let edge = max(max(r.x, r.y), max(r.z, r.w)) + 2.0 * aa;
+    if !has_border && imm.shadow_color.a <= 0.0 && all(abs(p) < b - vec2<f32>(edge)) {
+        return vec4<f32>(sampled.rgb, sampled.a * in.fragAlpha);
+    }
+
+    let dist = sdRoundedBox(p, b, in.fragBorderRadii);
+    let outer_alpha = clamp(1.0 - smoothstep(-aa, aa, dist), 0.0, 1.0);
     var outColor = sampled;
 
     if has_border {

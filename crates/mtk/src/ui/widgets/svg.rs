@@ -127,7 +127,14 @@ impl<State, Msg> View<State> for Svg<Msg> {
             element.node.set_dirty(ctx);
         }
 
-        if self.data.height > 0.0 && self.data.width > 0.0 {
+        if self.data.height > 0.0
+            && self.data.width > 0.0
+            && (self.data.id != prev.data.id
+                || ctx
+                    .layout
+                    .get_constraints(element.node.0)
+                    .is_none_or(|c| c.aspect_ratio == 0.0))
+        {
             let intrinsic_ar = self.data.width / self.data.height;
             element.node.update_constraints(ctx, |c| {
                 if c.aspect_ratio == 0.0 {
@@ -155,5 +162,26 @@ impl<State, Msg> View<State> for Svg<Msg> {
         _ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         (EventResult::Ignored, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_svg_rebuild_same_markup_leaves_layout_clean() {
+        let markup = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="currentColor"/></svg>"#;
+        let mut ctx = Context::new();
+        let color = Color::from_rgba8(200, 200, 200, 255);
+        let v1 = svg::<()>(SvgData::from_str(markup).unwrap()).color(color);
+        let mut el = View::<()>::build(&v1, &mut ctx);
+        ctx.root_attach(el.node);
+        ctx.compute_layout(100.0, 100.0);
+        assert!(!ctx.has_dirties());
+
+        let v2 = svg::<()>(SvgData::from_str(markup).unwrap()).color(color);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        assert!(!ctx.has_dirties());
     }
 }

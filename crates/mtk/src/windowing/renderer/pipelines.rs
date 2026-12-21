@@ -62,6 +62,8 @@ pub struct Pipelines {
     pub solid: wgpu::RenderPipeline,
     pub text: wgpu::RenderPipeline,
     pub texture: wgpu::RenderPipeline,
+    pub blit: wgpu::RenderPipeline,
+    pub clear_rect: wgpu::RenderPipeline,
 
     pub solid_bind_group_layout: wgpu::BindGroupLayout,
     pub dummy_solid_bind_group: wgpu::BindGroup,
@@ -86,6 +88,18 @@ impl Pipelines {
         let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Texture Shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/texture.wgsl"))),
+        });
+
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Blit Shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/blit.wgsl"))),
+        });
+
+        let clear_rect_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Clear Rect Shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!(
+                "shaders/clear_rect.wgsl"
+            ))),
         });
 
         // 2. Bind Group Layouts
@@ -232,6 +246,19 @@ impl Pipelines {
                 immediate_size: std::mem::size_of::<ImmediateData>() as u32,
             });
 
+        let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Blit Pipeline Layout"),
+            bind_group_layouts: &[Some(&texture_bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let clear_rect_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Clear Rect Pipeline Layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+
         // 5. Render Pipelines
         let solid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Solid Pipeline"),
@@ -335,10 +362,64 @@ impl Pipelines {
             cache: None,
         });
 
+        let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Blit Pipeline"),
+            layout: Some(&blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let clear_rect = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Clear Rect Pipeline"),
+            layout: Some(&clear_rect_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &clear_rect_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &clear_rect_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
         Self {
             solid,
             text,
             texture,
+            blit,
+            clear_rect,
             solid_bind_group_layout,
             dummy_solid_bind_group,
             text_bind_group_layout,

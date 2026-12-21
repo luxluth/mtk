@@ -1,0 +1,348 @@
+//! Screen-space damage tracking and rect coalescing for Tier 3 partial rendering.
+
+use crate::Node;
+use crate::effects::BoxShadow;
+use crate::render::{RenderCommand, RenderCommandKind};
+use crate::style::Rect;
+use std::collections::{HashMap, HashSet};
+
+/// Physical-pixel damage rectangle (`x, y, w, h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DamageRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+impl DamageRect {
+    #[inline]
+    pub fn area(self) -> u64 {
+        self.w as u64 * self.h as u64
+    }
+
+    #[inline]
+    pub fn intersects_f32(self, bounds: [f32; 4]) -> bool {
+        let x0 = self.x as f32;
+        let y0 = self.y as f32;
+        let x1 = (self.x + self.w) as f32;
+        let y1 = (self.y + self.h) as f32;
+        bounds[2] > x0 && bounds[0] < x1 && bounds[3] > y0 && bounds[1] < y1
+    }
+}
+
+/// How the single-pass renderer updates the surface this frame.
+#[derive(Debug)]
+pub(crate) enum DamageDecision {
+    /// Render directly into the swapchain surface (`LoadOp::Clear`).
+    FullDirect,
+    /// Warm `SceneTarget` with one full-screen pass (`LoadOp::Clear`), then blit.
+    WarmScene,
+    /// Update only damaged regions in `SceneTarget` (`LoadOp::Load`), then blit.
+    Partial(Vec<DamageRect>),
+    /// `SceneTarget` already matches this frame; blit only.
+    Unchanged,
+}
+
+/// Tracks previous-frame physical screen ink per node to compute minimal damage rects.
+#[derive(Default)]
+pub(crate) struct DamageTracker {
+    prev_ink: HashMap<Node, [f32; 4]>,
+    prev_order: Vec<Node>,
+    prev_group_rects: HashMap<Node, [f32; 4]>,
+    pub scene_valid: bool,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    atlas_gen: u64,
+    prev_focused: Option<Node>,
+    prev_highlight: Option<Node>,
+}
+
+impl DamageTracker {
+    pub fn invalidate(&mut self) {
+        self.scene_valid = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_damage(
+        &mut self,
+        context: &crate::Context,
+        cmds: &[RenderCommand<'_>],
+        dirty_nodes: &HashSet<Node>,
+        group_rects: &[(Node, [f32; 4], bool /* dirty */)],
+        width: u32,
+        height: u32,
+        scale_factor: f32,
+        atlas_gen: u64,
+        no_cache: bool,
+    ) -> DamageDecision {
+        let mut curr_ink: HashMap<Node, [f32; 4]> = HashMap::with_capacity(cmds.len());
+        let mut curr_order: Vec<Node> = Vec::with_capacity(cmds.len());
+        let units = context.units();
+        let sw = width as f32;
+        let sh = height as f32;
+
+        for cmd in cmds {
+            let node = cmd.node();
+            curr_order.push(node);
+            if let Some(rect) = command_screen_ink(context, cmd, scale_factor, sw, sh, &units) {
+                curr_ink
+                    .entry(node)
+                    .and_modify(|e| {
+                        e[0] = e[0].min(rect[0]);
+                        e[1] = e[1].min(rect[1]);
+                        e[2] = e[2].max(rect[2]);
+                        e[3] = e[3].max(rect[3]);
+                    })
+                    .or_insert(rect);
+            }
+        }
+
+        let mut curr_group_rects: HashMap<Node, [f32; 4]> =
+            HashMap::with_capacity(group_rects.len());
+        for &(root, rect, _) in group_rects {
+            curr_group_rects.insert(root, rect);
+        }
+
+        let env_changed = no_cache
+            || !self.scene_valid
+            || self.width != width
+            || self.height != height
+            || (self.scale_factor - scale_factor).abs() > 1e-6
+            || self.atlas_gen != atlas_gen;
+
+        let order_changed = curr_order != self.prev_order;
+        let mut raw_rects: Vec<[f32; 4]> = Vec::new();
+
+        if !env_changed && !order_changed {
+            for (&node, &curr) in &curr_ink {
+                match self.prev_ink.get(&node) {
+                    Some(&prev) => {
+                        let moved = (prev[0] - curr[0]).abs() > 0.01
+                            || (prev[1] - curr[1]).abs() > 0.01
+                            || (prev[2] - curr[2]).abs() > 0.01
+                            || (prev[3] - curr[3]).abs() > 0.01;
+                        if moved
+                            || dirty_nodes.contains(&node)
+                            || self.prev_focused == Some(node)
+                            || context.focused_node() == Some(node)
+                            || self.prev_highlight == Some(node)
+                            || context.highlight_node == Some(node)
+                        {
+                            raw_rects.push(prev);
+                            raw_rects.push(curr);
+                        }
+                    }
+                    None => raw_rects.push(curr),
+                }
+            }
+            for (&node, &prev) in &self.prev_ink {
+                if !curr_ink.contains_key(&node) {
+                    raw_rects.push(prev);
+                }
+            }
+            for &(root, curr, dirty) in group_rects {
+                if dirty {
+                    raw_rects.push(curr);
+                    if let Some(&prev) = self.prev_group_rects.get(&root) {
+                        raw_rects.push(prev);
+                    }
+                } else if let Some(&prev) = self.prev_group_rects.get(&root)
+                    && ((prev[0] - curr[0]).abs() > 0.01
+                        || (prev[1] - curr[1]).abs() > 0.01
+                        || (prev[2] - curr[2]).abs() > 0.01
+                        || (prev[3] - curr[3]).abs() > 0.01)
+                {
+                    raw_rects.push(prev);
+                    raw_rects.push(curr);
+                }
+            }
+            for (&root, &prev) in &self.prev_group_rects {
+                if !curr_group_rects.contains_key(&root) {
+                    raw_rects.push(prev);
+                }
+            }
+        }
+
+        self.prev_ink = curr_ink;
+        self.prev_order = curr_order;
+        self.prev_group_rects = curr_group_rects;
+        self.width = width;
+        self.height = height;
+        self.scale_factor = scale_factor;
+        self.atlas_gen = atlas_gen;
+        self.prev_focused = context.focused_node();
+        self.prev_highlight = context.highlight_node;
+
+        if no_cache {
+            self.scene_valid = false;
+            return DamageDecision::FullDirect;
+        }
+
+        if !self.scene_valid || order_changed || env_changed {
+            // If we're resizing or order changed with full redraw, warm SceneTarget
+            // so the very next localized update can take the partial path.
+            self.scene_valid = true;
+            return DamageDecision::WarmScene;
+        }
+
+        if raw_rects.is_empty() {
+            return DamageDecision::Unchanged;
+        }
+
+        let coalesced = coalesce_rects(&raw_rects, width, height);
+        if coalesced.is_empty() {
+            return DamageDecision::Unchanged;
+        }
+
+        let screen_area = (width.max(1) as u64) * (height.max(1) as u64);
+        let damaged_area: u64 = coalesced.iter().map(|r| r.area()).sum();
+        if damaged_area * 2 > screen_area {
+            self.scene_valid = false;
+            return DamageDecision::FullDirect;
+        }
+
+        DamageDecision::Partial(coalesced)
+    }
+}
+
+fn coalesce_rects(raw: &[[f32; 4]], width: u32, height: u32) -> Vec<DamageRect> {
+    let mut rects: Vec<DamageRect> = Vec::with_capacity(raw.len());
+    for r in raw {
+        let x0 = (r[0] - 2.0).floor().clamp(0.0, width as f32) as u32;
+        let y0 = (r[1] - 2.0).floor().clamp(0.0, height as f32) as u32;
+        let x1 = (r[2] + 2.0).ceil().clamp(0.0, width as f32) as u32;
+        let y1 = (r[3] + 2.0).ceil().clamp(0.0, height as f32) as u32;
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w > 0 && h > 0 {
+            rects.push(DamageRect { x: x0, y: y0, w, h });
+        }
+    }
+
+    // Merge overlapping or nearby (<= 16px) rects.
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                if near_or_overlap(rects[i], rects[j], 16) {
+                    rects[i] = union_damage(rects[i], rects[j]);
+                    rects.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    // Cap at 4 rects by greedily merging the pair with minimum area growth.
+    while rects.len() > 4 {
+        let mut best_pair = (0, 1);
+        let mut best_cost = u64::MAX;
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let u = union_damage(rects[i], rects[j]);
+                let cost = u.area().saturating_sub(rects[i].area() + rects[j].area());
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_pair = (i, j);
+                }
+            }
+        }
+        let (i, j) = best_pair;
+        rects[i] = union_damage(rects[i], rects[j]);
+        rects.swap_remove(j);
+    }
+
+    rects
+}
+
+#[inline]
+fn near_or_overlap(a: DamageRect, b: DamageRect, margin: u32) -> bool {
+    let ax1 = a.x + a.w + margin;
+    let ay1 = a.y + a.h + margin;
+    let bx1 = b.x + b.w + margin;
+    let by1 = b.y + b.h + margin;
+    a.x <= bx1 && b.x <= ax1 && a.y <= by1 && b.y <= ay1
+}
+
+#[inline]
+fn union_damage(a: DamageRect, b: DamageRect) -> DamageRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.w).max(b.x + b.w);
+    let y1 = (a.y + a.h).max(b.y + b.h);
+    DamageRect {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+fn command_screen_ink(
+    context: &crate::Context,
+    cmd: &RenderCommand<'_>,
+    scale: f32,
+    screen_w: f32,
+    screen_h: f32,
+    units: &crate::style::UnitContext,
+) -> Option<[f32; 4]> {
+    let c = cmd.computed();
+    let mut local = Rect {
+        x: c.x,
+        y: c.y,
+        w: c.w,
+        h: c.h,
+    };
+
+    if cmd.kind() == RenderCommandKind::DrawQuad
+        && let Some(eff) = context.effects.get(&cmd.node())
+    {
+        let mut l = 0.0f32;
+        let mut t = 0.0f32;
+        let mut r = 0.0f32;
+        let mut b = 0.0f32;
+        let add_shadow = |s: &BoxShadow, l: &mut f32, t: &mut f32, r: &mut f32, b: &mut f32| {
+            if !s.inset && s.color.a > 0.0 {
+                let g = s.resolve(c.w, c.h, units);
+                let ext = g.blur_radius * 1.5 + 1.0 + g.spread_radius.max(0.0);
+                *l = (*l).max((-g.offset[0]).max(0.0) + ext);
+                *r = (*r).max(g.offset[0].max(0.0) + ext);
+                *t = (*t).max((-g.offset[1]).max(0.0) + ext);
+                *b = (*b).max(g.offset[1].max(0.0) + ext);
+            }
+        };
+        add_shadow(&eff.box_shadow, &mut l, &mut t, &mut r, &mut b);
+        for s in &eff.additional_shadows {
+            add_shadow(s, &mut l, &mut t, &mut r, &mut b);
+        }
+        local.x -= l;
+        local.y -= t;
+        local.w += l + r;
+        local.h += t + b;
+    }
+
+    let world = cmd.transform().bounds(local);
+    let mut x0 = world.x * scale - 2.0;
+    let mut y0 = world.y * scale - 2.0;
+    let mut x1 = (world.x + world.w) * scale + 2.0;
+    let mut y1 = (world.y + world.h) * scale + 2.0;
+
+    if cmd.has_clip() {
+        let cl = cmd.clip();
+        x0 = x0.max(cl.x * scale);
+        y0 = y0.max(cl.y * scale);
+        x1 = x1.min((cl.x + cl.w) * scale);
+        y1 = y1.min((cl.y + cl.h) * scale);
+    }
+
+    x0 = x0.clamp(0.0, screen_w);
+    y0 = y0.clamp(0.0, screen_h);
+    x1 = x1.clamp(0.0, screen_w);
+    y1 = y1.clamp(0.0, screen_h);
+
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}

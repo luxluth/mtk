@@ -43,6 +43,7 @@ pub struct LayoutEngine {
 
     pub render_list: Vec<RenderCommand>,
     pub render_list_dirty: bool,
+    pub render_list_generation: u64,
     pub temp_render_list: Vec<(RenderCommand, usize)>,
 
     pub pick_list: Vec<NodeId>,
@@ -85,6 +86,7 @@ impl LayoutEngine {
 
             render_list: Vec::new(),
             render_list_dirty: true,
+            render_list_generation: 0,
             temp_render_list: Vec::new(),
 
             pick_list: Vec::new(),
@@ -1230,6 +1232,9 @@ impl LayoutEngine {
 
     pub fn build_render_list(&mut self, viewport: Rect) {
         let Some(root) = self.root else {
+            if !self.render_list.is_empty() {
+                self.render_list_generation = self.render_list_generation.wrapping_add(1);
+            }
             self.render_list.clear();
             self.temp_render_list.clear();
             self.quadtree.clear();
@@ -1271,6 +1276,7 @@ impl LayoutEngine {
             .extend(temp_list.drain(..).map(|(cmd, _)| cmd));
         self.temp_render_list = temp_list;
         self.render_list_dirty = false;
+        self.render_list_generation = self.render_list_generation.wrapping_add(1);
 
         self.quadtree.build(viewport, &self.render_list);
     }

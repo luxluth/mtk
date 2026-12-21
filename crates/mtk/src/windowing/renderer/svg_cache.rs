@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -29,6 +30,7 @@ struct SvgPoolShared {
     queue: HashMap<crate::Node, SvgRasterRequest>,
     shutdown: bool,
     response_tx: Sender<SvgRasterResponse>,
+    pending_responses: Arc<AtomicUsize>,
     window: Arc<dyn Window>,
 }
 
@@ -36,12 +38,13 @@ struct SvgPoolShared {
 pub struct SvgRasterPool {
     shared: Arc<(Mutex<SvgPoolShared>, Condvar)>,
     response_rx: Receiver<SvgRasterResponse>,
+    pending_responses: Arc<AtomicUsize>,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
 fn worker_loop(shared: Arc<(Mutex<SvgPoolShared>, Condvar)>) {
     loop {
-        let (request, response_tx, window) = {
+        let (request, response_tx, pending_responses, window) = {
             let (lock, cvar) = &*shared;
             let mut guard = lock.lock().unwrap();
             while guard.queue.is_empty() && !guard.shutdown {
@@ -56,8 +59,9 @@ fn worker_loop(shared: Arc<(Mutex<SvgPoolShared>, Condvar)>) {
             };
             let req = guard.queue.remove(&key).unwrap();
             let response_tx = guard.response_tx.clone();
+            let pending_responses = Arc::clone(&guard.pending_responses);
             let window = Arc::clone(&guard.window);
-            (req, response_tx, window)
+            (req, response_tx, pending_responses, window)
         };
 
         let pixmap =
@@ -76,6 +80,7 @@ fn worker_loop(shared: Arc<(Mutex<SvgPoolShared>, Condvar)>) {
         };
 
         if response_tx.send(response).is_ok() {
+            pending_responses.fetch_add(1, Ordering::Release);
             window.request_redraw();
         }
     }
@@ -85,6 +90,7 @@ impl SvgRasterPool {
     /// Creates a new background worker pool bounded to CPU parallelism.
     pub fn new(window: Arc<dyn Window>) -> Self {
         let (response_tx, response_rx) = channel();
+        let pending_responses = Arc::new(AtomicUsize::new(0));
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(2)
@@ -95,6 +101,7 @@ impl SvgRasterPool {
                 queue: HashMap::new(),
                 shutdown: false,
                 response_tx,
+                pending_responses: Arc::clone(&pending_responses),
                 window,
             }),
             Condvar::new(),
@@ -113,6 +120,7 @@ impl SvgRasterPool {
         Self {
             shared,
             response_rx,
+            pending_responses,
             threads,
         }
     }
@@ -127,7 +135,14 @@ impl SvgRasterPool {
 
     /// Tries to receive completed rasterization responses without blocking.
     pub fn try_recv(&self) -> Option<SvgRasterResponse> {
-        self.response_rx.try_recv().ok()
+        let res = self.response_rx.try_recv().ok()?;
+        self.pending_responses.fetch_sub(1, Ordering::AcqRel);
+        Some(res)
+    }
+
+    /// Returns `true` if any completed rasterization response is waiting in the channel.
+    pub fn has_pending_responses(&self) -> bool {
+        self.pending_responses.load(Ordering::Acquire) > 0
     }
 }
 

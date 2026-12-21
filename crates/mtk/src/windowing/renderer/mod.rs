@@ -1,6 +1,7 @@
 pub(crate) mod atlas;
 pub(crate) mod blur;
 pub(crate) mod content_blur;
+pub(crate) mod damage;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
 pub(crate) mod scene;
@@ -10,6 +11,7 @@ pub(crate) mod text_batch;
 use self::atlas::Atlas;
 use self::blur::BlurPipeline;
 use self::content_blur::{BlurPlan, ContentBlur, Item};
+use self::damage::{DamageDecision, DamageRect, DamageTracker};
 use self::pipelines::{ImmediateData, Pipelines};
 use self::quad_batch::{QuadBatch, QuadInstance, SolidPushConstants};
 use self::scene::SceneTarget;
@@ -41,15 +43,31 @@ pub struct ImageGpuResource {
     pub _height: u32,
 }
 
-pub struct SvgGpuResource {
+pub struct SvgSharedTexture {
     pub texture: wgpu::Texture,
     pub _view: wgpu::TextureView,
     pub bind_group: wgpu::BindGroup,
+    pub revision: u64,
+}
+
+pub struct SvgGpuResource {
+    pub shared: Arc<SvgSharedTexture>,
     pub svg_id: u64,
     pub width: u32,
     pub height: u32,
     pub fit: crate::image::ObjectFit,
-    pub revision: u64,
+}
+
+impl SvgGpuResource {
+    #[inline]
+    pub fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.shared.bind_group
+    }
+
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.shared.revision
+    }
 }
 
 pub struct Renderer {
@@ -75,6 +93,7 @@ pub struct Renderer {
     pub canvas_textures: HashMap<crate::Node, CanvasGpuResource>,
     pub image_textures: HashMap<crate::Node, ImageGpuResource>,
     pub svg_textures: HashMap<crate::Node, SvgGpuResource>,
+    pub svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
     pub(crate) svg_pool: SvgRasterPool,
     pub(crate) svg_generations: HashMap<crate::Node, u64>,
     pub(crate) svg_requested_sizes: HashMap<crate::Node, (u64, u32, u32, crate::image::ObjectFit)>,
@@ -87,6 +106,41 @@ pub struct Renderer {
     scratch_batches_pass1: Vec<DrawBatch>,
     scratch_batches_pass3: Vec<DrawBatch>,
     scratch_batches: Vec<DrawBatch>,
+    scratch_batch_bounds: Vec<[f32; 4]>,
+    retained: RetainedScene,
+    damage: DamageTracker,
+    resource_topology_rev: u64,
+}
+
+#[derive(Default)]
+struct RetainedScene {
+    valid: bool,
+    render_list_gen: u64,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    focused_node: Option<crate::Node>,
+    highlight_node: Option<crate::Node>,
+    morph_suppressed_count: usize,
+    has_backdrop_blur: bool,
+    resource_topology_rev: u64,
+    blur_plan: Option<BlurPlan>,
+    /// `node -> (cmd_index, quad_start, quad_count, batch_idx)` for `DrawQuad` in `top`.
+    quad_slots: HashMap<crate::Node, (usize, usize, usize, usize)>,
+    /// `node -> (cmd_index, batch_idx)` for textured `DrawQuad` in `top`.
+    tex_slots: HashMap<crate::Node, (usize, usize)>,
+    /// Cached effective opacity per node, to detect ancestor opacity changes.
+    node_opacity: HashMap<crate::Node, f32>,
+    /// Cached `BackgroundClip::Text` flag per node.
+    node_clip_text: HashMap<crate::Node, bool>,
+    /// Nodes with `blur > 0.0` at the time `blur_plan` was built.
+    blur_roots: std::collections::HashSet<crate::Node>,
+    /// Nodes inside any `ContentBlur` group.
+    blurred_members: std::collections::HashSet<crate::Node>,
+}
+
+struct RetainPatchResult {
+    blur_cached: u32,
 }
 
 fn generate_rgba8_mipmaps(width: u32, height: u32, base_pixels: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
@@ -302,6 +356,7 @@ impl Renderer {
             timings: Default::default(),
             gpu_timer,
             svg_textures: HashMap::new(),
+            svg_raster_cache: HashMap::new(),
             svg_pool,
             svg_generations: HashMap::new(),
             svg_requested_sizes: HashMap::new(),
@@ -314,6 +369,10 @@ impl Renderer {
             scratch_batches_pass1: Vec::with_capacity(64),
             scratch_batches_pass3: Vec::with_capacity(64),
             scratch_batches: Vec::with_capacity(64),
+            scratch_batch_bounds: Vec::with_capacity(64),
+            retained: RetainedScene::default(),
+            damage: DamageTracker::default(),
+            resource_topology_rev: 1,
         }
     }
 
@@ -327,6 +386,48 @@ impl Renderer {
             self.config.height = size.height;
             self.configure_surface();
         }
+    }
+
+    /// Returns `true` if any visual state changed since the last rendered frame.
+    pub fn has_visual_changes(&self, context: &crate::Context) -> bool {
+        if self.no_cache
+            || !self.retained.valid
+            || self.retained.render_list_gen != context.layout.render_list_generation
+            || !context.dirty_effects.is_empty()
+            || !context.dirty_text.is_empty()
+            || self.retained.focused_node != context.focused_node()
+            || self.retained.highlight_node != context.highlight_node
+            || (context.scale_factor - self.retained.scale_factor).abs() > 1e-6
+            || self.retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
+            || self.svg_pool.has_pending_responses()
+        {
+            return true;
+        }
+        let canvases = context.canvases.borrow();
+        if canvases.len() != self.canvas_textures.len()
+            || canvases
+                .iter()
+                .any(|(n, c)| c.dirty || !c.initialized || !self.canvas_textures.contains_key(n))
+        {
+            return true;
+        }
+        let images = context.images.borrow();
+        if images.len() != self.image_textures.len()
+            || images.iter().any(|(n, (img, _))| {
+                self.image_textures
+                    .get(n)
+                    .is_none_or(|r| r.image_id != img.id)
+            })
+        {
+            return true;
+        }
+        let svgs = context.svgs.borrow();
+        svgs.len() != self.svg_textures.len()
+            || svgs.iter().any(|(n, (svg, fit))| {
+                self.svg_textures
+                    .get(n)
+                    .is_none_or(|r| r.svg_id != svg.id || r.fit != *fit)
+            })
     }
 
     fn configure_surface(&self) {
@@ -357,7 +458,7 @@ impl Renderer {
 
         // 1. Prepare text batch and extract focused caret
         let t_text = std::time::Instant::now();
-        let (text_ranges, focused_caret) = self.text_batch.prepare(
+        let text_out = self.text_batch.prepare(
             &self.device,
             &self.queue,
             &mut self.atlas,
@@ -365,6 +466,7 @@ impl Renderer {
             context,
             self.no_cache,
         );
+        let focused_caret = text_out.focused_caret;
 
         self.timings.text = t_text.elapsed();
         self.timings.glyphs = self.atlas.rasterized;
@@ -387,185 +489,334 @@ impl Renderer {
 
         // 2. Update and paint active canvas, image, and svg widgets
         let t_uploads = std::time::Instant::now();
-        self.update_canvas_textures(context, &mut encoder);
-        self.update_image_textures(context);
-        self.update_svg_textures(context);
+        let prev_res_rev = self.next_resource_rev;
+        let dirty_res_nodes = self.update_all_textures_tracking(context, &mut encoder);
+        if self.next_resource_rev != prev_res_rev {
+            self.resource_topology_rev = self.resource_topology_rev.wrapping_add(1);
+        }
         self.timings.uploads = t_uploads.elapsed();
         let t_encode = std::time::Instant::now();
 
-        // 3. Sort the render list into blurred groups, when a node is
-        // blurred (`Style::blur`), and draw each group into its texture.
         let cmds: Vec<crate::render::RenderCommand<'_>> = context.render_list().collect();
-        let plan = content_blur::plan(context, &cmds, self.size.width, self.size.height);
-        let mut all_items = std::mem::take(&mut self.scratch_items);
-        all_items.clear();
-        let top: &[Item] = match &plan {
-            Some(plan) => &plan.top,
-            None => {
-                all_items.extend((0..cmds.len()).map(Item::Cmd));
-                &all_items
-            }
-        };
-
-        // 4. Determine if multi-pass background blur is required
-        let first_vibrancy_index = top.iter().position(|item| match *item {
-            Item::Cmd(i) => has_backdrop_blur(context, &cmds[i]),
-            Item::Group(_) => false,
-        });
 
         let mut quad_instances = std::mem::take(&mut self.scratch_quad_instances);
-        quad_instances.clear();
-        let mut group_batches = std::mem::take(&mut self.scratch_group_batches);
-        for b in &mut group_batches {
-            b.clear();
-        }
-        if let Some(plan) = &plan {
-            self.content_blur.prepare(
-                &self.device,
-                &self.pipelines.texture_bind_group_layout,
-                &self.pipelines.texture_sampler,
+        let mut batches = std::mem::take(&mut self.scratch_batches);
+        let mut batch_bounds = std::mem::take(&mut self.scratch_batch_bounds);
+
+        if let Some(patch_res) = try_retain_and_patch_scene(
+            &mut self.retained,
+            context,
+            &cmds,
+            &text_out,
+            &self.text_batch.retained_ranges,
+            self.size.width,
+            self.size.height,
+            self.resource_topology_rev,
+            self.no_cache,
+            &self.canvas_textures,
+            &self.image_textures,
+            &self.svg_textures,
+            &mut quad_instances,
+            &mut batches,
+            &mut batch_bounds,
+            &self.quad_batch,
+            &self.queue,
+        ) {
+            self.timings.blur_groups_cached += patch_res.blur_cached;
+            self.count_quads(&quad_instances);
+            compute_batch_bounds(
+                &batches,
+                &quad_instances,
+                &self.text_batch.scratch_instances,
                 self.size.width,
                 self.size.height,
-                &plan.groups,
+                &mut batch_bounds,
             );
-            evaluate_blur_group_caches(
-                plan,
-                &cmds,
-                context,
+            let mut dirty_nodes = dirty_res_nodes;
+            collect_dirty_damage_nodes(context, &self.retained, &text_out, &cmds, &mut dirty_nodes);
+            let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
+            let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
+                &mut encoder,
+                &self.device,
+                &self.pipelines,
+                &mut self.scene,
+                &mut self.damage,
+                &view,
+                &batches,
+                &batch_bounds,
+                self.size.width,
+                self.size.height,
+                context.scale_factor.max(0.1),
                 self.atlas.generation,
                 self.no_cache,
+                context,
+                &cmds,
+                &dirty_nodes,
+                &group_rects,
+                &self.text_batch.bind_group,
+                &self.quad_batch.buffer,
                 &self.canvas_textures,
                 &self.image_textures,
                 &self.svg_textures,
-                &mut self.content_blur,
+                &self.content_blur.slots,
+                self.gpu_timer.as_mut(),
             );
-            if group_batches.len() < plan.groups.len() {
-                group_batches.resize_with(plan.groups.len(), Vec::new);
+            if self.scene.width == self.size.width && self.scene.height == self.size.height {
+                self.scene_signature = None;
             }
-            for (g, group) in plan.groups.iter().enumerate() {
-                if group.is_visible() && self.content_blur.is_group_dirty(g) {
+            self.timings.damage_pct = dmg_pct;
+            self.timings.damage_rects = dmg_rects;
+            self.timings.draw_batches = batches.len() as u32;
+
+            self.scratch_quad_instances = quad_instances;
+            self.scratch_batches = batches;
+            self.scratch_batch_bounds = batch_bounds;
+        } else {
+            // 3. Sort the render list into blurred groups, when a node is
+            // blurred (`Style::blur`), and draw each group into its texture.
+            let plan = content_blur::plan(context, &cmds, self.size.width, self.size.height);
+            let mut all_items = std::mem::take(&mut self.scratch_items);
+            all_items.clear();
+            let top: &[Item] = match &plan {
+                Some(plan) => &plan.top,
+                None => {
+                    all_items.extend((0..cmds.len()).map(Item::Cmd));
+                    &all_items
+                }
+            };
+
+            // 4. Determine if multi-pass background blur is required
+            let first_vibrancy_index = top.iter().position(|item| match *item {
+                Item::Cmd(i) => has_backdrop_blur(context, &cmds[i]),
+                Item::Group(_) => false,
+            });
+
+            quad_instances.clear();
+            let mut group_batches = std::mem::take(&mut self.scratch_group_batches);
+            for b in &mut group_batches {
+                b.clear();
+            }
+            if let Some(plan) = &plan {
+                self.content_blur.prepare(
+                    &self.device,
+                    &self.pipelines.texture_bind_group_layout,
+                    &self.pipelines.texture_sampler,
+                    self.size.width,
+                    self.size.height,
+                    &plan.groups,
+                );
+                evaluate_blur_group_caches(
+                    plan,
+                    &cmds,
+                    context,
+                    self.atlas.generation,
+                    self.no_cache,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &mut self.content_blur,
+                );
+                if group_batches.len() < plan.groups.len() {
+                    group_batches.resize_with(plan.groups.len(), Vec::new);
+                }
+                for (g, group) in plan.groups.iter().enumerate() {
+                    if group.is_visible() && self.content_blur.is_group_dirty(g) {
+                        prepare_items(
+                            &group.items,
+                            group.unclip,
+                            &cmds,
+                            Some(plan),
+                            &self.content_blur,
+                            self.size.width,
+                            self.size.height,
+                            &self.text_batch.retained_ranges,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            context,
+                            &mut quad_instances,
+                            &mut group_batches[g],
+                        );
+                    }
+                }
+            }
+
+            if let Some(split_idx) = first_vibrancy_index {
+                self.retained.valid = false;
+                self.damage.invalidate();
+                let mut batches_pass1 = std::mem::take(&mut self.scratch_batches_pass1);
+                batches_pass1.clear();
+                let mut batches_pass3 = std::mem::take(&mut self.scratch_batches_pass3);
+                batches_pass3.clear();
+
+                for (items, b) in [
+                    (&top[..split_idx], &mut batches_pass1),
+                    (&top[split_idx..], &mut batches_pass3),
+                ] {
                     prepare_items(
-                        &group.items,
-                        group.unclip,
+                        items,
+                        None,
                         &cmds,
-                        Some(plan),
+                        plan.as_ref(),
                         &self.content_blur,
                         self.size.width,
                         self.size.height,
-                        &text_ranges,
+                        &self.text_batch.retained_ranges,
                         &self.canvas_textures,
                         &self.image_textures,
                         &self.svg_textures,
                         context,
                         &mut quad_instances,
-                        &mut group_batches[g],
+                        b,
                     );
                 }
-            }
-        }
 
-        if let Some(split_idx) = first_vibrancy_index {
-            let mut batches_pass1 = std::mem::take(&mut self.scratch_batches_pass1);
-            batches_pass1.clear();
-            let mut batches_pass3 = std::mem::take(&mut self.scratch_batches_pass3);
-            batches_pass3.clear();
+                prepare_debug_highlight(context, &mut quad_instances, &mut batches_pass3);
 
-            for (items, batches) in [
-                (&top[..split_idx], &mut batches_pass1),
-                (&top[split_idx..], &mut batches_pass3),
-            ] {
-                prepare_items(
-                    items,
-                    None,
-                    &cmds,
-                    plan.as_ref(),
-                    &self.content_blur,
+                self.quad_batch
+                    .ensure_capacity(&self.device, quad_instances.len());
+                self.quad_batch.upload(&self.queue, &quad_instances);
+                self.count_quads(&quad_instances);
+                self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
+
+                // Ensure offscreen scene target and blur pyramid match window size
+                let scene_resized = self.scene.resize(
+                    &self.device,
+                    &self.pipelines.texture_bind_group_layout,
+                    &self.pipelines.texture_sampler,
                     self.size.width,
                     self.size.height,
-                    &text_ranges,
+                );
+                let blur_resized = self.blur.resize(
+                    &self.device,
+                    &self.pipelines.solid_bind_group_layout,
+                    &self.pipelines.texture_sampler,
+                    self.size.width,
+                    self.size.height,
+                );
+                if scene_resized || blur_resized {
+                    self.scene_signature = None;
+                }
+                self.blur.ensure_pass0_bind_group(
+                    &self.device,
+                    &self.scene.view,
+                    scene_resized || blur_resized,
+                );
+
+                // MULTI-PASS FROSTED GLASS PIPELINE //
+                let bg_sig = batches_signature(
+                    (self.size.width as u64) << 32 | self.size.height as u64,
+                    &batches_pass1,
+                    &quad_instances,
+                    &self.text_batch.scratch_instances,
+                    self.atlas.generation,
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
-                    context,
-                    &mut quad_instances,
-                    batches,
+                    &self.content_blur.slots,
                 );
-            }
 
-            prepare_debug_highlight(context, &mut quad_instances, &mut batches_pass3);
+                if !self.no_cache && self.scene_signature == Some(bg_sig) {
+                    self.timings.backdrop_cached = true;
+                } else {
+                    // Pass 1: Render background scene into offscreen scene target
+                    {
+                        let mut scene_pass =
+                            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("Scene Background Pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &self.scene.view,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                    depth_slice: None,
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: self
+                                    .gpu_timer
+                                    .as_mut()
+                                    .map(|t| t.pass("scene pass")),
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            });
 
-            self.quad_batch
-                .ensure_capacity(&self.device, quad_instances.len());
-            self.quad_batch.upload(&self.queue, &quad_instances);
-            self.count_quads(&quad_instances);
-            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
+                        execute_draw_batches(
+                            &mut scene_pass,
+                            &batches_pass1,
+                            self.size.width,
+                            self.size.height,
+                            None,
+                            &self.pipelines,
+                            &self.pipelines.dummy_solid_bind_group,
+                            &self.text_batch.bind_group,
+                            &self.quad_batch.buffer,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            &self.content_blur.slots,
+                            self.gpu_timer.as_mut(),
+                        );
+                    }
 
-            // Ensure offscreen scene target and blur pyramid match window size
-            let scene_resized = self.scene.resize(
-                &self.device,
-                &self.pipelines.texture_bind_group_layout,
-                &self.pipelines.texture_sampler,
-                self.size.width,
-                self.size.height,
-            );
-            let blur_resized = self.blur.resize(
-                &self.device,
-                &self.pipelines.solid_bind_group_layout,
-                &self.pipelines.texture_sampler,
-                self.size.width,
-                self.size.height,
-            );
-            if scene_resized || blur_resized {
-                self.scene_signature = None;
-            }
-            self.blur.ensure_pass0_bind_group(
-                &self.device,
-                &self.scene.view,
-                scene_resized || blur_resized,
-            );
+                    // Pass 2: 5-pass Dual Kawase compute blur on background scene
+                    self.blur
+                        .execute(&mut encoder, self.size.width, self.size.height);
+                    self.scene_signature = Some(bg_sig);
+                }
 
-            // MULTI-PASS FROSTED GLASS PIPELINE //
-            let bg_sig = batches_signature(
-                (self.size.width as u64) << 32 | self.size.height as u64,
-                &batches_pass1,
-                &quad_instances,
-                &self.text_batch.scratch_instances,
-                self.atlas.generation,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
-                &self.content_blur.slots,
-            );
+                let blurred_solid_bind_group = self
+                    .blur
+                    .solid_bind_group()
+                    .unwrap_or(&self.pipelines.dummy_solid_bind_group);
 
-            if !self.no_cache && self.scene_signature == Some(bg_sig) {
-                self.timings.backdrop_cached = true;
-            } else {
-                // Pass 1: Render background scene into offscreen scene target
+                // Pass 3: Blit sharp scene, render frosted glass quads and foreground onto surface
                 {
-                    let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Scene Background Pass"),
+                    let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("Surface Foreground Pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &self.scene.view,
+                            view: &view,
                             resolve_target: None,
                             ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                load: wgpu::LoadOp::DontCare(unsafe {
+                                    wgpu::LoadOpDontCare::enabled()
+                                }),
                                 store: wgpu::StoreOp::Store,
                             },
                             depth_slice: None,
                         })],
                         depth_stencil_attachment: None,
-                        timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("scene pass")),
+                        timestamp_writes: self
+                            .gpu_timer
+                            .as_mut()
+                            .map(|t| t.pass("foreground pass")),
                         occlusion_query_set: None,
                         multiview_mask: None,
                     });
 
+                    // Blit unblurred background scene onto surface
+                    surface_pass.set_scissor_rect(
+                        0,
+                        0,
+                        self.size.width.max(1),
+                        self.size.height.max(1),
+                    );
+                    surface_pass.set_pipeline(&self.pipelines.blit);
+                    surface_pass.set_bind_group(0, &self.scene.blit_bind_group, &[]);
+                    surface_pass.draw(0..3, 0..1);
+                    if let Some(timer) = self.gpu_timer.as_mut() {
+                        timer.mark(&mut surface_pass, "scene blit");
+                    }
+
                     execute_draw_batches(
-                        &mut scene_pass,
-                        &batches_pass1,
+                        &mut surface_pass,
+                        &batches_pass3,
                         self.size.width,
                         self.size.height,
+                        None,
                         &self.pipelines,
-                        &self.pipelines.dummy_solid_bind_group,
+                        blurred_solid_bind_group,
                         &self.text_batch.bind_group,
                         &self.quad_batch.buffer,
                         &self.canvas_textures,
@@ -576,155 +827,89 @@ impl Renderer {
                     );
                 }
 
-                // Pass 2: 5-pass Dual Kawase compute blur on background scene
-                self.blur
-                    .execute(&mut encoder, self.size.width, self.size.height);
-                self.scene_signature = Some(bg_sig);
-            }
+                self.scratch_quad_instances = quad_instances;
+                self.scratch_items = all_items;
+                self.scratch_group_batches = group_batches;
+                self.scratch_batches_pass1 = batches_pass1;
+                self.scratch_batches_pass3 = batches_pass3;
+                self.scratch_batches = batches;
+                self.scratch_batch_bounds = batch_bounds;
+            } else {
+                // SINGLE-PASS FAST PATH FOR NON-BLURRED SCENES //
+                batches.clear();
 
-            let blurred_solid_bind_group = self
-                .blur
-                .solid_bind_group()
-                .unwrap_or(&self.pipelines.dummy_solid_bind_group);
-
-            // Pass 3: Blit sharp scene, render frosted glass quads and foreground onto surface
-            {
-                let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Surface Foreground Pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("foreground pass")),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-
-                // Blit unblurred background scene onto surface
-                let screen_w = self.size.width as f32;
-                let screen_h = self.size.height as f32;
-                let blit_immediate = ImmediateData {
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    pos: [0.0, 0.0],
-                    screen_size: [screen_w, screen_h],
-                    quad_size: [screen_w, screen_h],
-                    alpha: 1.0,
-                    premultiplied: 0.0,
-                    border_radii: [0.0; 4],
-                    border_color: [0.0; 4],
-                    shadow_color: [0.0; 4],
-                    border_widths: [0.0; 4],
-                    shadow_offset: [0.0; 2],
-                    shadow_blur: 0.0,
-                    shadow_spread: 0.0,
-                    shadow_inset: 0.0,
-                    vibrancy: 0.0,
-                    vibrancy_darkness: 0.0,
-                    passes: 0.0,
-                    image_rect: [0.0; 4],
-                    transform: [1.0, 0.0, 0.0, 1.0],
-                    translate: [0.0; 2],
-                    _pad1: [0.0; 2],
-                    clip_rect: [0.0; 4],
-                    clip_radii: [0.0; 4],
-                };
-                surface_pass.set_scissor_rect(
-                    0,
-                    0,
-                    self.size.width.max(1),
-                    self.size.height.max(1),
+                prepare_items_retained(
+                    top,
+                    None,
+                    &cmds,
+                    plan.as_ref(),
+                    &self.content_blur,
+                    self.size.width,
+                    self.size.height,
+                    &self.text_batch.retained_ranges,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    context,
+                    &mut quad_instances,
+                    &mut batches,
+                    (!self.no_cache).then_some(&mut self.retained),
                 );
-                surface_pass.set_pipeline(&self.pipelines.texture);
-                surface_pass.set_bind_group(0, &self.scene.blit_bind_group, &[]);
-                surface_pass.set_immediates(0, bytemuck::bytes_of(&blit_immediate));
-                surface_pass.draw(0..6, 0..1);
-                if let Some(timer) = self.gpu_timer.as_mut() {
-                    timer.mark(&mut surface_pass, "scene blit");
+
+                prepare_debug_highlight(context, &mut quad_instances, &mut batches);
+
+                self.quad_batch
+                    .ensure_capacity(&self.device, quad_instances.len());
+                self.quad_batch.upload(&self.queue, &quad_instances);
+                self.count_quads(&quad_instances);
+                self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
+
+                let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
+                if !self.no_cache {
+                    self.retained.finish_build(
+                        context,
+                        plan,
+                        self.size.width,
+                        self.size.height,
+                        self.resource_topology_rev,
+                    );
+                } else {
+                    self.retained.valid = false;
                 }
-
-                execute_draw_batches(
-                    &mut surface_pass,
-                    &batches_pass3,
-                    self.size.width,
-                    self.size.height,
-                    &self.pipelines,
-                    blurred_solid_bind_group,
-                    &self.text_batch.bind_group,
-                    &self.quad_batch.buffer,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
-                    &self.content_blur.slots,
-                    self.gpu_timer.as_mut(),
-                );
-            }
-
-            self.scratch_quad_instances = quad_instances;
-            self.scratch_items = all_items;
-            self.scratch_group_batches = group_batches;
-            self.scratch_batches_pass1 = batches_pass1;
-            self.scratch_batches_pass3 = batches_pass3;
-        } else {
-            // SINGLE-PASS FAST PATH FOR NON-BLURRED SCENES //
-            let mut batches = std::mem::take(&mut self.scratch_batches);
-            batches.clear();
-
-            prepare_items(
-                top,
-                None,
-                &cmds,
-                plan.as_ref(),
-                &self.content_blur,
-                self.size.width,
-                self.size.height,
-                &text_ranges,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
-                context,
-                &mut quad_instances,
-                &mut batches,
-            );
-
-            prepare_debug_highlight(context, &mut quad_instances, &mut batches);
-
-            self.quad_batch
-                .ensure_capacity(&self.device, quad_instances.len());
-            self.quad_batch.upload(&self.queue, &quad_instances);
-            self.count_quads(&quad_instances);
-            self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
-
-            {
-                let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Surface Pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("surface pass")),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-
-                execute_draw_batches(
-                    &mut surface_pass,
+                compute_batch_bounds(
                     &batches,
+                    &quad_instances,
+                    &self.text_batch.scratch_instances,
                     self.size.width,
                     self.size.height,
+                    &mut batch_bounds,
+                );
+                let mut dirty_nodes = dirty_res_nodes;
+                collect_dirty_damage_nodes(
+                    context,
+                    &self.retained,
+                    &text_out,
+                    &cmds,
+                    &mut dirty_nodes,
+                );
+                let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
+                    &mut encoder,
+                    &self.device,
                     &self.pipelines,
-                    &self.pipelines.dummy_solid_bind_group,
+                    &mut self.scene,
+                    &mut self.damage,
+                    &view,
+                    &batches,
+                    &batch_bounds,
+                    self.size.width,
+                    self.size.height,
+                    context.scale_factor.max(0.1),
+                    self.atlas.generation,
+                    self.no_cache,
+                    context,
+                    &cmds,
+                    &dirty_nodes,
+                    &group_rects,
                     &self.text_batch.bind_group,
                     &self.quad_batch.buffer,
                     &self.canvas_textures,
@@ -733,12 +918,17 @@ impl Renderer {
                     &self.content_blur.slots,
                     self.gpu_timer.as_mut(),
                 );
-            }
+                self.scene_signature = None;
+                self.timings.damage_pct = dmg_pct;
+                self.timings.damage_rects = dmg_rects;
+                self.timings.draw_batches = batches.len() as u32;
 
-            self.scratch_quad_instances = quad_instances;
-            self.scratch_items = all_items;
-            self.scratch_group_batches = group_batches;
-            self.scratch_batches = batches;
+                self.scratch_quad_instances = quad_instances;
+                self.scratch_items = all_items;
+                self.scratch_group_batches = group_batches;
+                self.scratch_batches = batches;
+                self.scratch_batch_bounds = batch_bounds;
+            }
         }
 
         self.timings.encode = t_encode.elapsed();
@@ -762,6 +952,50 @@ impl Renderer {
         self.timings.submit = t_submit.elapsed();
 
         focused_caret
+    }
+
+    fn update_all_textures_tracking(
+        &mut self,
+        context: &crate::Context,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> std::collections::HashSet<crate::Node> {
+        let mut dirty = std::collections::HashSet::new();
+        let prev_canvas: HashMap<crate::Node, u64> = self
+            .canvas_textures
+            .iter()
+            .map(|(&n, r)| (n, r.revision))
+            .collect();
+        let prev_image: HashMap<crate::Node, u64> = self
+            .image_textures
+            .iter()
+            .map(|(&n, r)| (n, r.image_id))
+            .collect();
+        let prev_svg: HashMap<crate::Node, (u64, u32, u32, u64)> = self
+            .svg_textures
+            .iter()
+            .map(|(&n, r)| (n, (r.svg_id, r.width, r.height, r.revision())))
+            .collect();
+
+        self.update_canvas_textures(context, encoder);
+        self.update_image_textures(context);
+        self.update_svg_textures(context);
+
+        for (&n, r) in &self.canvas_textures {
+            if prev_canvas.get(&n) != Some(&r.revision) {
+                dirty.insert(n);
+            }
+        }
+        for (&n, r) in &self.image_textures {
+            if prev_image.get(&n) != Some(&r.image_id) {
+                dirty.insert(n);
+            }
+        }
+        for (&n, r) in &self.svg_textures {
+            if prev_svg.get(&n) != Some(&(r.svg_id, r.width, r.height, r.revision())) {
+                dirty.insert(n);
+            }
+        }
+        dirty
     }
 
     fn update_canvas_textures(
@@ -920,10 +1154,11 @@ impl Renderer {
         if let Some(existing) = self.svg_textures.get_mut(&node)
             && existing.width == width
             && existing.height == height
+            && Arc::strong_count(&existing.shared) == 1
         {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &existing.texture,
+                    texture: &existing.shared.texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -940,9 +1175,22 @@ impl Renderer {
                     depth_or_array_layers: 1,
                 },
             );
+            let old_key = (
+                existing.svg_id,
+                existing.width,
+                existing.height,
+                existing.fit,
+            );
+            self.svg_raster_cache.remove(&old_key);
+            if let Some(shared) = Arc::get_mut(&mut existing.shared) {
+                shared.revision = revision;
+            }
             existing.svg_id = svg_id;
             existing.fit = fit;
-            existing.revision = revision;
+            if !self.no_cache {
+                self.svg_raster_cache
+                    .insert((svg_id, width, height, fit), Arc::clone(&existing.shared));
+            }
             return;
         }
 
@@ -998,31 +1246,37 @@ impl Renderer {
             ],
         });
 
-        if let Some(old) = self.svg_textures.insert(
+        let shared = Arc::new(SvgSharedTexture {
+            texture,
+            _view: view,
+            bind_group,
+            revision,
+        });
+        if !self.no_cache {
+            self.svg_raster_cache
+                .insert((svg_id, width, height, fit), Arc::clone(&shared));
+        }
+        self.svg_textures.insert(
             node,
             SvgGpuResource {
-                texture,
-                _view: view,
-                bind_group,
+                shared,
                 svg_id,
                 width,
                 height,
                 fit,
-                revision,
             },
-        ) {
-            old.texture.destroy();
-        }
+        );
     }
 
     fn update_svg_textures(&mut self, context: &crate::Context) {
-        self.svg_textures.retain(|node, res| {
-            let keep = context.svgs.borrow().contains_key(node);
-            if !keep {
-                res.texture.destroy();
-            }
-            keep
-        });
+        self.svg_textures
+            .retain(|node, _| context.svgs.borrow().contains_key(node));
+        if self.no_cache {
+            self.svg_raster_cache.clear();
+        } else {
+            self.svg_raster_cache
+                .retain(|_, shared| Arc::strong_count(shared) > 1);
+        }
         self.svg_generations
             .retain(|node, _| context.svgs.borrow().contains_key(node));
         self.svg_requested_sizes
@@ -1053,18 +1307,40 @@ impl Renderer {
 
                 match self.svg_textures.get(node) {
                     None => {
-                        self.timings.svgs_sync += 1;
-                        if let Some(pixmap) = svg_data.render_to_pixmap(target_w, target_h, *fit) {
-                            self.upload_svg_texture(
+                        if !self.no_cache
+                            && let Some(shared) = self
+                                .svg_raster_cache
+                                .get(&(svg_data.id, target_w, target_h, *fit))
+                                .cloned()
+                        {
+                            self.svg_textures.insert(
                                 *node,
-                                svg_data.id,
-                                target_w,
-                                target_h,
-                                *fit,
-                                pixmap,
+                                SvgGpuResource {
+                                    shared,
+                                    svg_id: svg_data.id,
+                                    width: target_w,
+                                    height: target_h,
+                                    fit: *fit,
+                                },
                             );
                             self.svg_requested_sizes
                                 .insert(*node, (svg_data.id, target_w, target_h, *fit));
+                        } else {
+                            self.timings.svgs_sync += 1;
+                            if let Some(pixmap) =
+                                svg_data.render_to_pixmap(target_w, target_h, *fit)
+                            {
+                                self.upload_svg_texture(
+                                    *node,
+                                    svg_data.id,
+                                    target_w,
+                                    target_h,
+                                    *fit,
+                                    pixmap,
+                                );
+                                self.svg_requested_sizes
+                                    .insert(*node, (svg_data.id, target_w, target_h, *fit));
+                            }
                         }
                     }
                     Some(res) => {
@@ -1074,6 +1350,26 @@ impl Renderer {
                             || res.height != target_h;
 
                         if needs_update {
+                            if !self.no_cache
+                                && let Some(shared) = self
+                                    .svg_raster_cache
+                                    .get(&(svg_data.id, target_w, target_h, *fit))
+                                    .cloned()
+                            {
+                                self.svg_textures.insert(
+                                    *node,
+                                    SvgGpuResource {
+                                        shared,
+                                        svg_id: svg_data.id,
+                                        width: target_w,
+                                        height: target_h,
+                                        fit: *fit,
+                                    },
+                                );
+                                self.svg_requested_sizes
+                                    .insert(*node, (svg_data.id, target_w, target_h, *fit));
+                                continue;
+                            }
                             let requested = self.svg_requested_sizes.get(node).copied();
                             if requested != Some((svg_data.id, target_w, target_h, *fit)) {
                                 self.next_svg_gen += 1;
@@ -1924,27 +2220,54 @@ fn prepare_commands<'a, I>(
                 let glyph_end = range.glyphs.end as u32;
                 let count = glyph_end.saturating_sub(glyph_start);
                 if count > 0 {
-                    if let Some(DrawBatch::TextGlyphs {
-                        start: prev_start,
-                        count: prev_count,
-                        clip: prev_clip,
-                    }) = draw_batches.last_mut()
-                    {
-                        if *prev_clip == text_clip && *prev_start + *prev_count == glyph_start {
-                            *prev_count += count;
+                    let effective_clip = match (text_clip, range.glyph_bounds) {
+                        (Some(clip), Some([gx0, gy0, gx1, gy1])) => {
+                            if gx1 <= clip.x
+                                || gy1 <= clip.y
+                                || gx0 >= clip.x + clip.w
+                                || gy0 >= clip.y + clip.h
+                            {
+                                None
+                            } else if gx0 >= clip.x.floor()
+                                && gy0 >= clip.y.floor()
+                                && gx1 <= (clip.x + clip.w).ceil()
+                                && gy1 <= (clip.y + clip.h).ceil()
+                                && gx0 >= 0.0
+                                && gy0 >= 0.0
+                                && gx1 <= screen_w_f32
+                                && gy1 <= screen_h_f32
+                            {
+                                Some(None)
+                            } else {
+                                Some(Some(clip))
+                            }
+                        }
+                        _ => Some(text_clip),
+                    };
+                    if let Some(batch_clip) = effective_clip {
+                        if let Some(DrawBatch::TextGlyphs {
+                            start: prev_start,
+                            count: prev_count,
+                            clip: prev_clip,
+                        }) = draw_batches.last_mut()
+                        {
+                            if *prev_clip == batch_clip && *prev_start + *prev_count == glyph_start
+                            {
+                                *prev_count += count;
+                            } else {
+                                draw_batches.push(DrawBatch::TextGlyphs {
+                                    start: glyph_start,
+                                    count,
+                                    clip: batch_clip,
+                                });
+                            }
                         } else {
                             draw_batches.push(DrawBatch::TextGlyphs {
                                 start: glyph_start,
                                 count,
-                                clip: text_clip,
+                                clip: batch_clip,
                             });
                         }
-                    } else {
-                        draw_batches.push(DrawBatch::TextGlyphs {
-                            start: glyph_start,
-                            count,
-                            clip: text_clip,
-                        });
                     }
                 }
 
@@ -2554,7 +2877,7 @@ fn batches_signature(
                 clip,
             } => {
                 4u8.hash(&mut h);
-                svg_textures.get(node).map(|r| r.revision).hash(&mut h);
+                svg_textures.get(node).map(|r| r.revision()).hash(&mut h);
                 hash_clip(&mut h, clip);
                 h.write(bytemuck::bytes_of(immediate));
             }
@@ -2592,6 +2915,53 @@ fn prepare_items(
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) {
+    // Prepares `items` into `quad_instances` and `draw_batches`, optionally
+    // recording per-node quad/texture slots for Tier 2 incremental patching.
+    prepare_items_retained(
+        items,
+        unclip,
+        cmds,
+        plan,
+        content_blur,
+        screen_width,
+        screen_height,
+        text_ranges,
+        canvas_textures,
+        image_textures,
+        svg_textures,
+        context,
+        quad_instances,
+        draw_batches,
+        None,
+    );
+}
+
+fn prepare_items_retained(
+    items: &[Item],
+    unclip: Option<crate::Node>,
+    cmds: &[crate::render::RenderCommand<'_>],
+    plan: Option<&BlurPlan>,
+    content_blur: &ContentBlur,
+    screen_width: u32,
+    screen_height: u32,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    context: &crate::Context,
+    quad_instances: &mut Vec<QuadInstance>,
+    draw_batches: &mut Vec<DrawBatch>,
+    mut retained: Option<&mut RetainedScene>,
+) {
+    if let Some(ret) = retained.as_deref_mut() {
+        ret.quad_slots.clear();
+        ret.tex_slots.clear();
+        ret.node_opacity.clear();
+        ret.node_clip_text.clear();
+        ret.blur_roots.clear();
+        ret.blurred_members.clear();
+    }
+
     let mut k = 0;
     while k < items.len() {
         let start = k;
@@ -2599,23 +2969,74 @@ fn prepare_items(
             k += 1;
         }
         if k > start {
-            let run = items[start..k].iter().filter_map(|item| match *item {
-                Item::Cmd(i) => Some((i, cmds[i].clone())),
-                Item::Group(_) => None,
-            });
-            prepare_commands(
-                run,
-                unclip,
-                screen_width,
-                screen_height,
-                text_ranges,
-                canvas_textures,
-                image_textures,
-                svg_textures,
-                context,
-                quad_instances,
-                draw_batches,
-            );
+            if let Some(ret) = retained.as_deref_mut() {
+                for item in &items[start..k] {
+                    let Item::Cmd(i) = *item else { continue };
+                    let cmd = cmds[i].clone();
+                    let node = cmd.node();
+                    let eff_alpha = compute_effective_opacity(context, node);
+                    ret.node_opacity.insert(node, eff_alpha);
+                    let is_clip_text = context
+                        .effects
+                        .get(&node)
+                        .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text);
+                    ret.node_clip_text.insert(node, is_clip_text);
+
+                    let q_start = quad_instances.len();
+                    let b_start = draw_batches.len();
+                    prepare_commands(
+                        std::iter::once((i, cmd)),
+                        unclip,
+                        screen_width,
+                        screen_height,
+                        text_ranges,
+                        canvas_textures,
+                        image_textures,
+                        svg_textures,
+                        context,
+                        quad_instances,
+                        draw_batches,
+                    );
+                    let q_end = quad_instances.len();
+                    let b_end = draw_batches.len();
+                    if cmds[i].kind() == RenderCommandKind::DrawQuad {
+                        if q_end > q_start {
+                            ret.quad_slots
+                                .insert(node, (i, q_start, q_end - q_start, b_start));
+                        } else if b_end > b_start
+                            && matches!(
+                                draw_batches[b_start],
+                                DrawBatch::CanvasTexture { .. }
+                                    | DrawBatch::ImageTexture { .. }
+                                    | DrawBatch::SvgTexture { .. }
+                            )
+                        {
+                            ret.tex_slots.insert(node, (i, b_start));
+                        } else {
+                            // Empty DrawQuad (e.g. transparent container): still track it.
+                            ret.quad_slots.insert(node, (i, q_start, 0, b_start));
+                        }
+                    }
+                }
+            } else {
+                let run = items[start..k].iter().filter_map(|item| match *item {
+                    Item::Cmd(i) => Some((i, cmds[i].clone())),
+                    Item::Group(_) => None,
+                });
+                prepare_commands(
+                    run,
+                    unclip,
+                    screen_width,
+                    screen_height,
+                    text_ranges,
+                    canvas_textures,
+                    image_textures,
+                    svg_textures,
+                    context,
+                    quad_instances,
+                    draw_batches,
+                );
+            }
         }
         if let Some(Item::Group(g)) = items.get(k).copied() {
             if let Some(group) = plan.map(|p| &p.groups[g])
@@ -2636,6 +3057,217 @@ fn prepare_items(
             k += 1;
         }
     }
+}
+
+impl RetainedScene {
+    fn finish_build(
+        &mut self,
+        context: &crate::Context,
+        plan: Option<BlurPlan>,
+        width: u32,
+        height: u32,
+        resource_topology_rev: u64,
+    ) {
+        self.valid = true;
+        self.render_list_gen = context.layout.render_list_generation;
+        self.width = width;
+        self.height = height;
+        self.scale_factor = context.scale_factor.max(0.1);
+        self.focused_node = context.focused_node();
+        self.highlight_node = context.highlight_node;
+        self.morph_suppressed_count = context.morph_suppressed_nodes.len();
+        self.has_backdrop_blur = false;
+        self.resource_topology_rev = resource_topology_rev;
+        if let Some(ref p) = plan {
+            for g in &p.groups {
+                self.blur_roots.insert(g.root);
+                for item in &g.items {
+                    if let Item::Cmd(ci) = *item
+                        && let Some(cmd) = context.render_command(ci)
+                    {
+                        self.blurred_members.insert(cmd.node());
+                    }
+                }
+            }
+        }
+        self.blur_plan = plan;
+    }
+}
+
+fn collect_descendants(context: &crate::Context, root: crate::Node, out: &mut Vec<crate::Node>) {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        out.push(n);
+        let mut child = n.first_child(context);
+        while let Some(c) = child {
+            stack.push(c);
+            child = c.next_sibling(context);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_retain_and_patch_scene(
+    retained: &mut RetainedScene,
+    context: &crate::Context,
+    cmds: &[crate::render::RenderCommand<'_>],
+    text_out: &self::text_batch::TextPrepareOutput,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    screen_w: u32,
+    screen_h: u32,
+    resource_topology_rev: u64,
+    no_cache: bool,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    quad_instances: &mut [QuadInstance],
+    batches: &mut [DrawBatch],
+    _batch_bounds: &mut [[f32; 4]],
+    quad_batch: &QuadBatch,
+    queue: &wgpu::Queue,
+) -> Option<RetainPatchResult> {
+    let scale = context.scale_factor.max(0.1);
+    if no_cache
+        || !retained.valid
+        || retained.render_list_gen != context.layout.render_list_generation
+        || retained.width != screen_w
+        || retained.height != screen_h
+        || (retained.scale_factor - scale).abs() > 1e-6
+        || retained.focused_node != context.focused_node()
+        || retained.highlight_node != context.highlight_node
+        || retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
+        || retained.has_backdrop_blur
+        || retained.resource_topology_rev != resource_topology_rev
+        || text_out.decorations_changed
+        || text_out.full_rebuild
+    {
+        return None;
+    }
+
+    // If any node in dirty_effects has blur or backdrop_blur (vibrancy), fall back to full rebuild.
+    for &n in &context.dirty_effects {
+        let eff = context.effects.get(&n);
+        let has_blur = eff.is_some_and(|e| e.blur > 0.0);
+        let has_vibrancy = eff.is_some_and(|e| {
+            e.filters.iter().any(|f| {
+                let Filter::Blur { vibrancy, .. } = *f;
+                vibrancy > 0.0
+            })
+        });
+        if has_blur || has_vibrancy || retained.blur_roots.contains(&n) {
+            return None;
+        }
+    }
+
+    // Expand dirty_effects to descendants if opacity or BackgroundClip::Text changed.
+    let mut affected: std::collections::HashSet<crate::Node> =
+        std::collections::HashSet::with_capacity(context.dirty_effects.len());
+    let mut desc = Vec::new();
+    for &n in &context.dirty_effects {
+        affected.insert(n);
+        let op_changed = retained
+            .node_opacity
+            .get(&n)
+            .is_some_and(|&old| (old - compute_effective_opacity(context, n)).abs() > 1e-6);
+        let clip_text_changed = retained.node_clip_text.get(&n).is_some_and(|&old| {
+            old != context
+                .effects
+                .get(&n)
+                .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text)
+        });
+        if op_changed || clip_text_changed {
+            desc.clear();
+            collect_descendants(context, n, &mut desc);
+            affected.extend(desc.iter().copied());
+        }
+    }
+
+    // If any affected node or dirty text command is inside a ContentBlur group, fall back.
+    if affected
+        .iter()
+        .any(|n| retained.blurred_members.contains(n))
+        || text_out.dirty_cmds.iter().any(|&ci| {
+            cmds.get(ci)
+                .is_some_and(|c| retained.blurred_members.contains(&c.node()))
+        })
+    {
+        return None;
+    }
+
+    let mut patch_quads = Vec::new();
+    let mut patch_batches = Vec::new();
+    let mut dirty_quad_ranges: Vec<(usize, usize)> = Vec::new();
+
+    for &node in &affected {
+        if let Some(&(cmd_idx, q_start, q_count, _b_idx)) = retained.quad_slots.get(&node) {
+            let cmd = cmds.get(cmd_idx)?;
+            patch_quads.clear();
+            patch_batches.clear();
+            prepare_commands(
+                std::iter::once((cmd_idx, cmd.clone())),
+                None,
+                screen_w,
+                screen_h,
+                text_ranges,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                context,
+                &mut patch_quads,
+                &mut patch_batches,
+            );
+            if patch_quads.len() != q_count {
+                return None;
+            }
+            if q_count > 0 {
+                quad_instances[q_start..q_start + q_count].copy_from_slice(&patch_quads);
+                dirty_quad_ranges.push((q_start, q_count));
+            }
+            retained
+                .node_opacity
+                .insert(node, compute_effective_opacity(context, node));
+            retained.node_clip_text.insert(
+                node,
+                context
+                    .effects
+                    .get(&node)
+                    .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text),
+            );
+        } else if let Some(&(cmd_idx, b_idx)) = retained.tex_slots.get(&node) {
+            let cmd = cmds.get(cmd_idx)?;
+            patch_quads.clear();
+            patch_batches.clear();
+            prepare_commands(
+                std::iter::once((cmd_idx, cmd.clone())),
+                None,
+                screen_w,
+                screen_h,
+                text_ranges,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                context,
+                &mut patch_quads,
+                &mut patch_batches,
+            );
+            if patch_batches.len() != 1 || !patch_quads.is_empty() {
+                return None;
+            }
+            batches[b_idx] = patch_batches.pop().unwrap();
+            retained
+                .node_opacity
+                .insert(node, compute_effective_opacity(context, node));
+        }
+    }
+
+    for (start, count) in dirty_quad_ranges {
+        quad_batch.upload_range(queue, start, &quad_instances[start..start + count]);
+    }
+
+    let blur_cached = retained.blur_plan.as_ref().map_or(0, |p| {
+        p.groups.iter().filter(|g| g.is_visible()).count() as u32
+    });
+    Some(RetainPatchResult { blur_cached })
 }
 
 impl Renderer {
@@ -2997,7 +3629,7 @@ fn group_local_signature(
                                 .hash(&mut h);
                         } else if let Some(r) = svg_textures.get(&node) {
                             3u8.hash(&mut h);
-                            r.revision.hash(&mut h);
+                            r.revision().hash(&mut h);
                         } else {
                             0u8.hash(&mut h);
                         }
@@ -3112,13 +3744,19 @@ fn encode_blur_groups(
         }
 
         {
+            let needs_full_clear = content_blur.take_scratch_needs_clear();
+            let [bx, by, bw, bh] = group.bounds;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Content Blur Group Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: content_blur.scratch_view(),
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: if needs_full_clear {
+                            wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
@@ -3128,6 +3766,11 @@ fn encode_blur_groups(
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
+            if !needs_full_clear {
+                pass.set_scissor_rect(bx, by, bw, bh);
+                pass.set_pipeline(&pipelines.clear_rect);
+                pass.draw(0..3, 0..1);
+            }
             // No frosted glass inside a blurred group: there is no backdrop
             // to blur there.
             execute_draw_batches(
@@ -3135,6 +3778,7 @@ fn encode_blur_groups(
                 &group_batches[g],
                 screen_width,
                 screen_height,
+                Some((bx, by, bw, bh)),
                 pipelines,
                 &pipelines.dummy_solid_bind_group,
                 text_bind_group,
@@ -3226,11 +3870,69 @@ impl Renderer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActivePipeline {
+    Solid,
+    Text,
+    Texture,
+}
+
+#[inline]
+fn intersect_scissor(
+    a: (u32, u32, u32, u32),
+    b: (u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = (a.0 + a.2).min(b.0 + b.2);
+    let y1 = (a.1 + a.3).min(b.1 + b.3);
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    (w > 0 && h > 0).then_some((x0, y0, w, h))
+}
+
 fn execute_draw_batches<'a>(
     render_pass: &mut wgpu::RenderPass<'a>,
     batches: &[DrawBatch],
     screen_width: u32,
     screen_height: u32,
+    damage_scissor: Option<(u32, u32, u32, u32)>,
+    pipelines: &'a Pipelines,
+    solid_bind_group: &'a wgpu::BindGroup,
+    text_bind_group: &'a wgpu::BindGroup,
+    quad_buffer: &'a wgpu::Buffer,
+    canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    blur_slots: &'a [content_blur::Slot],
+    timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
+) {
+    execute_draw_batches_inner(
+        render_pass,
+        batches,
+        None,
+        screen_width,
+        screen_height,
+        damage_scissor,
+        pipelines,
+        solid_bind_group,
+        text_bind_group,
+        quad_buffer,
+        canvas_textures,
+        image_textures,
+        svg_textures,
+        blur_slots,
+        timer,
+    );
+}
+
+fn execute_draw_batches_inner<'a>(
+    render_pass: &mut wgpu::RenderPass<'a>,
+    batches: &[DrawBatch],
+    cull_bounds: Option<&[[f32; 4]]>,
+    screen_width: u32,
+    screen_height: u32,
+    damage_scissor: Option<(u32, u32, u32, u32)>,
     pipelines: &'a Pipelines,
     solid_bind_group: &'a wgpu::BindGroup,
     text_bind_group: &'a wgpu::BindGroup,
@@ -3241,16 +3943,29 @@ fn execute_draw_batches<'a>(
     blur_slots: &'a [content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
-    let default_rect = (0, 0, screen_width.max(1), screen_height.max(1));
+    let default_rect = damage_scissor.unwrap_or((0, 0, screen_width.max(1), screen_height.max(1)));
+    let damage_rect = DamageRect {
+        x: default_rect.0,
+        y: default_rect.1,
+        w: default_rect.2,
+        h: default_rect.3,
+    };
     render_pass.set_scissor_rect(
         default_rect.0,
         default_rect.1,
         default_rect.2,
         default_rect.3,
     );
-    let mut current_scissor_is_default = true;
+    let mut current_scissor = default_rect;
+    let mut active_pipeline: Option<ActivePipeline> = None;
 
-    for batch in batches {
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        if let Some(bounds) = cull_bounds
+            && let Some(&b) = bounds.get(batch_idx)
+            && !damage_rect.intersects_f32(b)
+        {
+            continue;
+        }
         let kind = match batch {
             DrawBatch::SolidQuads { .. } => "quads",
             DrawBatch::TextGlyphs { .. } => "text",
@@ -3259,159 +3974,106 @@ fn execute_draw_batches<'a>(
             DrawBatch::SvgTexture { .. } => "svg",
             DrawBatch::BlurredGroup { .. } => "blurred group",
         };
+        let batch_clip = match batch {
+            DrawBatch::SolidQuads { .. } => None,
+            DrawBatch::TextGlyphs { clip, .. }
+            | DrawBatch::CanvasTexture { clip, .. }
+            | DrawBatch::ImageTexture { clip, .. }
+            | DrawBatch::SvgTexture { clip, .. }
+            | DrawBatch::BlurredGroup { clip, .. } => *clip,
+        };
+        let target_scissor = if let Some(c) = batch_clip {
+            let Some(clipped) = compute_scissor_rect(c, screen_width, screen_height) else {
+                continue;
+            };
+            let Some(intersected) = intersect_scissor(clipped, default_rect) else {
+                continue;
+            };
+            intersected
+        } else {
+            default_rect
+        };
+        if target_scissor != current_scissor {
+            render_pass.set_scissor_rect(
+                target_scissor.0,
+                target_scissor.1,
+                target_scissor.2,
+                target_scissor.3,
+            );
+            current_scissor = target_scissor;
+        }
+
         match batch {
             DrawBatch::SolidQuads { start, count } => {
-                if !current_scissor_is_default {
-                    render_pass.set_scissor_rect(
-                        default_rect.0,
-                        default_rect.1,
-                        default_rect.2,
-                        default_rect.3,
-                    );
-                    current_scissor_is_default = true;
+                if active_pipeline != Some(ActivePipeline::Solid) {
+                    render_pass.set_pipeline(&pipelines.solid);
+                    render_pass.set_bind_group(0, solid_bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, quad_buffer.slice(..));
+                    let push_constants = SolidPushConstants {
+                        screen_size: [screen_width as f32, screen_height as f32],
+                    };
+                    render_pass.set_immediates(0, bytemuck::bytes_of(&push_constants));
+                    active_pipeline = Some(ActivePipeline::Solid);
                 }
-                render_pass.set_pipeline(&pipelines.solid);
-                render_pass.set_bind_group(0, solid_bind_group, &[]);
-                render_pass.set_vertex_buffer(0, quad_buffer.slice(..));
-                let push_constants = SolidPushConstants {
-                    screen_size: [screen_width as f32, screen_height as f32],
-                };
-                render_pass.set_immediates(0, bytemuck::bytes_of(&push_constants));
                 render_pass.draw(0..6, *start..(*start + *count));
             }
-            DrawBatch::TextGlyphs { start, count, clip } => {
-                if let Some(c) = clip {
-                    if let Some((nx, ny, nw, nh)) =
-                        compute_scissor_rect(*c, screen_width, screen_height)
-                    {
-                        render_pass.set_scissor_rect(nx, ny, nw, nh);
-                        current_scissor_is_default = false;
-                    } else {
-                        continue;
-                    }
-                } else if !current_scissor_is_default {
-                    render_pass.set_scissor_rect(
-                        default_rect.0,
-                        default_rect.1,
-                        default_rect.2,
-                        default_rect.3,
-                    );
-                    current_scissor_is_default = true;
+            DrawBatch::TextGlyphs { start, count, .. } => {
+                if active_pipeline != Some(ActivePipeline::Text) {
+                    render_pass.set_pipeline(&pipelines.text);
+                    render_pass.set_bind_group(0, text_bind_group, &[]);
+                    let screen_size = [screen_width as f32, screen_height as f32];
+                    render_pass.set_immediates(0, bytemuck::bytes_of(&screen_size));
+                    active_pipeline = Some(ActivePipeline::Text);
                 }
-                render_pass.set_pipeline(&pipelines.text);
-                render_pass.set_bind_group(0, text_bind_group, &[]);
-                let screen_size = [screen_width as f32, screen_height as f32];
-                render_pass.set_immediates(0, bytemuck::bytes_of(&screen_size));
                 render_pass.draw(0..6, *start..(*start + *count));
             }
             DrawBatch::CanvasTexture {
-                node,
-                immediate,
-                clip,
+                node, immediate, ..
             } => {
-                if let Some(c) = clip {
-                    if let Some((nx, ny, nw, nh)) =
-                        compute_scissor_rect(*c, screen_width, screen_height)
-                    {
-                        render_pass.set_scissor_rect(nx, ny, nw, nh);
-                        current_scissor_is_default = false;
-                    }
-                } else if !current_scissor_is_default {
-                    render_pass.set_scissor_rect(
-                        default_rect.0,
-                        default_rect.1,
-                        default_rect.2,
-                        default_rect.3,
-                    );
-                    current_scissor_is_default = true;
-                }
                 if let Some(canvas_res) = canvas_textures.get(node) {
-                    render_pass.set_pipeline(&pipelines.texture);
+                    if active_pipeline != Some(ActivePipeline::Texture) {
+                        render_pass.set_pipeline(&pipelines.texture);
+                        active_pipeline = Some(ActivePipeline::Texture);
+                    }
                     render_pass.set_bind_group(0, &canvas_res.bind_group, &[]);
                     render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
                     render_pass.draw(0..6, 0..1);
                 }
             }
             DrawBatch::ImageTexture {
-                node,
-                immediate,
-                clip,
+                node, immediate, ..
             } => {
-                if let Some(c) = clip {
-                    if let Some((nx, ny, nw, nh)) =
-                        compute_scissor_rect(*c, screen_width, screen_height)
-                    {
-                        render_pass.set_scissor_rect(nx, ny, nw, nh);
-                        current_scissor_is_default = false;
-                    }
-                } else if !current_scissor_is_default {
-                    render_pass.set_scissor_rect(
-                        default_rect.0,
-                        default_rect.1,
-                        default_rect.2,
-                        default_rect.3,
-                    );
-                    current_scissor_is_default = true;
-                }
                 if let Some(image_res) = image_textures.get(node) {
-                    render_pass.set_pipeline(&pipelines.texture);
+                    if active_pipeline != Some(ActivePipeline::Texture) {
+                        render_pass.set_pipeline(&pipelines.texture);
+                        active_pipeline = Some(ActivePipeline::Texture);
+                    }
                     render_pass.set_bind_group(0, &image_res.bind_group, &[]);
                     render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
                     render_pass.draw(0..6, 0..1);
                 }
             }
             DrawBatch::SvgTexture {
-                node,
-                immediate,
-                clip,
+                node, immediate, ..
             } => {
-                if let Some(c) = clip {
-                    if let Some((nx, ny, nw, nh)) =
-                        compute_scissor_rect(*c, screen_width, screen_height)
-                    {
-                        render_pass.set_scissor_rect(nx, ny, nw, nh);
-                        current_scissor_is_default = false;
-                    }
-                } else if !current_scissor_is_default {
-                    render_pass.set_scissor_rect(
-                        default_rect.0,
-                        default_rect.1,
-                        default_rect.2,
-                        default_rect.3,
-                    );
-                    current_scissor_is_default = true;
-                }
                 if let Some(svg_res) = svg_textures.get(node) {
-                    render_pass.set_pipeline(&pipelines.texture);
-                    render_pass.set_bind_group(0, &svg_res.bind_group, &[]);
+                    if active_pipeline != Some(ActivePipeline::Texture) {
+                        render_pass.set_pipeline(&pipelines.texture);
+                        active_pipeline = Some(ActivePipeline::Texture);
+                    }
+                    render_pass.set_bind_group(0, svg_res.bind_group(), &[]);
                     render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
                     render_pass.draw(0..6, 0..1);
                 }
             }
             DrawBatch::BlurredGroup {
-                slot,
-                immediate,
-                clip,
+                slot, immediate, ..
             } => {
-                if let Some(c) = clip {
-                    match compute_scissor_rect(*c, screen_width, screen_height) {
-                        Some((nx, ny, nw, nh)) => {
-                            render_pass.set_scissor_rect(nx, ny, nw, nh);
-                            current_scissor_is_default = false;
-                        }
-                        None => continue,
-                    }
-                } else if !current_scissor_is_default {
-                    render_pass.set_scissor_rect(
-                        default_rect.0,
-                        default_rect.1,
-                        default_rect.2,
-                        default_rect.3,
-                    );
-                    current_scissor_is_default = true;
-                }
                 if let Some(slot) = blur_slots.get(*slot) {
-                    render_pass.set_pipeline(&pipelines.texture);
+                    if active_pipeline != Some(ActivePipeline::Texture) {
+                        render_pass.set_pipeline(&pipelines.texture);
+                        active_pipeline = Some(ActivePipeline::Texture);
+                    }
                     render_pass.set_bind_group(0, &slot.out().bind_group, &[]);
                     render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
                     render_pass.draw(0..6, 0..1);
@@ -3420,6 +4082,511 @@ fn execute_draw_batches<'a>(
         }
         if let Some(timer) = timer.as_deref_mut() {
             timer.mark(render_pass, kind);
+        }
+    }
+}
+
+#[inline]
+fn quad_screen_bounds(q: &QuadInstance) -> [f32; 4] {
+    let lin = mtk_layout::Affine {
+        a: q.transform[0],
+        b: q.transform[1],
+        c: q.transform[2],
+        d: q.transform[3],
+        e: q.shadow_params[1],
+        f: q.shadow_params[2],
+    };
+    let det = (lin.a * lin.d - lin.b * lin.c).abs().max(1e-6);
+    let aa = 1.0 / det.sqrt();
+    let pad = 2.0 * aa.max(1.0);
+    let mut el = pad;
+    let mut er = pad;
+    let mut et = pad;
+    let mut eb = pad;
+    let is_inset = q.shadow_params[0] > 0.5;
+    let [ox, oy, blur, spread] = q.shadow_offset;
+    if q.shadow_color[3] > 0.0
+        && !is_inset
+        && (blur > 0.0 || spread != 0.0 || ox != 0.0 || oy != 0.0)
+    {
+        let blur_ext = blur * 1.5 + 1.0;
+        let spread_ext = spread.max(0.0);
+        el = el.max((-ox).max(0.0) + spread_ext + blur_ext);
+        er = er.max(ox.max(0.0) + spread_ext + blur_ext);
+        et = et.max((-oy).max(0.0) + spread_ext + blur_ext);
+        eb = eb.max(oy.max(0.0) + spread_ext + blur_ext);
+    }
+    let b = lin.bounds(crate::style::Rect {
+        x: q.pos[0] - el,
+        y: q.pos[1] - et,
+        w: q.quad_size[0] + el + er,
+        h: q.quad_size[1] + et + eb,
+    });
+    let mut x0 = b.x;
+    let mut y0 = b.y;
+    let mut x1 = b.x + b.w;
+    let mut y1 = b.y + b.h;
+    if q.clip_rect[2] > 0.0 && q.clip_rect[3] > 0.0 {
+        x0 = x0.max(q.clip_rect[0]);
+        y0 = y0.max(q.clip_rect[1]);
+        x1 = x1.min(q.clip_rect[0] + q.clip_rect[2]);
+        y1 = y1.min(q.clip_rect[1] + q.clip_rect[3]);
+    }
+    [x0, y0, x1, y1]
+}
+
+#[inline]
+fn immediate_screen_bounds(imm: &ImmediateData, clip: Option<crate::style::Rect>) -> [f32; 4] {
+    let lin = mtk_layout::Affine {
+        a: imm.transform[0],
+        b: imm.transform[1],
+        c: imm.transform[2],
+        d: imm.transform[3],
+        e: imm.translate[0],
+        f: imm.translate[1],
+    };
+    let det = (lin.a * lin.d - lin.b * lin.c).abs().max(1e-6);
+    let aa = 1.0 / det.sqrt();
+    let pad = 2.0 * aa.max(1.0);
+    let mut el = pad;
+    let mut er = pad;
+    let mut et = pad;
+    let mut eb = pad;
+    let is_inset = imm.shadow_inset > 0.5;
+    if imm.shadow_color[3] > 0.0
+        && !is_inset
+        && (imm.shadow_blur > 0.0
+            || imm.shadow_spread != 0.0
+            || imm.shadow_offset[0] != 0.0
+            || imm.shadow_offset[1] != 0.0)
+    {
+        let blur_ext = imm.shadow_blur * 1.5 + 1.0;
+        let spread_ext = imm.shadow_spread.max(0.0);
+        el = el.max((-imm.shadow_offset[0]).max(0.0) + spread_ext + blur_ext);
+        er = er.max(imm.shadow_offset[0].max(0.0) + spread_ext + blur_ext);
+        et = et.max((-imm.shadow_offset[1]).max(0.0) + spread_ext + blur_ext);
+        eb = eb.max(imm.shadow_offset[1].max(0.0) + spread_ext + blur_ext);
+    }
+    let b = lin.bounds(crate::style::Rect {
+        x: imm.pos[0] - el,
+        y: imm.pos[1] - et,
+        w: imm.quad_size[0] + el + er,
+        h: imm.quad_size[1] + et + eb,
+    });
+    let mut x0 = b.x;
+    let mut y0 = b.y;
+    let mut x1 = b.x + b.w;
+    let mut y1 = b.y + b.h;
+    if let Some(c) = clip {
+        x0 = x0.max(c.x);
+        y0 = y0.max(c.y);
+        x1 = x1.min(c.x + c.w);
+        y1 = y1.min(c.y + c.h);
+    }
+    [x0, y0, x1, y1]
+}
+
+fn compute_batch_bounds(
+    batches: &[DrawBatch],
+    quads: &[QuadInstance],
+    text_instances: &[self::text_batch::TextInstance],
+    screen_w: u32,
+    screen_h: u32,
+    out: &mut Vec<[f32; 4]>,
+) {
+    out.clear();
+    out.reserve(batches.len());
+    let sw = screen_w as f32;
+    let sh = screen_h as f32;
+
+    for batch in batches {
+        let mut rect = match batch {
+            DrawBatch::SolidQuads { start, count } => {
+                let s = *start as usize;
+                let e = (s + *count as usize).min(quads.len());
+                let mut r = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                for q in &quads[s..e] {
+                    let qb = quad_screen_bounds(q);
+                    if qb[2] > qb[0] && qb[3] > qb[1] {
+                        r[0] = r[0].min(qb[0]);
+                        r[1] = r[1].min(qb[1]);
+                        r[2] = r[2].max(qb[2]);
+                        r[3] = r[3].max(qb[3]);
+                    }
+                }
+                r
+            }
+            DrawBatch::TextGlyphs { start, count, clip } => {
+                let s = *start as usize;
+                let e = (s + *count as usize).min(text_instances.len());
+                let mut r = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                for t in &text_instances[s..e] {
+                    let lin = mtk_layout::Affine {
+                        a: t.transform[0],
+                        b: t.transform[1],
+                        c: t.transform[2],
+                        d: t.transform[3],
+                        e: t.translate[0],
+                        f: t.translate[1],
+                    };
+                    let tb = lin.bounds(crate::style::Rect {
+                        x: t.pos[0],
+                        y: t.pos[1],
+                        w: t.size[0],
+                        h: t.size[1],
+                    });
+                    r[0] = r[0].min(tb.x);
+                    r[1] = r[1].min(tb.y);
+                    r[2] = r[2].max(tb.x + tb.w);
+                    r[3] = r[3].max(tb.y + tb.h);
+                }
+                if let Some(c) = clip {
+                    r[0] = r[0].max(c.x);
+                    r[1] = r[1].max(c.y);
+                    r[2] = r[2].min(c.x + c.w);
+                    r[3] = r[3].min(c.y + c.h);
+                }
+                r
+            }
+            DrawBatch::CanvasTexture {
+                immediate, clip, ..
+            }
+            | DrawBatch::ImageTexture {
+                immediate, clip, ..
+            }
+            | DrawBatch::SvgTexture {
+                immediate, clip, ..
+            }
+            | DrawBatch::BlurredGroup {
+                immediate, clip, ..
+            } => immediate_screen_bounds(immediate, *clip),
+        };
+        if rect[0].is_finite() {
+            rect[0] = rect[0].clamp(0.0, sw);
+            rect[1] = rect[1].clamp(0.0, sh);
+            rect[2] = rect[2].clamp(0.0, sw);
+            rect[3] = rect[3].clamp(0.0, sh);
+        } else {
+            rect = [0.0, 0.0, 0.0, 0.0];
+        }
+        out.push(rect);
+    }
+}
+
+fn collect_dirty_damage_nodes(
+    context: &crate::Context,
+    retained: &RetainedScene,
+    text_out: &self::text_batch::TextPrepareOutput,
+    cmds: &[crate::render::RenderCommand<'_>],
+    out: &mut std::collections::HashSet<crate::Node>,
+) {
+    let mut desc = Vec::new();
+    for &n in &context.dirty_effects {
+        out.insert(n);
+        let op_changed = retained
+            .node_opacity
+            .get(&n)
+            .is_some_and(|&old| (old - compute_effective_opacity(context, n)).abs() > 1e-6);
+        let clip_text_changed = retained.node_clip_text.get(&n).is_some_and(|&old| {
+            old != context
+                .effects
+                .get(&n)
+                .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text)
+        });
+        if op_changed || clip_text_changed {
+            desc.clear();
+            collect_descendants(context, n, &mut desc);
+            out.extend(desc.iter().copied());
+        }
+    }
+    for &n in &context.dirty_text {
+        out.insert(n);
+    }
+    if !text_out.full_rebuild {
+        for &ci in &text_out.dirty_cmds {
+            if let Some(cmd) = cmds.get(ci) {
+                out.insert(cmd.node());
+            }
+        }
+    }
+}
+
+fn collect_group_rects(
+    plan: Option<&BlurPlan>,
+    content_blur: Option<&ContentBlur>,
+) -> Vec<(crate::Node, [f32; 4], bool)> {
+    let Some(plan) = plan else {
+        return Vec::new();
+    };
+    plan.groups
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.is_visible())
+        .map(|(gi, g)| {
+            let dirty = content_blur.is_some_and(|cb| cb.is_group_dirty(gi));
+            let rect = [
+                g.bounds[0] as f32,
+                g.bounds[1] as f32,
+                (g.bounds[0] + g.bounds[2]) as f32,
+                (g.bounds[1] + g.bounds[3]) as f32,
+            ];
+            (g.root, rect, dirty)
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_pass_with_damage<'a>(
+    encoder: &mut wgpu::CommandEncoder,
+    device: &wgpu::Device,
+    pipelines: &'a Pipelines,
+    scene: &'a mut SceneTarget,
+    damage: &mut DamageTracker,
+    surface_view: &wgpu::TextureView,
+    batches: &[DrawBatch],
+    batch_bounds: &[[f32; 4]],
+    screen_w: u32,
+    screen_h: u32,
+    scale_factor: f32,
+    atlas_gen: u64,
+    no_cache: bool,
+    context: &crate::Context,
+    cmds: &[crate::render::RenderCommand<'_>],
+    dirty_nodes: &std::collections::HashSet<crate::Node>,
+    group_rects: &[(crate::Node, [f32; 4], bool)],
+    text_bind_group: &'a wgpu::BindGroup,
+    quad_buffer: &'a wgpu::Buffer,
+    canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    blur_slots: &'a [content_blur::Slot],
+    mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
+) -> (f32, u32) {
+    let decision = damage.compute_damage(
+        context,
+        cmds,
+        dirty_nodes,
+        group_rects,
+        screen_w,
+        screen_h,
+        scale_factor,
+        atlas_gen,
+        no_cache,
+    );
+
+    let w = screen_w.max(1);
+    let h = screen_h.max(1);
+
+    match decision {
+        DamageDecision::FullDirect => {
+            let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Surface Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: surface_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.as_deref_mut().map(|t| t.pass("surface pass")),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            execute_draw_batches_inner(
+                &mut surface_pass,
+                batches,
+                None,
+                screen_w,
+                screen_h,
+                None,
+                pipelines,
+                &pipelines.dummy_solid_bind_group,
+                text_bind_group,
+                quad_buffer,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                blur_slots,
+                timer,
+            );
+            (100.0, 1)
+        }
+        DamageDecision::WarmScene => {
+            scene.resize(
+                device,
+                &pipelines.texture_bind_group_layout,
+                &pipelines.texture_sampler,
+                w,
+                h,
+            );
+            {
+                let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Scene Warm Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &scene.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timer.as_deref_mut().map(|t| t.pass("scene warm")),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                execute_draw_batches_inner(
+                    &mut scene_pass,
+                    batches,
+                    None,
+                    screen_w,
+                    screen_h,
+                    None,
+                    pipelines,
+                    &pipelines.dummy_solid_bind_group,
+                    text_bind_group,
+                    quad_buffer,
+                    canvas_textures,
+                    image_textures,
+                    svg_textures,
+                    blur_slots,
+                    timer.as_deref_mut(),
+                );
+            }
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Surface Blit Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: surface_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.map(|t| t.pass("surface blit")),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_scissor_rect(0, 0, w, h);
+            blit_pass.set_pipeline(&pipelines.blit);
+            blit_pass.set_bind_group(0, &scene.blit_bind_group, &[]);
+            blit_pass.draw(0..3, 0..1);
+            (100.0, 1)
+        }
+        DamageDecision::Partial(rects) => {
+            scene.resize(
+                device,
+                &pipelines.texture_bind_group_layout,
+                &pipelines.texture_sampler,
+                w,
+                h,
+            );
+            let total_area: u64 = rects.iter().map(|r| r.area()).sum();
+            let pct = (total_area as f32 / (w as f32 * h as f32)) * 100.0;
+            let num_rects = rects.len() as u32;
+
+            {
+                let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Scene Damage Pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &scene.view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: timer.as_deref_mut().map(|t| t.pass("scene damage")),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                for dr in &rects {
+                    scene_pass.set_scissor_rect(dr.x, dr.y, dr.w, dr.h);
+                    scene_pass.set_pipeline(&pipelines.clear_rect);
+                    scene_pass.draw(0..3, 0..1);
+
+                    execute_draw_batches_inner(
+                        &mut scene_pass,
+                        batches,
+                        Some(batch_bounds),
+                        screen_w,
+                        screen_h,
+                        Some((dr.x, dr.y, dr.w, dr.h)),
+                        pipelines,
+                        &pipelines.dummy_solid_bind_group,
+                        text_bind_group,
+                        quad_buffer,
+                        canvas_textures,
+                        image_textures,
+                        svg_textures,
+                        blur_slots,
+                        timer.as_deref_mut(),
+                    );
+                }
+            }
+
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Surface Blit Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: surface_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.map(|t| t.pass("surface blit")),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_scissor_rect(0, 0, w, h);
+            blit_pass.set_pipeline(&pipelines.blit);
+            blit_pass.set_bind_group(0, &scene.blit_bind_group, &[]);
+            blit_pass.draw(0..3, 0..1);
+            (pct, num_rects)
+        }
+        DamageDecision::Unchanged => {
+            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Surface Blit Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: surface_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: timer.map(|t| t.pass("surface blit")),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            blit_pass.set_scissor_rect(0, 0, w, h);
+            blit_pass.set_pipeline(&pipelines.blit);
+            blit_pass.set_bind_group(0, &scene.blit_bind_group, &[]);
+            blit_pass.draw(0..3, 0..1);
+            (0.0, 0)
         }
     }
 }
@@ -4075,6 +5242,7 @@ mod tests {
             cmd_idx,
             RenderTextData {
                 glyphs: 0..12,
+                glyph_bounds: None,
                 selections: Vec::new(),
                 strikethroughs: Vec::new(),
                 underlines: Vec::new(),
@@ -4152,6 +5320,7 @@ mod tests {
             cmd_idx,
             RenderTextData {
                 glyphs: 0..14,
+                glyph_bounds: None,
                 selections: Vec::new(),
                 strikethroughs: Vec::new(),
                 underlines: vec![DecorationLine {
@@ -4235,6 +5404,7 @@ mod tests {
             cmd_idx,
             RenderTextData {
                 glyphs: 0..11,
+                glyph_bounds: None,
                 selections: vec![[10.0, 5.0, 50.0, 15.0]],
                 strikethroughs: Vec::new(),
                 underlines: Vec::new(),
@@ -4906,6 +6076,7 @@ mod content_blur_tests {
                 &batches,
                 w,
                 h,
+                None,
                 &pipelines,
                 &pipelines.dummy_solid_bind_group,
                 &text_batch.bind_group,
@@ -5572,6 +6743,7 @@ mod dirty_caching_tests {
                     &batches,
                     w,
                     h,
+                    None,
                     &pipelines,
                     &pipelines.dummy_solid_bind_group,
                     &text_batch.bind_group,
@@ -5746,7 +6918,17 @@ mod dirty_caching_tests {
         canvas_textures: HashMap<Node, CanvasGpuResource>,
         image_textures: HashMap<Node, ImageGpuResource>,
         svg_textures: HashMap<Node, SvgGpuResource>,
+        svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
+        retained: RetainedScene,
+        damage: DamageTracker,
+        scratch_quads: Vec<QuadInstance>,
+        scratch_batches: Vec<DrawBatch>,
+        scratch_batch_bounds: Vec<[f32; 4]>,
         next_rev: u64,
+        resource_topology_rev: u64,
+        last_damage_pct: f32,
+        last_batches: usize,
+        svgs_uploaded: u32,
         no_cache: bool,
         target: wgpu::Texture,
     }
@@ -5823,13 +7005,156 @@ mod dirty_caching_tests {
                 canvas_textures: HashMap::new(),
                 image_textures: HashMap::new(),
                 svg_textures: HashMap::new(),
+                svg_raster_cache: HashMap::new(),
+                retained: RetainedScene::default(),
+                damage: DamageTracker::default(),
+                scratch_quads: Vec::new(),
+                scratch_batches: Vec::new(),
+                scratch_batch_bounds: Vec::new(),
                 next_rev: 1,
+                resource_topology_rev: 1,
+                last_damage_pct: 100.0,
+                last_batches: 0,
+                svgs_uploaded: 0,
                 no_cache,
                 target,
             }
         }
 
+        fn sync_svgs(&mut self, ctx: &Context, dirty_res: &mut std::collections::HashSet<Node>) {
+            self.svg_textures
+                .retain(|node, _| ctx.svgs.borrow().contains_key(node));
+            if self.no_cache {
+                self.svg_raster_cache.clear();
+            } else {
+                self.svg_raster_cache
+                    .retain(|_, s| Arc::strong_count(s) > 1);
+            }
+            let scale = ctx.scale_factor.max(0.1);
+            for (node, (svg_data, fit)) in ctx.svgs.borrow().iter() {
+                let Some(computed) = node.get_computed(ctx) else {
+                    continue;
+                };
+                let tw = ((computed.w * scale).round() as u32).max(1);
+                let th = ((computed.h * scale).round() as u32).max(1);
+                let needs = self.svg_textures.get(node).is_none_or(|r| {
+                    r.svg_id != svg_data.id || r.fit != *fit || r.width != tw || r.height != th
+                });
+                if !needs {
+                    continue;
+                }
+                if !self.no_cache
+                    && let Some(shared) = self
+                        .svg_raster_cache
+                        .get(&(svg_data.id, tw, th, *fit))
+                        .cloned()
+                {
+                    self.svg_textures.insert(
+                        *node,
+                        SvgGpuResource {
+                            shared,
+                            svg_id: svg_data.id,
+                            width: tw,
+                            height: th,
+                            fit: *fit,
+                        },
+                    );
+                    dirty_res.insert(*node);
+                    continue;
+                }
+                if let Some(pixmap) = svg_data.render_to_pixmap(tw, th, *fit) {
+                    self.svgs_uploaded += 1;
+                    self.next_rev = self.next_rev.wrapping_add(1);
+                    let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("SVG Rendered Texture"),
+                        size: wgpu::Extent3d {
+                            width: tw,
+                            height: th,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+                    self.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        pixmap.data(),
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4 * tw),
+                            rows_per_image: Some(th),
+                        },
+                        wgpu::Extent3d {
+                            width: tw,
+                            height: th,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                    let view = texture.create_view(&Default::default());
+                    let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("SVG Bind Group"),
+                        layout: &self.pipelines.texture_bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::TextureView(&view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: wgpu::BindingResource::Sampler(
+                                    &self.pipelines.texture_sampler,
+                                ),
+                            },
+                        ],
+                    });
+                    let shared = Arc::new(SvgSharedTexture {
+                        texture,
+                        _view: view,
+                        bind_group,
+                        revision: self.next_rev,
+                    });
+                    if !self.no_cache {
+                        self.svg_raster_cache
+                            .insert((svg_data.id, tw, th, *fit), Arc::clone(&shared));
+                    }
+                    self.svg_textures.insert(
+                        *node,
+                        SvgGpuResource {
+                            shared,
+                            svg_id: svg_data.id,
+                            width: tw,
+                            height: th,
+                            fit: *fit,
+                        },
+                    );
+                    dirty_res.insert(*node);
+                }
+            }
+        }
+
         fn render(&mut self, ctx: &mut Context) -> (Vec<[u8; 4]>, (u32, u32, u32, bool)) {
+            let (px, stats) = self.render_inner(ctx, true);
+            (px.unwrap(), stats)
+        }
+
+        fn render_no_readback(&mut self, ctx: &mut Context) -> (u32, u32, u32, bool) {
+            self.render_inner(ctx, false).1
+        }
+
+        fn render_inner(
+            &mut self,
+            ctx: &mut Context,
+            readback_pixels: bool,
+        ) -> (Option<Vec<[u8; 4]>>, (u32, u32, u32, bool)) {
             let (w, h) = (self.w, self.h);
             ctx.compute_layout(w as f32, h as f32);
             ctx.build_render_list(crate::style::Rect {
@@ -5839,7 +7164,7 @@ mod dirty_caching_tests {
                 h: h as f32,
             });
 
-            let (text_ranges, _) = self.text_batch.prepare(
+            let text_out = self.text_batch.prepare(
                 &self.device,
                 &self.queue,
                 &mut self.atlas,
@@ -5851,6 +7176,12 @@ mod dirty_caching_tests {
             let view = self.target.create_view(&Default::default());
             let mut encoder = self.device.create_command_encoder(&Default::default());
 
+            let prev_rev = self.next_rev;
+            let prev_canvas: HashMap<Node, u64> = self
+                .canvas_textures
+                .iter()
+                .map(|(&n, r)| (n, r.revision))
+                .collect();
             let (canvases_painted, _) = sync_canvas_textures(
                 &self.device,
                 &self.queue,
@@ -5862,291 +7193,388 @@ mod dirty_caching_tests {
                 ctx,
                 &mut encoder,
             );
+            let mut dirty_res = std::collections::HashSet::new();
+            for (&n, r) in &self.canvas_textures {
+                if prev_canvas.get(&n) != Some(&r.revision) {
+                    dirty_res.insert(n);
+                }
+            }
+            self.sync_svgs(ctx, &mut dirty_res);
+            if self.next_rev != prev_rev {
+                self.resource_topology_rev = self.resource_topology_rev.wrapping_add(1);
+            }
 
             let cmds: Vec<_> = ctx.render_list().collect();
-            let plan = content_blur::plan(ctx, &cmds, w, h);
-            let all_items: Vec<Item>;
-            let top: &[Item] = match &plan {
-                Some(plan) => &plan.top,
-                None => {
-                    all_items = (0..cmds.len()).map(Item::Cmd).collect();
-                    &all_items
-                }
-            };
-            let first_vibrancy = top.iter().position(|item| match *item {
-                Item::Cmd(i) => has_backdrop_blur(ctx, &cmds[i]),
-                Item::Group(_) => false,
-            });
+            let mut blur_redrawn = 0;
+            let mut blur_cached = 0;
+            let mut backdrop_cached = false;
 
-            let mut quads = Vec::new();
-            let mut group_batches = Vec::new();
-            if let Some(plan) = &plan {
-                self.content_blur.prepare(
-                    &self.device,
-                    &self.pipelines.texture_bind_group_layout,
-                    &self.pipelines.texture_sampler,
+            let mut quads = std::mem::take(&mut self.scratch_quads);
+            let mut batches = std::mem::take(&mut self.scratch_batches);
+            let mut batch_bounds = std::mem::take(&mut self.scratch_batch_bounds);
+
+            if let Some(patch_res) = try_retain_and_patch_scene(
+                &mut self.retained,
+                ctx,
+                &cmds,
+                &text_out,
+                &self.text_batch.retained_ranges,
+                w,
+                h,
+                self.resource_topology_rev,
+                self.no_cache,
+                &self.canvas_textures,
+                &self.image_textures,
+                &self.svg_textures,
+                &mut quads,
+                &mut batches,
+                &mut batch_bounds,
+                &self.quad_batch,
+                &self.queue,
+            ) {
+                blur_cached = patch_res.blur_cached;
+                compute_batch_bounds(
+                    &batches,
+                    &quads,
+                    &self.text_batch.scratch_instances,
                     w,
                     h,
-                    &plan.groups,
+                    &mut batch_bounds,
                 );
-                evaluate_blur_group_caches(
-                    plan,
-                    &cmds,
-                    ctx,
+                let mut dirty_nodes = dirty_res;
+                collect_dirty_damage_nodes(ctx, &self.retained, &text_out, &cmds, &mut dirty_nodes);
+                let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
+                let (dmg_pct, _) = execute_single_pass_with_damage(
+                    &mut encoder,
+                    &self.device,
+                    &self.pipelines,
+                    &mut self.scene,
+                    &mut self.damage,
+                    &view,
+                    &batches,
+                    &batch_bounds,
+                    w,
+                    h,
+                    ctx.scale_factor.max(0.1),
                     self.atlas.generation,
                     self.no_cache,
+                    ctx,
+                    &cmds,
+                    &dirty_nodes,
+                    &group_rects,
+                    &self.text_batch.bind_group,
+                    &self.quad_batch.buffer,
                     &self.canvas_textures,
                     &self.image_textures,
                     &self.svg_textures,
-                    &mut self.content_blur,
+                    &self.content_blur.slots,
+                    None,
                 );
-                for (g, group) in plan.groups.iter().enumerate() {
-                    let mut b = Vec::new();
-                    if group.is_visible() && self.content_blur.is_group_dirty(g) {
+                self.last_damage_pct = dmg_pct;
+                self.last_batches = batches.len();
+            } else {
+                let plan = content_blur::plan(ctx, &cmds, w, h);
+                let all_items: Vec<Item>;
+                let top: &[Item] = match &plan {
+                    Some(plan) => &plan.top,
+                    None => {
+                        all_items = (0..cmds.len()).map(Item::Cmd).collect();
+                        &all_items
+                    }
+                };
+                let first_vibrancy = top.iter().position(|item| match *item {
+                    Item::Cmd(i) => has_backdrop_blur(ctx, &cmds[i]),
+                    Item::Group(_) => false,
+                });
+
+                quads.clear();
+                let mut group_batches = Vec::new();
+                if let Some(plan) = &plan {
+                    self.content_blur.prepare(
+                        &self.device,
+                        &self.pipelines.texture_bind_group_layout,
+                        &self.pipelines.texture_sampler,
+                        w,
+                        h,
+                        &plan.groups,
+                    );
+                    evaluate_blur_group_caches(
+                        plan,
+                        &cmds,
+                        ctx,
+                        self.atlas.generation,
+                        self.no_cache,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &mut self.content_blur,
+                    );
+                    for (g, group) in plan.groups.iter().enumerate() {
+                        let mut b = Vec::new();
+                        if group.is_visible() && self.content_blur.is_group_dirty(g) {
+                            prepare_items(
+                                &group.items,
+                                group.unclip,
+                                &cmds,
+                                Some(plan),
+                                &self.content_blur,
+                                w,
+                                h,
+                                &self.text_batch.retained_ranges,
+                                &self.canvas_textures,
+                                &self.image_textures,
+                                &self.svg_textures,
+                                ctx,
+                                &mut quads,
+                                &mut b,
+                            );
+                        }
+                        group_batches.push(b);
+                    }
+                }
+
+                if let Some(split_idx) = first_vibrancy {
+                    self.retained.valid = false;
+                    self.damage.invalidate();
+                    let mut pass1 = Vec::new();
+                    let mut pass3 = Vec::new();
+                    for (items, b) in [
+                        (&top[..split_idx], &mut pass1),
+                        (&top[split_idx..], &mut pass3),
+                    ] {
                         prepare_items(
-                            &group.items,
-                            group.unclip,
+                            items,
+                            None,
                             &cmds,
-                            Some(plan),
+                            plan.as_ref(),
                             &self.content_blur,
                             w,
                             h,
-                            &text_ranges,
+                            &self.text_batch.retained_ranges,
                             &self.canvas_textures,
                             &self.image_textures,
                             &self.svg_textures,
                             ctx,
                             &mut quads,
-                            &mut b,
+                            b,
                         );
                     }
-                    group_batches.push(b);
-                }
-            }
+                    self.quad_batch.ensure_capacity(&self.device, quads.len());
+                    self.quad_batch.upload(&self.queue, &quads);
+                    if let Some(plan) = &plan {
+                        (blur_redrawn, blur_cached) = encode_blur_groups(
+                            &mut encoder,
+                            plan,
+                            &group_batches,
+                            w,
+                            h,
+                            &self.pipelines,
+                            &self.text_batch.bind_group,
+                            &self.quad_batch.buffer,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            &mut self.content_blur,
+                            None,
+                        );
+                    }
 
-            let mut blur_redrawn = 0;
-            let mut blur_cached = 0;
-            let mut backdrop_cached = false;
+                    let bg_sig = batches_signature(
+                        (w as u64) << 32 | h as u64,
+                        &pass1,
+                        &quads,
+                        &self.text_batch.scratch_instances,
+                        self.atlas.generation,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &self.content_blur.slots,
+                    );
+                    if !self.no_cache && self.scene_signature == Some(bg_sig) {
+                        backdrop_cached = true;
+                    } else {
+                        {
+                            let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &self.scene.view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                ..Default::default()
+                            });
+                            execute_draw_batches(
+                                &mut sp,
+                                &pass1,
+                                w,
+                                h,
+                                None,
+                                &self.pipelines,
+                                &self.pipelines.dummy_solid_bind_group,
+                                &self.text_batch.bind_group,
+                                &self.quad_batch.buffer,
+                                &self.canvas_textures,
+                                &self.image_textures,
+                                &self.svg_textures,
+                                &self.content_blur.slots,
+                                None,
+                            );
+                        }
+                        self.blur.execute(&mut encoder, w, h);
+                        self.scene_signature = Some(bg_sig);
+                    }
 
-            if let Some(split_idx) = first_vibrancy {
-                let mut pass1 = Vec::new();
-                let mut pass3 = Vec::new();
-                for (items, batches) in [
-                    (&top[..split_idx], &mut pass1),
-                    (&top[split_idx..], &mut pass3),
-                ] {
-                    prepare_items(
-                        items,
+                    let blurred_bg = self
+                        .blur
+                        .solid_bind_group()
+                        .unwrap_or(&self.pipelines.dummy_solid_bind_group);
+                    let mut fp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::DontCare(unsafe {
+                                    wgpu::LoadOpDontCare::enabled()
+                                }),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                    fp.set_scissor_rect(0, 0, w, h);
+                    fp.set_pipeline(&self.pipelines.blit);
+                    fp.set_bind_group(0, &self.scene.blit_bind_group, &[]);
+                    fp.draw(0..3, 0..1);
+                    execute_draw_batches(
+                        &mut fp,
+                        &pass3,
+                        w,
+                        h,
+                        None,
+                        &self.pipelines,
+                        blurred_bg,
+                        &self.text_batch.bind_group,
+                        &self.quad_batch.buffer,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &self.content_blur.slots,
+                        None,
+                    );
+                    self.last_damage_pct = 100.0;
+                    self.last_batches = pass1.len() + pass3.len();
+                } else {
+                    batches.clear();
+                    prepare_items_retained(
+                        top,
                         None,
                         &cmds,
                         plan.as_ref(),
                         &self.content_blur,
                         w,
                         h,
-                        &text_ranges,
+                        &self.text_batch.retained_ranges,
                         &self.canvas_textures,
                         &self.image_textures,
                         &self.svg_textures,
                         ctx,
                         &mut quads,
-                        batches,
+                        &mut batches,
+                        (!self.no_cache).then_some(&mut self.retained),
                     );
-                }
-                self.quad_batch.ensure_capacity(&self.device, quads.len());
-                self.quad_batch.upload(&self.queue, &quads);
-                if let Some(plan) = &plan {
-                    (blur_redrawn, blur_cached) = encode_blur_groups(
-                        &mut encoder,
-                        plan,
-                        &group_batches,
-                        w,
-                        h,
-                        &self.pipelines,
-                        &self.text_batch.bind_group,
-                        &self.quad_batch.buffer,
-                        &self.canvas_textures,
-                        &self.image_textures,
-                        &self.svg_textures,
-                        &mut self.content_blur,
-                        None,
-                    );
-                }
-
-                let bg_sig = batches_signature(
-                    (w as u64) << 32 | h as u64,
-                    &pass1,
-                    &quads,
-                    &self.text_batch.scratch_instances,
-                    self.atlas.generation,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
-                    &self.content_blur.slots,
-                );
-                if !self.no_cache && self.scene_signature == Some(bg_sig) {
-                    backdrop_cached = true;
-                } else {
-                    {
-                        let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &self.scene.view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            ..Default::default()
-                        });
-                        execute_draw_batches(
-                            &mut sp,
-                            &pass1,
+                    self.quad_batch.ensure_capacity(&self.device, quads.len());
+                    self.quad_batch.upload(&self.queue, &quads);
+                    if let Some(plan) = &plan {
+                        (blur_redrawn, blur_cached) = encode_blur_groups(
+                            &mut encoder,
+                            plan,
+                            &group_batches,
                             w,
                             h,
                             &self.pipelines,
-                            &self.pipelines.dummy_solid_bind_group,
                             &self.text_batch.bind_group,
                             &self.quad_batch.buffer,
                             &self.canvas_textures,
                             &self.image_textures,
                             &self.svg_textures,
-                            &self.content_blur.slots,
+                            &mut self.content_blur,
                             None,
                         );
                     }
-                    self.blur.execute(&mut encoder, w, h);
-                    self.scene_signature = Some(bg_sig);
-                }
-
-                let blurred_bg = self
-                    .blur
-                    .solid_bind_group()
-                    .unwrap_or(&self.pipelines.dummy_solid_bind_group);
-                let mut fp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                let blit = ImmediateData {
-                    color: [1.0; 4],
-                    pos: [0.0; 2],
-                    screen_size: [w as f32, h as f32],
-                    quad_size: [w as f32, h as f32],
-                    alpha: 1.0,
-                    premultiplied: 0.0,
-                    border_radii: [0.0; 4],
-                    border_color: [0.0; 4],
-                    shadow_color: [0.0; 4],
-                    border_widths: [0.0; 4],
-                    shadow_offset: [0.0; 2],
-                    shadow_blur: 0.0,
-                    shadow_spread: 0.0,
-                    shadow_inset: 0.0,
-                    vibrancy: 0.0,
-                    vibrancy_darkness: 0.0,
-                    passes: 0.0,
-                    image_rect: [0.0; 4],
-                    transform: [1.0, 0.0, 0.0, 1.0],
-                    translate: [0.0; 2],
-                    _pad1: [0.0; 2],
-                    clip_rect: [0.0; 4],
-                    clip_radii: [0.0; 4],
-                };
-                fp.set_scissor_rect(0, 0, w, h);
-                fp.set_pipeline(&self.pipelines.texture);
-                fp.set_bind_group(0, &self.scene.blit_bind_group, &[]);
-                fp.set_immediates(0, bytemuck::bytes_of(&blit));
-                fp.draw(0..6, 0..1);
-                execute_draw_batches(
-                    &mut fp,
-                    &pass3,
-                    w,
-                    h,
-                    &self.pipelines,
-                    blurred_bg,
-                    &self.text_batch.bind_group,
-                    &self.quad_batch.buffer,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
-                    &self.content_blur.slots,
-                    None,
-                );
-            } else {
-                let mut batches = Vec::new();
-                prepare_items(
-                    top,
-                    None,
-                    &cmds,
-                    plan.as_ref(),
-                    &self.content_blur,
-                    w,
-                    h,
-                    &text_ranges,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
-                    ctx,
-                    &mut quads,
-                    &mut batches,
-                );
-                self.quad_batch.ensure_capacity(&self.device, quads.len());
-                self.quad_batch.upload(&self.queue, &quads);
-                if let Some(plan) = &plan {
-                    (blur_redrawn, blur_cached) = encode_blur_groups(
-                        &mut encoder,
-                        plan,
-                        &group_batches,
+                    let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
+                    if !self.no_cache {
+                        self.retained
+                            .finish_build(ctx, plan, w, h, self.resource_topology_rev);
+                    } else {
+                        self.retained.valid = false;
+                    }
+                    compute_batch_bounds(
+                        &batches,
+                        &quads,
+                        &self.text_batch.scratch_instances,
                         w,
                         h,
+                        &mut batch_bounds,
+                    );
+                    let mut dirty_nodes = dirty_res;
+                    collect_dirty_damage_nodes(
+                        ctx,
+                        &self.retained,
+                        &text_out,
+                        &cmds,
+                        &mut dirty_nodes,
+                    );
+                    let (dmg_pct, _) = execute_single_pass_with_damage(
+                        &mut encoder,
+                        &self.device,
                         &self.pipelines,
+                        &mut self.scene,
+                        &mut self.damage,
+                        &view,
+                        &batches,
+                        &batch_bounds,
+                        w,
+                        h,
+                        ctx.scale_factor.max(0.1),
+                        self.atlas.generation,
+                        self.no_cache,
+                        ctx,
+                        &cmds,
+                        &dirty_nodes,
+                        &group_rects,
                         &self.text_batch.bind_group,
                         &self.quad_batch.buffer,
                         &self.canvas_textures,
                         &self.image_textures,
                         &self.svg_textures,
-                        &mut self.content_blur,
+                        &self.content_blur.slots,
                         None,
                     );
+                    self.scene_signature = None;
+                    self.last_damage_pct = dmg_pct;
+                    self.last_batches = batches.len();
                 }
-                let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                execute_draw_batches(
-                    &mut sp,
-                    &batches,
-                    w,
-                    h,
-                    &self.pipelines,
-                    &self.pipelines.dummy_solid_bind_group,
-                    &self.text_batch.bind_group,
-                    &self.quad_batch.buffer,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
-                    &self.content_blur.slots,
-                    None,
-                );
             }
 
+            self.scratch_quads = quads;
+            self.scratch_batches = batches;
+            self.scratch_batch_bounds = batch_bounds;
+
             ctx.dirty_effects.clear();
+            ctx.dirty_text.clear();
+
+            let stats = (canvases_painted, blur_redrawn, blur_cached, backdrop_cached);
+            if !readback_pixels {
+                self.queue.submit([encoder.finish()]);
+                self.device
+                    .poll(wgpu::PollType::wait_indefinitely())
+                    .unwrap();
+                return (None, stats);
+            }
 
             let bytes_per_row = (w * 4).div_ceil(256) * 256;
             let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -6187,10 +7615,7 @@ mod dirty_caching_tests {
             }
             drop(data);
             readback.unmap();
-            (
-                pixels,
-                (canvases_painted, blur_redrawn, blur_cached, backdrop_cached),
-            )
+            (Some(pixels), stats)
         }
     }
 
@@ -6589,5 +8014,494 @@ mod dirty_caching_tests {
         let (_, (_, redrawn_scale, cached_scale, _)) = pipe_cached.render(&mut ctx_c);
         let _ = pipe_uncached.render(&mut ctx_u);
         assert_eq!((redrawn_scale, cached_scale), (1, 11));
+    }
+
+    #[test]
+    fn test_tier2_and_tier3_damage_matches_uncached_pixel_for_pixel() {
+        use crate::effects::{BackgroundClip, BoxShadow};
+        use crate::image::{ObjectFit, SvgData};
+        use crate::style::{Overflow, TextStyle};
+
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let (w, h) = (320u32, 240u32);
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+        let heart_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>"#;
+
+        struct Handles {
+            ctx: Context,
+            csd_card: Node,
+            fade_group: Node,
+            fade_child: Node,
+            karaoke_word: Node,
+            svg_a: Node,
+            svg_b: Node,
+            big_overlay: Node,
+        }
+
+        let setup = || -> Handles {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(w as f32))
+                .height(Size::px(h as f32))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            // Transparent CSD-like rounded card with outer drop shadow
+            let csd_card = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(12.0).top(12.0))
+                .width(Size::px(296.0))
+                .height(Size::px(216.0))
+                .corner_radius(14.0)
+                .bg_color(Color::from_rgba8(24, 26, 36, 255))
+                .box_shadow(
+                    BoxShadow::new(Color::from_rgba8(0, 0, 0, 140))
+                        .offset(0.0, 4.0)
+                        .blur(8.0),
+                )
+                .overflow(Overflow::Hidden)
+                .apply_to_node(&mut ctx, csd_card);
+            root.append(&mut ctx, csd_card);
+
+            // Clipped text that fits strictly inside clip (coalesced) and one that clips
+            let fit_text = ctx.create_node();
+            fit_text.set_text_with_userdata(
+                &mut ctx,
+                "Fits",
+                TextStyle {
+                    font_size: crate::style::Length::Px(13.0),
+                    color: Color::from_rgba8(230, 230, 240, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(16.0))
+                .width(Size::px(120.0))
+                .height(Size::px(24.0))
+                .overflow(Overflow::Hidden)
+                .apply_to_node(&mut ctx, fit_text);
+            csd_card.append(&mut ctx, fit_text);
+
+            let clip_text = ctx.create_node();
+            clip_text.set_text_with_userdata(
+                &mut ctx,
+                "OverflowingTextClippedHere",
+                TextStyle {
+                    font_size: crate::style::Length::Px(13.0),
+                    color: Color::from_rgba8(200, 210, 230, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(44.0))
+                .width(Size::px(60.0))
+                .height(Size::px(20.0))
+                .overflow(Overflow::Hidden)
+                .apply_to_node(&mut ctx, clip_text);
+            csd_card.append(&mut ctx, clip_text);
+
+            // Duplicate SVGs sharing texture
+            let svg_a = ctx.create_node();
+            let svg_b = ctx.create_node();
+            let data =
+                SvgData::from_str_with_color(heart_svg, Color::from_rgba8(240, 90, 120, 255))
+                    .unwrap();
+            ctx.svgs
+                .borrow_mut()
+                .insert(svg_a, (data.clone(), ObjectFit::Contain));
+            ctx.svgs
+                .borrow_mut()
+                .insert(svg_b, (data, ObjectFit::Contain));
+            Style::new()
+                .position(PositionStrategy::absolute().left(200.0).top(16.0))
+                .width(Size::px(16.0))
+                .height(Size::px(16.0))
+                .apply_to_node(&mut ctx, svg_a);
+            Style::new()
+                .position(PositionStrategy::absolute().left(224.0).top(16.0))
+                .width(Size::px(16.0))
+                .height(Size::px(16.0))
+                .apply_to_node(&mut ctx, svg_b);
+            csd_card.append(&mut ctx, svg_a);
+            csd_card.append(&mut ctx, svg_b);
+
+            // Ancestor opacity fade group
+            let fade_group = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(80.0))
+                .width(Size::px(140.0))
+                .height(Size::px(40.0))
+                .bg_color(Color::from_rgba8(60, 90, 160, 255))
+                .apply_to_node(&mut ctx, fade_group);
+            let fade_child = ctx.create_node();
+            fade_child.set_text_with_userdata(
+                &mut ctx,
+                "Child",
+                TextStyle {
+                    font_size: crate::style::Length::Px(14.0),
+                    color: Color::from_rgba8(255, 255, 255, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .width(Size::px(80.0))
+                .height(Size::px(24.0))
+                .bg_color(Color::from_rgba8(90, 140, 220, 255))
+                .apply_to_node(&mut ctx, fade_child);
+            fade_group.append(&mut ctx, fade_child);
+            csd_card.append(&mut ctx, fade_group);
+
+            // Karaoke BackgroundClip::Text word
+            let karaoke_word = ctx.create_node();
+            karaoke_word.set_text_with_userdata(
+                &mut ctx,
+                "Jesus",
+                TextStyle {
+                    font_size: crate::style::Length::Px(20.0),
+                    color: Color::from_rgba8(255, 255, 255, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(140.0))
+                .width(Size::px(80.0))
+                .height(Size::px(28.0))
+                .bg_clip(BackgroundClip::Text)
+                .bg_gradient(crate::LinearGradient::new(
+                    90.0,
+                    [
+                        crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                        crate::ColorStop::new(0.3, Color::from_rgba8(120, 120, 140, 255)),
+                    ],
+                ))
+                .apply_to_node(&mut ctx, karaoke_word);
+            csd_card.append(&mut ctx, karaoke_word);
+
+            // Large overlay (>50% area) to trigger FullDirect fallback
+            let big_overlay = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(0.0).top(0.0))
+                .width(Size::px(260.0))
+                .height(Size::px(200.0))
+                .bg_color(Color::from_rgba8(40, 120, 100, 0))
+                .apply_to_node(&mut ctx, big_overlay);
+            root.append(&mut ctx, big_overlay);
+
+            Handles {
+                ctx,
+                csd_card,
+                fade_group,
+                fade_child,
+                karaoke_word,
+                svg_a,
+                svg_b,
+                big_overlay,
+            }
+        };
+
+        let mut sc = setup();
+        let mut su = setup();
+
+        // 1. WarmScene
+        let (px0_c, _) = pipe_cached.render(&mut sc.ctx);
+        let (px0_u, _) = pipe_uncached.render(&mut su.ctx);
+        assert_eq!(px0_c, px0_u, "WarmScene pixel mismatch");
+        assert!(pipe_cached.damage.scene_valid);
+        assert_eq!(
+            pipe_cached.svgs_uploaded, 1,
+            "2 identical SVGs must share 1 GPU upload"
+        );
+
+        // 2. Unchanged frame
+        let (px1_c, _) = pipe_cached.render(&mut sc.ctx);
+        let (px1_u, _) = pipe_uncached.render(&mut su.ctx);
+        assert_eq!(px1_c, px1_u, "Unchanged pixel mismatch");
+        assert_eq!(pipe_cached.last_damage_pct, 0.0);
+
+        // 3. Karaoke BackgroundClip::Text sweep -> Partial damage + Tier 2 text patch
+        for s in [&mut sc, &mut su] {
+            s.karaoke_word.update_effects(&mut s.ctx, |e| {
+                e.background = crate::Background::Linear(crate::LinearGradient::new(
+                    90.0,
+                    [
+                        crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                        crate::ColorStop::new(0.8, Color::from_rgba8(120, 120, 140, 255)),
+                    ],
+                ));
+            });
+        }
+        let (px2_c, _) = pipe_cached.render(&mut sc.ctx);
+        let (px2_u, _) = pipe_uncached.render(&mut su.ctx);
+        assert_eq!(px2_c, px2_u, "Karaoke partial damage pixel mismatch");
+        assert!(pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 25.0);
+
+        // 4. Ancestor opacity fade -> propagates to fade_child
+        for s in [&mut sc, &mut su] {
+            s.fade_group.update_effects(&mut s.ctx, |e| {
+                e.opacity = 0.4;
+            });
+        }
+        let (px3_c, _) = pipe_cached.render(&mut sc.ctx);
+        let (px3_u, _) = pipe_uncached.render(&mut su.ctx);
+        assert_eq!(px3_c, px3_u, "Ancestor opacity fade pixel mismatch");
+        let _ = (sc.fade_child, sc.csd_card);
+
+        // 5. SVG color update on svg_a only
+        for s in [&mut sc, &mut su] {
+            let new_data =
+                SvgData::from_str_with_color(heart_svg, Color::from_rgba8(80, 220, 140, 255))
+                    .unwrap();
+            s.ctx
+                .svgs
+                .borrow_mut()
+                .insert(s.svg_a, (new_data, ObjectFit::Contain));
+        }
+        let (px4_c, _) = pipe_cached.render(&mut sc.ctx);
+        let (px4_u, _) = pipe_uncached.render(&mut su.ctx);
+        assert_eq!(px4_c, px4_u, "SVG update pixel mismatch");
+        let _ = sc.svg_b;
+
+        // 6. >50% damage -> FullDirect fallback
+        for s in [&mut sc, &mut su] {
+            s.big_overlay.update_effects(&mut s.ctx, |e| {
+                e.background = Color::from_rgba8(40, 120, 100, 180).into();
+            });
+        }
+        let (px5_c, _) = pipe_cached.render(&mut sc.ctx);
+        let (px5_u, _) = pipe_uncached.render(&mut su.ctx);
+        assert_eq!(px5_c, px5_u, "FullDirect >50% damage pixel mismatch");
+        assert_eq!(pipe_cached.last_damage_pct, 100.0);
+        assert!(!pipe_cached.damage.scene_valid);
+    }
+
+    #[test]
+    fn test_orchestre_scale_benchmark() {
+        use crate::effects::BackgroundClip;
+        use crate::image::{ObjectFit, SvgData};
+        use crate::style::{Overflow, TextStyle};
+
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let (w, h) = (1500u32, 975u32);
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+        let heart_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>"#;
+
+        let setup = || -> (Context, Node, Node) {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(w as f32))
+                .height(Size::px(h as f32))
+                .bg_color(Color::from_rgba8(16, 16, 20, 255))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            // 4 cards like Orchestre
+            for (x, y, cw, ch) in [
+                (21.0, 76.0, 845.0, 283.0),
+                (21.0, 374.0, 845.0, 581.0),
+                (880.0, 76.0, 600.0, 432.0),
+                (880.0, 523.0, 600.0, 432.0),
+            ] {
+                let card = ctx.create_node();
+                Style::new()
+                    .position(PositionStrategy::absolute().left(x).top(y))
+                    .width(Size::px(cw))
+                    .height(Size::px(ch))
+                    .corner_radius(12.0)
+                    .bg_color(Color::from_rgba8(24, 24, 30, 255))
+                    .overflow(Overflow::Hidden)
+                    .apply_to_node(&mut ctx, card);
+                root.append(&mut ctx, card);
+            }
+
+            // 28 SVGs (many identical hearts)
+            let svg_data =
+                SvgData::from_str_with_color(heart_svg, Color::from_rgba8(220, 220, 230, 255))
+                    .unwrap();
+            for i in 0..28 {
+                let icon = ctx.create_node();
+                ctx.svgs
+                    .borrow_mut()
+                    .insert(icon, (svg_data.clone(), ObjectFit::Contain));
+                Style::new()
+                    .position(
+                        PositionStrategy::absolute()
+                            .left(30.0 + (i % 14) as f32 * 24.0)
+                            .top(400.0 + (i / 14) as f32 * 40.0),
+                    )
+                    .width(Size::px(14.0))
+                    .height(Size::px(14.0))
+                    .apply_to_node(&mut ctx, icon);
+                root.append(&mut ctx, icon);
+            }
+
+            // 70 clipped text cells fitting in their boxes
+            for i in 0..70 {
+                let cell = ctx.create_node();
+                cell.set_text_with_userdata(
+                    &mut ctx,
+                    "Track Title",
+                    TextStyle {
+                        font_size: crate::style::Length::Px(13.0),
+                        color: Color::from_rgba8(220, 220, 230, 255),
+                        ..Default::default()
+                    },
+                );
+                Style::new()
+                    .position(
+                        PositionStrategy::absolute()
+                            .left(49.0 + (i % 4) as f32 * 200.0)
+                            .top(420.0 + (i / 4) as f32 * 28.0),
+                    )
+                    .width(Size::px(180.0))
+                    .height(Size::px(20.0))
+                    .overflow(Overflow::Hidden)
+                    .apply_to_node(&mut ctx, cell);
+                root.append(&mut ctx, cell);
+            }
+
+            // 2 blurred lyric lines
+            for i in 0..2 {
+                let l = ctx.create_node();
+                l.set_text_with_userdata(
+                    &mut ctx,
+                    "What's the basis?",
+                    TextStyle {
+                        font_size: crate::style::Length::Px(22.0),
+                        color: Color::from_rgba8(180, 180, 190, 255),
+                        ..Default::default()
+                    },
+                );
+                Style::new()
+                    .position(
+                        PositionStrategy::absolute()
+                            .left(900.0)
+                            .top(120.0 + i as f32 * 60.0),
+                    )
+                    .width(Size::px(400.0))
+                    .height(Size::px(36.0))
+                    .blur(2.4)
+                    .apply_to_node(&mut ctx, l);
+                root.append(&mut ctx, l);
+            }
+
+            // Animating progress bar + karaoke word
+            let progress = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(280.0).top(245.0))
+                .width(Size::px(120.0))
+                .height(Size::px(4.0))
+                .bg_color(Color::from_rgba8(245, 245, 250, 255))
+                .apply_to_node(&mut ctx, progress);
+            root.append(&mut ctx, progress);
+
+            let karaoke = ctx.create_node();
+            karaoke.set_text_with_userdata(
+                &mut ctx,
+                "going",
+                TextStyle {
+                    font_size: crate::style::Length::Px(24.0),
+                    color: Color::from_rgba8(255, 255, 255, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(PositionStrategy::absolute().left(900.0).top(260.0))
+                .width(Size::px(120.0))
+                .height(Size::px(32.0))
+                .bg_clip(BackgroundClip::Text)
+                .bg_gradient(crate::LinearGradient::new(
+                    90.0,
+                    [
+                        crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                        crate::ColorStop::new(0.5, Color::from_rgba8(130, 130, 140, 255)),
+                    ],
+                ))
+                .apply_to_node(&mut ctx, karaoke);
+            root.append(&mut ctx, karaoke);
+
+            (ctx, progress, karaoke)
+        };
+
+        let (mut ctx_c, prog_c, kar_c) = setup();
+        let (mut ctx_u, prog_u, kar_u) = setup();
+
+        // Warmup frame
+        let _ = pipe_cached.render(&mut ctx_c);
+        let _ = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(
+            pipe_cached.svgs_uploaded, 1,
+            "28 identical SVGs must share 1 upload"
+        );
+        let uploads_after_warmup = pipe_cached.svgs_uploaded;
+
+        let mut t_cached = std::time::Duration::ZERO;
+        let mut t_uncached = std::time::Duration::ZERO;
+        for f in 0..20 {
+            let stop = (f as f32) / 20.0;
+            for (prog, kar, ctx) in [(prog_c, kar_c, &mut ctx_c), (prog_u, kar_u, &mut ctx_u)] {
+                prog.update_effects(ctx, |e| {
+                    e.transform.scale = [0.5 + stop * 0.5, 1.0];
+                });
+                kar.update_effects(ctx, |e| {
+                    e.background = crate::Background::Linear(crate::LinearGradient::new(
+                        90.0,
+                        [
+                            crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                            crate::ColorStop::new(stop, Color::from_rgba8(130, 130, 140, 255)),
+                        ],
+                    ));
+                });
+            }
+            let t0 = std::time::Instant::now();
+            if f == 0 || f == 19 {
+                let (px_c, _) = pipe_cached.render(&mut ctx_c);
+                t_cached += t0.elapsed();
+                let t1 = std::time::Instant::now();
+                let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+                t_uncached += t1.elapsed();
+                assert_eq!(px_c, px_u, "Orchestre-scale frame {f} mismatch");
+            } else {
+                let _ = pipe_cached.render_no_readback(&mut ctx_c);
+                t_cached += t0.elapsed();
+                let t1 = std::time::Instant::now();
+                let _ = pipe_uncached.render_no_readback(&mut ctx_u);
+                t_uncached += t1.elapsed();
+            }
+        }
+        assert_eq!(pipe_cached.svgs_uploaded, uploads_after_warmup);
+        assert!(
+            pipe_cached.last_batches < 45,
+            "expected text scissor coalescing (<45 batches), got {}",
+            pipe_cached.last_batches
+        );
+        assert!(
+            pipe_cached.last_damage_pct < 5.0,
+            "expected localized damage (<5%), got {:.2}%",
+            pipe_cached.last_damage_pct
+        );
+        eprintln!(
+            "[bench Orchestre-scale 1500x975 20 frames] batches={} damage={:.2}% svgs_uploaded={} | MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+            pipe_cached.last_batches,
+            pipe_cached.last_damage_pct,
+            pipe_cached.svgs_uploaded,
+            t_uncached.as_secs_f64() * 1000.0 / 20.0,
+            t_cached.as_secs_f64() * 1000.0 / 20.0,
+        );
     }
 }

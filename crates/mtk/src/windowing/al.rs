@@ -96,6 +96,7 @@ where
     attr: WindowAttributes,
     cursor_pos: (f32, f32),
     last_frame_time: Instant,
+    force_redraw: bool,
     frame_stats: super::frame_stats::FrameStats,
     scroll_trackers: HashMap<Node, crate::ui::KineticTracker>,
     scroll_tracker_sources: HashMap<Node, ScrollSource>,
@@ -337,6 +338,7 @@ where
             element: Some(Box::new(element)),
             cursor_pos: (0.0, 0.0),
             last_frame_time: Instant::now(),
+            force_redraw: true,
             frame_stats: super::frame_stats::FrameStats::from_env(),
             scroll_trackers: HashMap::new(),
             scroll_tracker_sources: HashMap::new(),
@@ -1879,6 +1881,7 @@ where
             }
             WindowEvent::Occluded(occluded) => {
                 if !occluded {
+                    self.force_redraw = true;
                     if let (Some(view), Some(element)) =
                         (self.view.as_deref(), self.element.as_deref())
                     {
@@ -1889,6 +1892,7 @@ where
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
+                self.force_redraw = true;
                 self.context.theme = Some(theme);
                 if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
                 {
@@ -1900,6 +1904,7 @@ where
                 window.request_redraw();
             }
             WindowEvent::Tiled(edges) => {
+                self.force_redraw = true;
                 self.context.window_tiled_edges = edges;
                 if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
                 {
@@ -1911,6 +1916,7 @@ where
                 window.request_redraw();
             }
             WindowEvent::SurfaceResized(size) => {
+                self.force_redraw = true;
                 let scale_factor = window.scale_factor() as f32;
                 self.context.scale_factor = scale_factor;
 
@@ -1964,6 +1970,7 @@ where
                 window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.force_redraw = true;
                 let s = scale_factor as f32;
                 self.context.scale_factor = s;
 
@@ -2300,11 +2307,16 @@ where
                 let mut render_time = std::time::Duration::ZERO;
                 let mut render_timings = super::frame_stats::RenderTimings::default();
                 if let Some(renderer) = &mut self.renderer {
+                    if !self.force_redraw && !renderer.has_visual_changes(&self.context) {
+                        return;
+                    }
+                    self.force_redraw = false;
                     let t_render = Instant::now();
                     let focused_caret = renderer.render(&self.context);
                     render_time = t_render.elapsed();
                     render_timings = renderer.timings;
                     self.context.dirty_effects.clear();
+                    self.context.dirty_text.clear();
                     if let Some(window) = &self.window
                         && let Some(caret) = focused_caret
                     {

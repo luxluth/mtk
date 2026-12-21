@@ -253,6 +253,7 @@ impl Node {
     /// Sets the scrollbar style on this node.
     pub fn set_scrollbar_style(&self, ctxt: &mut Context, style: ScrollbarStyle) {
         ctxt.scrollbars.insert(*self, style);
+        ctxt.dirty_effects.insert(*self);
     }
 
     /// Gets the scrollbar style on this node, if configured.
@@ -272,6 +273,7 @@ impl Node {
             update_fn(&mut sb);
             ctxt.scrollbars.insert(*self, sb);
         }
+        ctxt.dirty_effects.insert(*self);
     }
 
     /// Builder method to set scrollbar style on a node.
@@ -308,12 +310,14 @@ impl Node {
             .and_then(|t| t.userdata.take());
         ctxt.layout
             .set_text(self.0, text.to_string(), existing_userdata);
+        ctxt.dirty_text.insert(*self);
     }
 
     /// Set text along with arbitrary userdata.
     pub fn set_text_with_userdata<T: 'static>(&self, ctxt: &mut Context, text: &str, userdata: T) {
         ctxt.layout
             .set_text(self.0, text.to_string(), Some(Box::new(userdata)));
+        ctxt.dirty_text.insert(*self);
     }
 
     /// Synchronizes `target` onto a plain text node (one without [`crate::TextRenderInfo`])
@@ -336,6 +340,7 @@ impl Node {
             if relayout {
                 ctxt.layout.invalidate_text_measurement(self.0);
             }
+            ctxt.dirty_text.insert(*self);
         } else {
             let default_ts = crate::style::TextStyle::default();
             if *target == default_ts {
@@ -344,12 +349,14 @@ impl Node {
             let relayout = target.layout_differs(&default_ts);
             ctxt.layout
                 .set_text_userdata_only(self.0, target.clone(), relayout);
+            ctxt.dirty_text.insert(*self);
         }
     }
 
     /// Remove text from a node.
     pub fn unset_text(&self, ctxt: &mut Context) {
         ctxt.layout.unset_text(self.0);
+        ctxt.dirty_text.insert(*self);
     }
 
     /// Get the text associated with this node, if any.

@@ -139,6 +139,7 @@ pub struct Context {
     >,
     pub effects: HashMap<Node, Effects>,
     pub dirty_effects: HashSet<Node>,
+    pub dirty_text: HashSet<Node>,
     pub accessibility_nodes: HashMap<Node, AccessibleInfo>,
     pub dirty_accessibility: HashSet<Node>,
     pub scrollbars: HashMap<Node, ScrollbarStyle>,
@@ -252,6 +253,7 @@ impl Context {
             text_sizing_func: None,
             effects: HashMap::new(),
             dirty_effects: HashSet::new(),
+            dirty_text: HashSet::new(),
             accessibility_nodes: HashMap::new(),
             dirty_accessibility: HashSet::new(),
             scrollbars: HashMap::new(),
@@ -1108,6 +1110,7 @@ impl Context {
         let dirty_accessibility = &mut self.dirty_accessibility;
         let effects = &mut self.effects;
         let dirty_effects = &mut self.dirty_effects;
+        let dirty_text = &mut self.dirty_text;
         let canvases = &self.canvases;
         let images = &self.images;
         let svgs = &self.svgs;
@@ -1132,6 +1135,7 @@ impl Context {
             dirty_accessibility.remove(&n);
             effects.remove(&n);
             dirty_effects.remove(&n);
+            dirty_text.remove(&n);
             canvases.borrow_mut().remove(&n);
             images.borrow_mut().remove(&n);
             svgs.borrow_mut().remove(&n);
@@ -1409,6 +1413,14 @@ impl Context {
         self.layout
             .render_list
             .iter()
+            .map(|cmd| RenderCommand { cmd })
+    }
+
+    /// Returns a single `RenderCommand` by index in the current render list.
+    pub fn render_command(&self, index: usize) -> Option<RenderCommand<'_>> {
+        self.layout
+            .render_list
+            .get(index)
             .map(|cmd| RenderCommand { cmd })
     }
 

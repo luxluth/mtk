@@ -36,6 +36,7 @@ pub struct DecorationLine {
 /// Metadata and sub-rectangles for a single text command.
 pub struct RenderTextData {
     pub glyphs: std::ops::Range<usize>,
+    pub glyph_bounds: Option<[f32; 4]>,
     pub selections: Vec<[f32; 4]>,
     pub strikethroughs: Vec<DecorationLine>,
     pub underlines: Vec<DecorationLine>,
@@ -47,6 +48,14 @@ pub struct RenderTextData {
     pub transform: crate::layout::Affine,
 }
 
+/// Result of [`TextBatch::prepare`].
+pub struct TextPrepareOutput {
+    pub focused_caret: Option<[f32; 4]>,
+    pub decorations_changed: bool,
+    pub dirty_cmds: Vec<usize>,
+    pub full_rebuild: bool,
+}
+
 /// Manages glyph instance generation, text decorations (carets, selections, underlines),
 /// and the GPU instance storage buffer.
 pub struct TextBatch {
@@ -54,6 +63,14 @@ pub struct TextBatch {
     pub bind_group: wgpu::BindGroup,
     pub capacity: usize,
     pub scratch_instances: Vec<TextInstance>,
+    /// Retained per-command text metadata, indexed by command index in `render_list`.
+    pub retained_ranges: HashMap<usize, RenderTextData>,
+    retained_text_cmds: Vec<(usize, crate::Node)>,
+    last_focused_caret: Option<[f32; 4]>,
+    last_focused_node: Option<crate::Node>,
+    last_scale_factor: f32,
+    last_render_list_gen: u64,
+    retained_valid: bool,
     /// Each drawn text node's glyphs, reused while nothing about them
     /// changes; nodes not drawn in a frame are dropped.
     node_glyphs: foldhash::HashMap<crate::Node, NodeGlyphs>,
@@ -100,14 +117,379 @@ impl TextBatch {
             bind_group,
             capacity,
             scratch_instances: Vec::with_capacity(capacity),
+            retained_ranges: HashMap::new(),
+            retained_text_cmds: Vec::new(),
+            last_focused_caret: None,
+            last_focused_node: None,
+            last_scale_factor: 1.0,
+            last_render_list_gen: 0,
+            retained_valid: false,
             node_glyphs: Default::default(),
             frame: 0,
             atlas_generation: 0,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_one_command(
+        node_glyphs: &mut foldhash::HashMap<crate::Node, NodeGlyphs>,
+        frame: u64,
+        atlas: &mut Atlas,
+        queue: &wgpu::Queue,
+        text_ctx: &mut crate::text::TextContext,
+        context: &crate::Context,
+        cmd: &crate::render::RenderCommand<'_>,
+        scale_factor: f32,
+        text_instances: &mut Vec<TextInstance>,
+    ) -> Option<(RenderTextData, Option<[f32; 4]>)> {
+        let start = text_instances.len() as u32;
+        let node = cmd.node();
+        let text = node.get_text(context)?;
+        let units = text_ctx.units;
+
+        let computed = cmd.computed();
+        let constraints = node.get_constraints(context).unwrap_or_default();
+
+        let inner_w = (computed.w - computed.padding.left - computed.padding.right).max(0.0);
+        let inner_h = (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
+
+        let default_style = TextStyle::default();
+        let (text_style, cursor, selection, preedit_range, spans) =
+            if let Some(info) = node.get_text_userdata::<TextRenderInfo>(context) {
+                (
+                    &info.style,
+                    info.cursor,
+                    info.selection,
+                    info.preedit_range,
+                    &info.spans[..],
+                )
+            } else if let Some(style) = node.get_text_userdata::<TextStyle>(context) {
+                (style, None, None, None, &[][..])
+            } else {
+                (&default_style, None, None, None, &[][..])
+            };
+
+        let layout_entry = text_ctx.get_or_create_layout(
+            text,
+            text_style,
+            inner_w,
+            selection,
+            preedit_range,
+            spans,
+        );
+        let layout = &layout_entry.layout;
+        let actual_text_width = layout_entry.actual_text_width;
+        let actual_text_height = layout_entry.actual_text_height;
+
+        let horizontal_offset = match text_style.alignment {
+            parley::layout::Alignment::Center => ((inner_w - actual_text_width) / 2.0).max(0.0),
+            parley::layout::Alignment::End | parley::layout::Alignment::Right => {
+                (inner_w - actual_text_width).max(0.0)
+            }
+            _ => 0.0,
+        };
+
+        let vertical_offset = match text_style.vertical_alignment {
+            crate::style::VerticalAlignment::Top => 0.0,
+            crate::style::VerticalAlignment::Center => {
+                ((inner_h - actual_text_height) / 2.0).max(0.0)
+            }
+            crate::style::VerticalAlignment::Bottom => (inner_h - actual_text_height).max(0.0),
+        };
+
+        let text_x = computed.x + computed.padding.left + horizontal_offset - constraints.scroll.x;
+        let text_y = computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
+
+        let NodeRenderState {
+            alpha,
+            clip_text: text_effects,
+        } = node_render_state(context, node);
+
+        let world = cmd.transform().scaled_space(scale_factor);
+        let moved_only = world.is_translation();
+        let (shift_x, shift_y, instance_transform, instance_translate) = if moved_only {
+            (world.e, world.f, [1.0, 0.0, 0.0, 1.0], [0.0, 0.0])
+        } else {
+            (
+                0.0,
+                0.0,
+                [world.a, world.b, world.c, world.d],
+                [world.e, world.f],
+            )
+        };
+
+        let base_x = text_x * scale_factor + shift_x;
+        let base_y = text_y * scale_factor + shift_y;
+        let base_quarters = (base_x * 4.0).round();
+        let phase = (base_quarters as i64).rem_euclid(4) as u8;
+        let pixel_x = (base_quarters - phase as f32) * 0.25;
+
+        let fresh;
+        let glyphs: &[CachedGlyph] = if let Some(eff) = text_effects {
+            let mut out = Vec::new();
+            build_glyphs(
+                &mut out,
+                layout,
+                scale_factor,
+                phase,
+                Some((eff, actual_text_width, actual_text_height)),
+                atlas,
+                queue,
+                &mut text_ctx.scale_cx,
+            );
+            fresh = out;
+            &fresh
+        } else {
+            let entry = node_glyphs.entry(node).or_insert_with(|| NodeGlyphs {
+                layout: layout_entry.clone(),
+                scale_factor,
+                phase,
+                frame: 0,
+                stale: true,
+                glyphs: Vec::new(),
+            });
+            if entry.stale
+                || !Arc::ptr_eq(&entry.layout, &layout_entry)
+                || entry.scale_factor != scale_factor
+                || entry.phase != phase
+            {
+                entry.layout = layout_entry.clone();
+                entry.scale_factor = scale_factor;
+                entry.phase = phase;
+                entry.stale = false;
+                entry.glyphs.clear();
+                build_glyphs(
+                    &mut entry.glyphs,
+                    layout,
+                    scale_factor,
+                    phase,
+                    None,
+                    atlas,
+                    queue,
+                    &mut text_ctx.scale_cx,
+                );
+            }
+            entry.frame = frame;
+            &entry.glyphs
+        };
+
+        let mut glyph_bounds: Option<[f32; 4]> = None;
+        for g in glyphs {
+            let mut color = g.color;
+            color[3] *= alpha;
+            let baseline = base_y + g.baseline;
+            let baseline = if moved_only {
+                baseline.round()
+            } else {
+                baseline
+            };
+            let gx = pixel_x + g.x;
+            let gy = baseline + g.y;
+            let (bmin_x, bmin_y, bmax_x, bmax_y) = if moved_only {
+                (gx, gy, gx + g.w, gy + g.h)
+            } else {
+                let [a, b, c, d] = instance_transform;
+                let [tx, ty] = instance_translate;
+                let corners = [
+                    (gx, gy),
+                    (gx + g.w, gy),
+                    (gx, gy + g.h),
+                    (gx + g.w, gy + g.h),
+                ];
+                let mut x0 = f32::INFINITY;
+                let mut y0 = f32::INFINITY;
+                let mut x1 = f32::NEG_INFINITY;
+                let mut y1 = f32::NEG_INFINITY;
+                for (cx, cy) in corners {
+                    let sx = a * cx + c * cy + tx;
+                    let sy = b * cx + d * cy + ty;
+                    x0 = x0.min(sx);
+                    y0 = y0.min(sy);
+                    x1 = x1.max(sx);
+                    y1 = y1.max(sy);
+                }
+                (x0, y0, x1, y1)
+            };
+            glyph_bounds = Some(match glyph_bounds {
+                Some([x0, y0, x1, y1]) => [
+                    x0.min(bmin_x),
+                    y0.min(bmin_y),
+                    x1.max(bmax_x),
+                    y1.max(bmax_y),
+                ],
+                None => [bmin_x, bmin_y, bmax_x, bmax_y],
+            });
+            text_instances.push(TextInstance {
+                pos: [gx, gy],
+                size: [g.w, g.h],
+                uv_pos: g.uv_pos,
+                uv_size: g.uv_size,
+                color,
+                transform: instance_transform,
+                translate: instance_translate,
+                _pad: [0.0; 2],
+            });
+        }
+
+        let mut caret_rect = None;
+        if let Some(c) = cursor {
+            let cursor_layout = Cursor::from_byte_index(layout, c, Affinity::Downstream);
+            let geom = cursor_layout.geometry(layout, 1.0);
+            let mut ch = (geom.y1 - geom.y0) as f32;
+            if ch <= 0.0 {
+                ch = layout.height();
+            }
+            if ch <= 0.0 {
+                ch = text_style.font_px(&units);
+            }
+            caret_rect = Some([
+                text_x + geom.x0 as f32,
+                text_y + geom.y0 as f32,
+                (geom.x1 - geom.x0) as f32,
+                ch,
+            ]);
+        }
+
+        let mut selection_rects = Vec::new();
+        if let Some((start, end)) = selection {
+            let start_cursor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
+            let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
+
+            let selection_obj = Selection::new(start_cursor, end_cursor);
+            for rect in selection_obj.geometry(layout) {
+                selection_rects.push([
+                    text_x + rect.0.x0 as f32,
+                    text_y + rect.0.y0 as f32,
+                    (rect.0.x1 - rect.0.x0) as f32,
+                    (rect.0.y1 - rect.0.y0) as f32,
+                ]);
+            }
+        }
+
+        let mut strikethroughs: Vec<DecorationLine> = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+
+                if let Some(ref decor) = glyph_run.style().strikethrough {
+                    let font_size = glyph_run.run().font_size();
+                    let base_y = glyph_run.baseline();
+                    let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
+                    let offset = decor.offset.unwrap_or(font_size * 0.28);
+                    let line_y = text_y + base_y - offset - (thickness * 0.5);
+                    let run_x = text_x + glyph_run.offset();
+                    let run_w = glyph_run.advance();
+                    let color: [f32; 4] = decor.brush.into();
+
+                    if run_w > 0.0 {
+                        if let Some(last) = strikethroughs.last_mut()
+                            && (last.rect[1] - line_y).abs() < 0.2
+                            && (last.rect[3] - thickness).abs() < 0.2
+                            && last.color == color
+                            && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
+                        {
+                            last.rect[2] = (run_x + run_w) - last.rect[0];
+                            continue;
+                        }
+
+                        strikethroughs.push(DecorationLine {
+                            rect: [run_x, line_y, run_w, thickness],
+                            color,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut underlines: Vec<DecorationLine> = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+
+                if let Some(ref decor) = glyph_run.style().underline {
+                    let font_size = glyph_run.run().font_size();
+                    let base_y = glyph_run.baseline();
+                    let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
+                    let offset = decor.offset.unwrap_or(font_size * 0.12);
+                    let line_y = text_y + base_y + offset;
+                    let run_x = text_x + glyph_run.offset();
+                    let run_w = glyph_run.advance();
+                    let color: [f32; 4] = decor.brush.into();
+
+                    if run_w > 0.0 {
+                        if let Some(last) = underlines.last_mut()
+                            && (last.rect[1] - line_y).abs() < 0.2
+                            && (last.rect[3] - thickness).abs() < 0.2
+                            && last.color == color
+                            && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
+                        {
+                            last.rect[2] = (run_x + run_w) - last.rect[0];
+                            continue;
+                        }
+
+                        underlines.push(DecorationLine {
+                            rect: [run_x, line_y, run_w, thickness],
+                            color,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some((start, end)) = preedit_range
+            && start < end
+            && underlines.is_empty()
+        {
+            let start_cursor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
+            let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
+
+            let selection_obj = Selection::new(start_cursor, end_cursor);
+            let thickness = (text_style.font_px(&units) * 0.08).max(1.5);
+            for rect in selection_obj.geometry(layout) {
+                let u_x = text_x + rect.0.x0 as f32;
+                let u_y = text_y + rect.0.y1 as f32 - (thickness * 0.5);
+                let u_w = (rect.0.x1 - rect.0.x0) as f32;
+                let u_h = thickness;
+                underlines.push(DecorationLine {
+                    rect: [u_x, u_y, u_w, u_h],
+                    color: text_style.color.into(),
+                });
+            }
+        }
+
+        let end = text_instances.len() as u32;
+        let focused_caret = if Some(node) == context.focused_node() {
+            caret_rect.map(|[x, y, w, h]| {
+                let b = cmd.transform().bounds(crate::style::Rect { x, y, w, h });
+                [b.x, b.y, b.w, b.h]
+            })
+        } else {
+            None
+        };
+
+        Some((
+            RenderTextData {
+                glyphs: (start as usize)..(end as usize),
+                glyph_bounds,
+                selections: selection_rects,
+                strikethroughs,
+                underlines,
+                caret: caret_rect,
+                style: text_style.clone(),
+                alpha,
+                transform: cmd.transform(),
+            },
+            focused_caret,
+        ))
+    }
+
     /// Iterates over text commands in `context`, performs glyph layout and caching,
-    /// uploads glyph instances to the GPU storage buffer, and returns the range map.
+    /// uploads glyph instances to the GPU storage buffer, and returns change metadata.
+    /// The retained map is available at `self.retained_ranges`.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -116,22 +498,147 @@ impl TextBatch {
         text_bind_group_layout: &wgpu::BindGroupLayout,
         context: &crate::Context,
         no_cache: bool,
-    ) -> (HashMap<usize, RenderTextData>, Option<[f32; 4]>) {
-        let mut text_instances = std::mem::take(&mut self.scratch_instances);
-        text_instances.clear();
-        let mut text_ranges = HashMap::new();
-        let mut focused_caret = None;
+    ) -> TextPrepareOutput {
         let scale_factor = context.scale_factor.max(0.1);
+        let render_list_gen = context.layout.render_list_generation;
         self.frame += 1;
         if no_cache || self.atlas_generation != atlas.generation {
             self.node_glyphs.clear();
             self.atlas_generation = atlas.generation;
+            self.retained_valid = false;
         }
+
+        let can_retain = !no_cache
+            && self.retained_valid
+            && self.last_render_list_gen == render_list_gen
+            && self.last_scale_factor == scale_factor
+            && self.last_focused_node == context.focused_node();
+
+        if can_retain {
+            if context.dirty_text.is_empty() && context.dirty_effects.is_empty() {
+                return TextPrepareOutput {
+                    focused_caret: self.last_focused_caret,
+                    decorations_changed: false,
+                    dirty_cmds: Vec::new(),
+                    full_rebuild: false,
+                };
+            }
+
+            let mut dirty_cmds = Vec::new();
+            for &(cmd_index, node) in &self.retained_text_cmds {
+                if context.dirty_text.contains(&node) || has_dirty_effect_ancestor(context, node) {
+                    dirty_cmds.push(cmd_index);
+                }
+            }
+
+            if dirty_cmds.is_empty() {
+                return TextPrepareOutput {
+                    focused_caret: self.last_focused_caret,
+                    decorations_changed: false,
+                    dirty_cmds: Vec::new(),
+                    full_rebuild: false,
+                };
+            }
+
+            // Try in-place patching of affected text commands.
+            let mut can_patch_all = true;
+            let mut decorations_changed = false;
+            let mut patch_instances = Vec::new();
+            let mut patched_entries: Vec<(
+                usize,
+                RenderTextData,
+                Vec<TextInstance>,
+                Option<[f32; 4]>,
+            )> = Vec::with_capacity(dirty_cmds.len());
+
+            {
+                let mut text_ctx = context.text_context.lock().unwrap();
+                atlas.overflowed = false;
+                for &cmd_index in &dirty_cmds {
+                    let Some(cmd) = context.render_command(cmd_index) else {
+                        can_patch_all = false;
+                        break;
+                    };
+                    let Some(existing) = self.retained_ranges.get(&cmd_index) else {
+                        can_patch_all = false;
+                        break;
+                    };
+                    patch_instances.clear();
+                    let Some((mut data, fcaret)) = Self::prepare_one_command(
+                        &mut self.node_glyphs,
+                        self.frame,
+                        atlas,
+                        queue,
+                        &mut text_ctx,
+                        context,
+                        &cmd,
+                        scale_factor,
+                        &mut patch_instances,
+                    ) else {
+                        can_patch_all = false;
+                        break;
+                    };
+                    if atlas.overflowed || patch_instances.len() != existing.glyphs.len() {
+                        can_patch_all = false;
+                        break;
+                    }
+                    data.glyphs = existing.glyphs.clone();
+                    if data.glyph_bounds != existing.glyph_bounds
+                        || data.selections != existing.selections
+                        || data.strikethroughs != existing.strikethroughs
+                        || data.underlines != existing.underlines
+                        || data.caret != existing.caret
+                        || data.transform != existing.transform
+                        || (data.alpha != existing.alpha
+                            && (!data.selections.is_empty()
+                                || !data.strikethroughs.is_empty()
+                                || !data.underlines.is_empty()
+                                || data.caret.is_some()))
+                    {
+                        decorations_changed = true;
+                    }
+                    patched_entries.push((cmd_index, data, patch_instances.clone(), fcaret));
+                }
+            }
+
+            if can_patch_all {
+                for (cmd_index, data, instances, fcaret) in patched_entries {
+                    let range = data.glyphs.clone();
+                    if !instances.is_empty() {
+                        self.scratch_instances[range.clone()].copy_from_slice(&instances);
+                        let byte_offset =
+                            (range.start * std::mem::size_of::<TextInstance>()) as u64;
+                        queue.write_buffer(
+                            &self.buffer,
+                            byte_offset,
+                            bytemuck::cast_slice(&self.scratch_instances[range]),
+                        );
+                    }
+                    if context
+                        .render_command(cmd_index)
+                        .is_some_and(|c| Some(c.node()) == context.focused_node())
+                    {
+                        self.last_focused_caret = fcaret;
+                    }
+                    self.retained_ranges.insert(cmd_index, data);
+                }
+                return TextPrepareOutput {
+                    focused_caret: self.last_focused_caret,
+                    decorations_changed,
+                    dirty_cmds,
+                    full_rebuild: false,
+                };
+            }
+        }
+
+        let mut text_instances = std::mem::take(&mut self.scratch_instances);
+        text_instances.clear();
+        self.retained_ranges.clear();
+        self.retained_text_cmds.clear();
+        let mut focused_caret = None;
 
         {
             let mut text_ctx = context.text_context.lock().unwrap();
-            // What font sizes in relative units resolve against.
-            let units = text_ctx.units;
 
             for attempt in 0..2 {
                 atlas.overflowed = false;
@@ -140,341 +647,24 @@ impl TextBatch {
                         continue;
                     }
 
-                    let start = text_instances.len() as u32;
-                    let node = cmd.node();
-                    let Some(text) = node.get_text(context) else {
-                        continue;
-                    };
-
-                    let computed = cmd.computed();
-                    let constraints = node.get_constraints(context).unwrap_or_default();
-
-                    let inner_w =
-                        (computed.w - computed.padding.left - computed.padding.right).max(0.0);
-                    let inner_h =
-                        (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
-
-                    let default_style = TextStyle::default();
-                    let (text_style, cursor, selection, preedit_range, spans) =
-                        if let Some(info) = node.get_text_userdata::<TextRenderInfo>(context) {
-                            (
-                                &info.style,
-                                info.cursor,
-                                info.selection,
-                                info.preedit_range,
-                                &info.spans[..],
-                            )
-                        } else if let Some(style) = node.get_text_userdata::<TextStyle>(context) {
-                            (style, None, None, None, &[][..])
-                        } else {
-                            (&default_style, None, None, None, &[][..])
-                        };
-
-                    let text_ctx_ref = &mut *text_ctx;
-                    let layout_entry = text_ctx_ref.get_or_create_layout(
-                        text,
-                        text_style,
-                        inner_w,
-                        selection,
-                        preedit_range,
-                        spans,
-                    );
-                    let layout = &layout_entry.layout;
-                    let actual_text_width = layout_entry.actual_text_width;
-                    let actual_text_height = layout_entry.actual_text_height;
-
-                    let horizontal_offset = match text_style.alignment {
-                        parley::layout::Alignment::Center => {
-                            ((inner_w - actual_text_width) / 2.0).max(0.0)
+                    if let Some((data, fcaret)) = Self::prepare_one_command(
+                        &mut self.node_glyphs,
+                        self.frame,
+                        atlas,
+                        queue,
+                        &mut text_ctx,
+                        context,
+                        &cmd,
+                        scale_factor,
+                        &mut text_instances,
+                    ) {
+                        if fcaret.is_some() {
+                            focused_caret = fcaret;
                         }
-                        parley::layout::Alignment::End | parley::layout::Alignment::Right => {
-                            (inner_w - actual_text_width).max(0.0)
-                        }
-                        _ => 0.0,
-                    };
-
-                    let vertical_offset = match text_style.vertical_alignment {
-                        crate::style::VerticalAlignment::Top => 0.0,
-                        crate::style::VerticalAlignment::Center => {
-                            ((inner_h - actual_text_height) / 2.0).max(0.0)
-                        }
-                        crate::style::VerticalAlignment::Bottom => {
-                            (inner_h - actual_text_height).max(0.0)
-                        }
-                    };
-
-                    let text_x = computed.x + computed.padding.left + horizontal_offset
-                        - constraints.scroll.x;
-                    let text_y =
-                        computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
-
-                    let NodeRenderState {
-                        alpha,
-                        clip_text: text_effects,
-                    } = node_render_state(context, node);
-
-                    // Text that is only moved stays on the pixel grid: the move is
-                    // folded into its origin before snapping. Any other transform
-                    // is applied on the GPU to glyphs placed in layout space.
-                    let world = cmd.transform().scaled_space(scale_factor);
-                    let moved_only = world.is_translation();
-                    let (shift_x, shift_y, instance_transform, instance_translate) = if moved_only {
-                        (world.e, world.f, [1.0, 0.0, 0.0, 1.0], [0.0, 0.0])
-                    } else {
-                        (
-                            0.0,
-                            0.0,
-                            [world.a, world.b, world.c, world.d],
-                            [world.e, world.f],
-                        )
-                    };
-
-                    // Glyph bitmaps are sampled with linear filtering, so they are
-                    // only sharp when their quads sit on whole pixels. The origin is
-                    // split into a pixel column and a quarter-pixel phase; glyphs
-                    // are rasterised for their phase and placed on whole pixels
-                    // from that column (at most a quarter pixel off their exact
-                    // position). Baselines are rounded at placement below.
-                    let base_x = text_x * scale_factor + shift_x;
-                    let base_y = text_y * scale_factor + shift_y;
-                    let base_quarters = (base_x * 4.0).round();
-                    let phase = (base_quarters as i64).rem_euclid(4) as u8;
-                    let pixel_x = (base_quarters - phase as f32) * 0.25;
-
-                    let fresh;
-                    let glyphs: &[CachedGlyph] = if let Some(eff) = text_effects {
-                        // Coloured by an ancestor's background: not cached.
-                        let mut out = Vec::new();
-                        build_glyphs(
-                            &mut out,
-                            layout,
-                            scale_factor,
-                            phase,
-                            Some((eff, actual_text_width, actual_text_height)),
-                            atlas,
-                            queue,
-                            &mut text_ctx_ref.scale_cx,
-                        );
-                        fresh = out;
-                        &fresh
-                    } else {
-                        let entry = self.node_glyphs.entry(node).or_insert_with(|| NodeGlyphs {
-                            layout: layout_entry.clone(),
-                            scale_factor,
-                            phase,
-                            frame: 0,
-                            stale: true,
-                            glyphs: Vec::new(),
-                        });
-                        if entry.stale
-                            || !Arc::ptr_eq(&entry.layout, &layout_entry)
-                            || entry.scale_factor != scale_factor
-                            || entry.phase != phase
-                        {
-                            entry.layout = layout_entry.clone();
-                            entry.scale_factor = scale_factor;
-                            entry.phase = phase;
-                            entry.stale = false;
-                            entry.glyphs.clear();
-                            build_glyphs(
-                                &mut entry.glyphs,
-                                layout,
-                                scale_factor,
-                                phase,
-                                None,
-                                atlas,
-                                queue,
-                                &mut text_ctx_ref.scale_cx,
-                            );
-                        }
-                        entry.frame = self.frame;
-                        &entry.glyphs
-                    };
-
-                    // Transformed text (scaled, turned) is resampled anyway: it
-                    // keeps its exact baseline so it moves smoothly.
-                    for g in glyphs {
-                        let mut color = g.color;
-                        color[3] *= alpha;
-                        let baseline = base_y + g.baseline;
-                        let baseline = if moved_only {
-                            baseline.round()
-                        } else {
-                            baseline
-                        };
-                        text_instances.push(TextInstance {
-                            pos: [pixel_x + g.x, baseline + g.y],
-                            size: [g.w, g.h],
-                            uv_pos: g.uv_pos,
-                            uv_size: g.uv_size,
-                            color,
-                            transform: instance_transform,
-                            translate: instance_translate,
-                            _pad: [0.0; 2],
-                        });
+                        self.retained_text_cmds.push((cmd_index, cmd.node()));
+                        self.retained_ranges.insert(cmd_index, data);
                     }
 
-                    // 2. Caret geometry
-                    let mut caret_rect = None;
-                    if let Some(c) = cursor {
-                        let cursor_layout =
-                            Cursor::from_byte_index(layout, c, Affinity::Downstream);
-                        let geom = cursor_layout.geometry(layout, 1.0);
-                        let mut ch = (geom.y1 - geom.y0) as f32;
-                        if ch <= 0.0 {
-                            ch = layout.height();
-                        }
-                        if ch <= 0.0 {
-                            ch = text_style.font_px(&units);
-                        }
-                        caret_rect = Some([
-                            text_x + geom.x0 as f32,
-                            text_y + geom.y0 as f32,
-                            (geom.x1 - geom.x0) as f32,
-                            ch,
-                        ]);
-                    }
-
-                    // 3. Selection geometry
-                    let mut selection_rects = Vec::new();
-                    if let Some((start, end)) = selection {
-                        let start_cursor =
-                            Cursor::from_byte_index(layout, start, Affinity::Downstream);
-                        let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
-
-                        let selection_obj = Selection::new(start_cursor, end_cursor);
-                        for rect in selection_obj.geometry(layout) {
-                            selection_rects.push([
-                                text_x + rect.0.x0 as f32,
-                                text_y + rect.0.y0 as f32,
-                                (rect.0.x1 - rect.0.x0) as f32,
-                                (rect.0.y1 - rect.0.y0) as f32,
-                            ]);
-                        }
-                    }
-
-                    // 4. Strikethrough geometry
-                    let mut strikethroughs: Vec<DecorationLine> = Vec::new();
-                    for line in layout.lines() {
-                        for item in line.items() {
-                            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                                continue;
-                            };
-
-                            if let Some(ref decor) = glyph_run.style().strikethrough {
-                                let font_size = glyph_run.run().font_size();
-                                let base_y = glyph_run.baseline();
-                                let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
-                                let offset = decor.offset.unwrap_or(font_size * 0.28);
-                                let line_y = text_y + base_y - offset - (thickness * 0.5);
-                                let run_x = text_x + glyph_run.offset();
-                                let run_w = glyph_run.advance();
-                                let color: [f32; 4] = decor.brush.into();
-
-                                if run_w > 0.0 {
-                                    if let Some(last) = strikethroughs.last_mut()
-                                        && (last.rect[1] - line_y).abs() < 0.2
-                                        && (last.rect[3] - thickness).abs() < 0.2
-                                        && last.color == color
-                                        && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
-                                    {
-                                        last.rect[2] = (run_x + run_w) - last.rect[0];
-                                        continue;
-                                    }
-
-                                    strikethroughs.push(DecorationLine {
-                                        rect: [run_x, line_y, run_w, thickness],
-                                        color,
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    // 5. Underline geometry
-                    let mut underlines: Vec<DecorationLine> = Vec::new();
-                    for line in layout.lines() {
-                        for item in line.items() {
-                            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                                continue;
-                            };
-
-                            if let Some(ref decor) = glyph_run.style().underline {
-                                let font_size = glyph_run.run().font_size();
-                                let base_y = glyph_run.baseline();
-                                let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
-                                let offset = decor.offset.unwrap_or(font_size * 0.12);
-                                let line_y = text_y + base_y + offset;
-                                let run_x = text_x + glyph_run.offset();
-                                let run_w = glyph_run.advance();
-                                let color: [f32; 4] = decor.brush.into();
-
-                                if run_w > 0.0 {
-                                    if let Some(last) = underlines.last_mut()
-                                        && (last.rect[1] - line_y).abs() < 0.2
-                                        && (last.rect[3] - thickness).abs() < 0.2
-                                        && last.color == color
-                                        && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
-                                    {
-                                        last.rect[2] = (run_x + run_w) - last.rect[0];
-                                        continue;
-                                    }
-
-                                    underlines.push(DecorationLine {
-                                        rect: [run_x, line_y, run_w, thickness],
-                                        color,
-                                    });
-                                }
-                            }
-                        }
-                    }
-
-                    // 6. Preedit underline geometry
-                    if let Some((start, end)) = preedit_range
-                        && start < end
-                        && underlines.is_empty()
-                    {
-                        let start_cursor =
-                            Cursor::from_byte_index(layout, start, Affinity::Downstream);
-                        let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
-
-                        let selection_obj = Selection::new(start_cursor, end_cursor);
-                        let thickness = (text_style.font_px(&units) * 0.08).max(1.5);
-                        for rect in selection_obj.geometry(layout) {
-                            let u_x = text_x + rect.0.x0 as f32;
-                            let u_y = text_y + rect.0.y1 as f32 - (thickness * 0.5);
-                            let u_w = (rect.0.x1 - rect.0.x0) as f32;
-                            let u_h = thickness;
-                            underlines.push(DecorationLine {
-                                rect: [u_x, u_y, u_w, u_h],
-                                color: text_style.color.into(),
-                            });
-                        }
-                    }
-
-                    let end = text_instances.len() as u32;
-
-                    if Some(cmd.node()) == context.focused_node() {
-                        // Where the caret is drawn, for the input method's popup.
-                        focused_caret = caret_rect.map(|[x, y, w, h]| {
-                            let b = cmd.transform().bounds(crate::style::Rect { x, y, w, h });
-                            [b.x, b.y, b.w, b.h]
-                        });
-                    }
-
-                    text_ranges.insert(
-                        cmd_index,
-                        RenderTextData {
-                            glyphs: (start as usize)..(end as usize),
-                            selections: selection_rects,
-                            strikethroughs,
-                            underlines,
-                            caret: caret_rect,
-                            style: text_style.clone(),
-                            alpha,
-                            transform: cmd.transform(),
-                        },
-                    );
                     if atlas.overflowed && attempt == 0 {
                         break;
                     }
@@ -485,7 +675,8 @@ impl TextBatch {
                     self.node_glyphs.clear();
                     self.atlas_generation = atlas.generation;
                     text_instances.clear();
-                    text_ranges.clear();
+                    self.retained_ranges.clear();
+                    self.retained_text_cmds.clear();
                     focused_caret = None;
                     continue;
                 }
@@ -530,7 +721,33 @@ impl TextBatch {
         }
 
         self.scratch_instances = text_instances;
-        (text_ranges, focused_caret)
+        self.last_focused_caret = focused_caret;
+        self.last_focused_node = context.focused_node();
+        self.last_scale_factor = scale_factor;
+        self.last_render_list_gen = render_list_gen;
+        self.retained_valid = !no_cache;
+        let dirty_cmds = self.retained_text_cmds.iter().map(|(i, _)| *i).collect();
+        TextPrepareOutput {
+            focused_caret,
+            decorations_changed: true,
+            dirty_cmds,
+            full_rebuild: true,
+        }
+    }
+}
+
+fn has_dirty_effect_ancestor(context: &crate::Context, mut node: crate::Node) -> bool {
+    if context.dirty_effects.is_empty() {
+        return false;
+    }
+    loop {
+        if context.dirty_effects.contains(&node) {
+            return true;
+        }
+        let Some(parent) = node.parent(context) else {
+            return false;
+        };
+        node = parent;
     }
 }
 

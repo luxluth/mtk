@@ -47,6 +47,11 @@ pub(crate) struct RenderTimings {
     /// times the box shader runs over each pixel, on average).
     pub quads: u32,
     pub quad_area: f32,
+    /// Percentage of the viewport damaged this frame, number of damage rects,
+    /// and draw batches recorded.
+    pub damage_pct: f32,
+    pub damage_rects: u32,
+    pub draw_batches: u32,
     /// GPU time of the most recently completed frame (lags a frame or two),
     /// when the GPU supports timestamp queries.
     pub gpu: Option<Duration>,
@@ -71,6 +76,7 @@ pub(crate) struct FrameStats {
     /// Blurred content groups blurred again and reused from cache.
     blur_groups: u32,
     blur_groups_cached: u32,
+    damage_pct_total: f64,
     /// Input and message handling since the previous frame.
     events_time: Duration,
     events: u32,
@@ -92,6 +98,7 @@ impl FrameStats {
             gpu_frames: 0,
             blur_groups: 0,
             blur_groups_cached: 0,
+            damage_pct_total: 0.0,
             events_time: Duration::ZERO,
             events: 0,
         }
@@ -142,6 +149,7 @@ impl FrameStats {
         }
         self.blur_groups += render.blur_groups;
         self.blur_groups_cached += render.blur_groups_cached;
+        self.damage_pct_total += render.damage_pct as f64;
         let (events_time, events) = (self.events_time, self.events);
         self.events_time = Duration::ZERO;
         self.events = 0;
@@ -172,7 +180,7 @@ impl FrameStats {
                 line += &format!(" {name} {}", ms(*d));
             }
             line += &format!(
-                " render {} (acquire {} text {} uploads {} encode {} submit {}) | quads {} ({:.1}x window) glyphs {} canvases {} blurs {}+{} cached svg {}+{} async images {}",
+                " render {} (acquire {} text {} uploads {} encode {} submit {}) | quads {} ({:.1}x window) batches {} damage {:.0}% ({} rects) glyphs {} canvases {} blurs {}+{} cached svg {}+{} async images {}",
                 ms(render_total),
                 ms(render.acquire),
                 ms(render.text),
@@ -181,6 +189,9 @@ impl FrameStats {
                 ms(render.submit),
                 render.quads,
                 render.quad_area,
+                render.draw_batches,
+                render.damage_pct,
+                render.damage_rects,
                 render.glyphs,
                 render.canvases,
                 render.blur_groups,
@@ -195,7 +206,7 @@ impl FrameStats {
         let elapsed = now - self.window_start;
         if elapsed >= Duration::from_secs(1) {
             eprintln!(
-                "[mtk frames] {:.1}s: {} frames, avg work {}, worst work {}, worst gap {}, avg gpu {}, worst gpu {}, blurs {}+{} cached, {} reported",
+                "[mtk frames] {:.1}s: {} frames, avg work {}, worst work {}, worst gap {}, avg gpu {}, worst gpu {}, avg damage {:.1}%, blurs {}+{} cached, {} reported",
                 elapsed.as_secs_f32(),
                 self.frames,
                 ms(self.work_total / self.frames.max(1)),
@@ -203,6 +214,7 @@ impl FrameStats {
                 ms(self.worst_gap),
                 ms(self.gpu_total / self.gpu_frames.max(1)),
                 ms(self.worst_gpu),
+                self.damage_pct_total / self.frames.max(1) as f64,
                 self.blur_groups,
                 self.blur_groups_cached,
                 self.reported,
@@ -218,6 +230,7 @@ impl FrameStats {
             self.gpu_frames = 0;
             self.blur_groups = 0;
             self.blur_groups_cached = 0;
+            self.damage_pct_total = 0.0;
         }
     }
 }

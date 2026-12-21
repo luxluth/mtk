@@ -1,15 +1,16 @@
 pub mod cache;
 pub use cache::{CacheKey, ImageCache, downscale_rgba8};
 
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Cursor;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 
 static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SVG_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Sizing and aspect-ratio behavior for images and SVGs within layout bounds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ObjectFit {
     /// The image is scaled to maintain its aspect ratio while fitting within the element's content box.
     #[default]
@@ -298,6 +299,33 @@ impl std::fmt::Debug for SvgData {
 static SVG_FONTS: std::sync::LazyLock<resvg::usvg::FontdbResolver> =
     std::sync::LazyLock::new(|| resvg::usvg::FontdbResolver::new(load_svg_font_db));
 
+struct SvgCacheKey {
+    source: Arc<[u8]>,
+    css: Option<String>,
+}
+
+impl Hash for SvgCacheKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.source.as_ref().hash(state);
+        self.css.as_deref().hash(state);
+    }
+}
+
+const SVG_PARSE_CACHE_MAX: usize = 512;
+const SVG_CACHE_HASHER: foldhash::fast::FixedState =
+    foldhash::fast::FixedState::with_seed(0x5356_475f_4341_4348);
+
+static SVG_PARSE_CACHE: LazyLock<
+    Mutex<hashbrown::HashMap<SvgCacheKey, SvgData, foldhash::fast::FixedState>>,
+> = LazyLock::new(|| Mutex::new(hashbrown::HashMap::with_hasher(SVG_CACHE_HASHER)));
+
+fn svg_cache_hash(bytes: &[u8], css: Option<&str>) -> u64 {
+    let mut h = SVG_CACHE_HASHER.build_hasher();
+    bytes.hash(&mut h);
+    css.hash(&mut h);
+    h.finish()
+}
+
 /// Loads the system fonts and maps the CSS generic families to installed ones.
 ///
 /// fontdb maps `serif`, `sans-serif` and `monospace` to Times New Roman, Arial
@@ -386,8 +414,7 @@ impl SvgData {
 
     /// Parses an SVG from byte slice.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let opt = resvg::usvg::Options::default();
-        Self::from_bytes_with_options(bytes, opt)
+        Self::from_bytes_cached(bytes, None)
     }
 
     /// Parses an SVG from byte slice with a default `currentColor` CSS value.
@@ -397,13 +424,53 @@ impl SvgData {
 
     /// Parses an SVG from byte slice with dynamic CSS styling.
     pub fn from_bytes_with_style(bytes: &[u8], style: &SvgStyle) -> Result<Self, String> {
-        let opt = resvg::usvg::Options {
-            style_sheet: style.to_css(),
-            ..Default::default()
-        };
-        let mut data = Self::from_bytes_with_options(bytes, opt)?;
+        let mut data = Self::from_bytes_cached(bytes, Some(style))?;
         data.style = style.clone();
         Ok(data)
+    }
+
+    fn from_bytes_cached(bytes: &[u8], style: Option<&SvgStyle>) -> Result<Self, String> {
+        let css = style.and_then(|s| (*s != SvgStyle::default()).then(|| s.to_css()).flatten());
+        let hash = svg_cache_hash(bytes, css.as_deref());
+
+        if let Some(cached) = {
+            let cache = SVG_PARSE_CACHE.lock().unwrap();
+            cache
+                .raw_entry()
+                .from_hash(hash, |k| {
+                    k.source.as_ref() == bytes && k.css.as_deref() == css.as_deref()
+                })
+                .map(|(_, v)| v.clone())
+        } {
+            return Ok(cached);
+        }
+
+        let opt = resvg::usvg::Options {
+            style_sheet: css.clone(),
+            ..Default::default()
+        };
+        let parsed = Self::from_bytes_with_options(bytes, opt)?;
+
+        let mut cache = SVG_PARSE_CACHE.lock().unwrap();
+        if cache.len() >= SVG_PARSE_CACHE_MAX {
+            cache.clear();
+        }
+        cache
+            .raw_entry_mut()
+            .from_hash(hash, |k| {
+                k.source.as_ref() == bytes && k.css.as_deref() == css.as_deref()
+            })
+            .or_insert_with(|| {
+                (
+                    SvgCacheKey {
+                        source: Arc::clone(&parsed.source),
+                        css,
+                    },
+                    parsed.clone(),
+                )
+            });
+
+        Ok(parsed)
     }
 
     /// Parses an SVG from byte slice with explicit `usvg::Options`.
@@ -973,5 +1040,21 @@ mod tests {
             .expect("Must return unscaled original");
         assert_eq!(retrieved.width, 24);
         assert_eq!(retrieved.height, 24);
+    }
+
+    #[test]
+    fn test_svg_parse_cache_reuses_id_and_tree() {
+        let svg_str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>"#;
+        let a = SvgData::from_str(svg_str).unwrap();
+        let b = SvgData::from_str(svg_str).unwrap();
+        assert_eq!(a.id, b.id);
+        assert!(Arc::ptr_eq(&a.tree, &b.tree));
+
+        let red = Color::from_rgba8(255, 0, 0, 255);
+        let c = SvgData::from_str_with_color(svg_str, red).unwrap();
+        let d = a.with_color(red).unwrap();
+        assert_ne!(a.id, c.id);
+        assert_eq!(c.id, d.id);
+        assert!(Arc::ptr_eq(&c.tree, &d.tree));
     }
 }

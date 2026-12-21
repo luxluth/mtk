@@ -586,6 +586,7 @@ pub(crate) struct ContentBlur {
     format: wgpu::TextureFormat,
     /// Window-sized: each group is drawn here before it is blurred.
     scratch: Option<Target>,
+    scratch_needs_clear: bool,
     /// Pool of reusable blur targets keyed by group root node across frames.
     pub slots: Vec<Slot>,
     /// Maps each group index `g` in the current `BlurPlan` to its index in `slots`.
@@ -633,6 +634,7 @@ impl ContentBlur {
             pipeline,
             format,
             scratch: None,
+            scratch_needs_clear: true,
             slots: Vec::new(),
             group_slots: Vec::new(),
         }
@@ -663,7 +665,7 @@ impl ContentBlur {
         screen_h: u32,
         groups: &[GroupPlan],
     ) {
-        Target::ensure(
+        if Target::ensure(
             &mut self.scratch,
             device,
             texture_layout,
@@ -673,7 +675,9 @@ impl ContentBlur {
             screen_h.max(1),
             true,
             "Content Blur Scratch",
-        );
+        ) {
+            self.scratch_needs_clear = true;
+        }
 
         // Release slots whose blurred root node is no longer in this frame's plan.
         for slot in &mut self.slots {
@@ -757,6 +761,10 @@ impl ContentBlur {
         &self.scratch.as_ref().expect("prepared").view
     }
 
+    pub fn take_scratch_needs_clear(&mut self) -> bool {
+        std::mem::replace(&mut self.scratch_needs_clear, false)
+    }
+
     /// Blurs what was drawn into the scratch texture for `group` into
     /// `slots[slot_idx].out`.
     pub fn blur(
@@ -769,7 +777,7 @@ impl ContentBlur {
         let scratch = self.scratch.as_ref().expect("prepared");
         let slot = &self.slots[slot_idx];
         let (tmp, out) = (slot.tmp(), slot.out());
-        let [x, y, _, _] = group.bounds;
+        let [x, y, w, h] = group.bounds;
         let k = group.downscale as f32;
         let (tmp_w, tmp_h) = group.tmp_size();
         let passes = [
@@ -784,7 +792,7 @@ impl ContentBlur {
                     src_scale: [k, 1.0],
                     src_size: [scratch.width as f32, scratch.height as f32],
                     dir: [1.0, 0.0],
-                    src_valid: [0.0, 0.0, scratch.width as f32, scratch.height as f32],
+                    src_valid: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
                     sigma: group.sigma,
                     _pad: [0.0; 3],
                 },
