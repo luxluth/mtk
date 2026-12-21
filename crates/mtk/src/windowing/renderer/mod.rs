@@ -140,6 +140,8 @@ struct RetainedScene {
     blur_roots: std::collections::HashSet<crate::Node>,
     /// Nodes inside any `ContentBlur` group.
     blurred_members: std::collections::HashSet<crate::Node>,
+    /// Nodes that emitted `ScrollbarV` or `ScrollbarH` in `top`.
+    scrollbar_nodes: std::collections::HashSet<crate::Node>,
 }
 
 struct RetainPatchResult {
@@ -3014,6 +3016,7 @@ fn prepare_items_retained(
         ret.node_clip_text.clear();
         ret.blur_roots.clear();
         ret.blurred_members.clear();
+        ret.scrollbar_nodes.clear();
     }
 
     let mut k = 0;
@@ -3070,6 +3073,11 @@ fn prepare_items_retained(
                             // Empty DrawQuad (e.g. transparent container): still track it.
                             ret.quad_slots.insert(node, (i, q_start, 0, b_start));
                         }
+                    } else if matches!(
+                        cmds[i].kind(),
+                        RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH
+                    ) {
+                        ret.scrollbar_nodes.insert(node);
                     }
                 }
             } else {
@@ -3274,10 +3282,11 @@ fn try_retain_and_patch_scene(
         }
     }
 
-    // If any affected node or dirty text command is inside a ContentBlur group, fall back.
+    // If any affected node or dirty text command is inside a ContentBlur group,
+    // or has scrollbar quads (whose quad slots are not tracked per-node), fall back.
     if affected
         .iter()
-        .any(|n| retained.blurred_members.contains(n))
+        .any(|n| retained.blurred_members.contains(n) || retained.scrollbar_nodes.contains(n))
         || text_out.dirty_cmds.iter().any(|&ci| {
             cmds.get(ci)
                 .is_some_and(|c| retained.blurred_members.contains(&c.node()))
@@ -8890,6 +8899,111 @@ mod dirty_caching_tests {
         assert!(
             pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
             "child remove should use Partial damage, got {:.2}%",
+            pipe_cached.last_damage_pct
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_scroll_and_style_change_match_uncached_pixel_for_pixel() {
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, 400, 400, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, 400, 400, true);
+
+        let setup = || {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(400.0))
+                .height(Size::px(400.0))
+                .bg_color(Color::from_rgba8(245, 245, 248, 255))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            let scroll_box = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(20.0))
+                .width(Size::px(200.0))
+                .height(Size::px(200.0))
+                .bg_color(Color::from_rgba8(255, 255, 255, 255))
+                .overflow(crate::style::Overflow::Scroll)
+                .apply_to_node(&mut ctx, scroll_box);
+            scroll_box.set_scrollbar_style(
+                &mut ctx,
+                crate::ScrollbarStyle {
+                    width: 6.0,
+                    margin: 4.0,
+                    gap: 3.0,
+                    thumb_color: Color::from_rgba8(140, 140, 150, 255),
+                    track_color: Some(Color::from_rgba8(230, 230, 235, 255)),
+                    visibility: crate::style::ScrollbarVisibility::Auto,
+                    ..Default::default()
+                },
+            );
+            root.append(&mut ctx, scroll_box);
+
+            // Child content leaves a right gap before the scrollbar strip (matching Artist card).
+            for i in 0..8 {
+                let row = ctx.create_node();
+                Style::new()
+                    .position(
+                        PositionStrategy::absolute()
+                            .left(10.0)
+                            .top(10.0 + i as f32 * 60.0),
+                    )
+                    .width(Size::px(150.0))
+                    .height(Size::px(45.0))
+                    .bg_color(Color::from_rgba8(
+                        40 + i as u8 * 20,
+                        100,
+                        200 - i as u8 * 15,
+                        255,
+                    ))
+                    .apply_to_node(&mut ctx, row);
+                scroll_box.append(&mut ctx, row);
+            }
+
+            (ctx, scroll_box)
+        };
+
+        let (mut ctx_c, sb_c) = setup();
+        let (mut ctx_u, sb_u) = setup();
+
+        // Warmup at top
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u);
+
+        // Scroll to middle, bottom, and back to top
+        for y in [100.0f32, 250.0, 0.0] {
+            sb_c.update_constraints(&mut ctx_c, |c| c.scroll.y = y);
+            sb_u.update_constraints(&mut ctx_u, |c| c.scroll.y = y);
+            let (px_c, _) = pipe_cached.render(&mut ctx_c);
+            let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+            assert_eq!(px_c, px_u, "scrollbar mismatch at scroll.y={y}");
+            assert!(
+                pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+                "scroll.y={y} should use Partial damage, got {:.2}%",
+                pipe_cached.last_damage_pct
+            );
+        }
+
+        // Scrollbar style change must also match uncached pixel-for-pixel
+        for (sb, ctx) in [(sb_c, &mut ctx_c), (sb_u, &mut ctx_u)] {
+            sb.update_scrollbar_style(ctx, |s| {
+                s.thumb_color = Color::from_rgba8(30, 120, 230, 255);
+            });
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "scrollbar style change pixel mismatch");
+        assert!(
+            pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+            "scrollbar style change should use Partial damage, got {:.2}%",
             pipe_cached.last_damage_pct
         );
     }

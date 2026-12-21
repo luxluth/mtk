@@ -44,10 +44,18 @@ pub(crate) enum DamageDecision {
     Unchanged,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ScrollbarSnapshot {
+    rect: [f32; 4],
+    scroll: f32,
+    content_len: f32,
+}
+
 /// Tracks previous-frame physical screen ink per node to compute minimal damage rects.
 #[derive(Default)]
 pub(crate) struct DamageTracker {
     prev_ink: HashMap<Node, [f32; 4]>,
+    prev_scrollbars: HashMap<(Node, u8), ScrollbarSnapshot>,
     prev_order: Vec<(Node, u8)>,
     prev_cmd_set: HashSet<(Node, u8)>,
     prev_group_rects: HashMap<Node, [f32; 4]>,
@@ -79,6 +87,7 @@ impl DamageTracker {
         no_cache: bool,
     ) -> DamageDecision {
         let mut curr_ink: HashMap<Node, [f32; 4]> = HashMap::with_capacity(cmds.len());
+        let mut curr_scrollbars: HashMap<(Node, u8), ScrollbarSnapshot> = HashMap::new();
         let mut curr_order: Vec<(Node, u8)> = Vec::with_capacity(cmds.len());
         let mut curr_cmd_set: HashSet<(Node, u8)> = HashSet::with_capacity(cmds.len());
         let units = context.units();
@@ -90,7 +99,17 @@ impl DamageTracker {
 
         for cmd in cmds {
             let node = cmd.node();
-            if let Some(rect) = command_screen_ink(
+            if matches!(
+                cmd.kind(),
+                RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH
+            ) {
+                if let Some(snap) = scrollbar_snapshot(context, cmd, scale_factor, sw, sh) {
+                    let key = (node, cmd.kind() as u8);
+                    curr_order.push(key);
+                    curr_cmd_set.insert(key);
+                    curr_scrollbars.insert(key, snap);
+                }
+            } else if let Some(rect) = command_screen_ink(
                 context,
                 cmd,
                 scale_factor,
@@ -130,7 +149,7 @@ impl DamageTracker {
             || self.height != height
             || (self.scale_factor - scale_factor).abs() > 1e-6
             || self.atlas_gen != atlas_gen
-            || self.prev_ink.is_empty();
+            || (self.prev_ink.is_empty() && self.prev_scrollbars.is_empty());
 
         let focus_changed = self.prev_focused != context.focused_node();
         let highlight_changed = self.prev_highlight != context.highlight_node;
@@ -181,18 +200,46 @@ impl DamageTracker {
                     raw_rects.push(prev);
                 }
             }
-            for &key @ (node, _) in &curr_cmd_set {
-                if !self.prev_cmd_set.contains(&key)
+            let sb_v = RenderCommandKind::ScrollbarV as u8;
+            let sb_h = RenderCommandKind::ScrollbarH as u8;
+            for &key @ (node, kind) in &curr_cmd_set {
+                if kind != sb_v
+                    && kind != sb_h
+                    && !self.prev_cmd_set.contains(&key)
                     && let Some(&rect) = curr_ink.get(&node)
                 {
                     raw_rects.push(rect);
                 }
             }
-            for &key @ (node, _) in &self.prev_cmd_set {
-                if !curr_cmd_set.contains(&key)
+            for &key @ (node, kind) in &self.prev_cmd_set {
+                if kind != sb_v
+                    && kind != sb_h
+                    && !curr_cmd_set.contains(&key)
                     && let Some(&rect) = self.prev_ink.get(&node)
                 {
                     raw_rects.push(rect);
+                }
+            }
+            for (&key @ (node, _), &curr) in &curr_scrollbars {
+                match self.prev_scrollbars.get(&key) {
+                    Some(&prev) => {
+                        let moved = (prev.rect[0] - curr.rect[0]).abs() > 0.01
+                            || (prev.rect[1] - curr.rect[1]).abs() > 0.01
+                            || (prev.rect[2] - curr.rect[2]).abs() > 0.01
+                            || (prev.rect[3] - curr.rect[3]).abs() > 0.01;
+                        let scroll_changed = (prev.scroll - curr.scroll).abs() > 1e-4
+                            || (prev.content_len - curr.content_len).abs() > 0.01;
+                        if moved || scroll_changed || dirty_nodes.contains(&node) {
+                            raw_rects.push(prev.rect);
+                            raw_rects.push(curr.rect);
+                        }
+                    }
+                    None => raw_rects.push(curr.rect),
+                }
+            }
+            for (&key, &prev) in &self.prev_scrollbars {
+                if !curr_scrollbars.contains_key(&key) {
+                    raw_rects.push(prev.rect);
                 }
             }
             for &(root, curr, dirty) in group_rects {
@@ -222,6 +269,7 @@ impl DamageTracker {
         }
 
         self.prev_ink = curr_ink;
+        self.prev_scrollbars = curr_scrollbars;
         self.prev_order = curr_order;
         self.prev_cmd_set = curr_cmd_set;
         self.prev_group_rects = curr_group_rects;
@@ -416,6 +464,108 @@ fn command_screen_ink(
     y1 = y1.clamp(0.0, screen_h);
 
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+fn scrollbar_snapshot(
+    context: &crate::Context,
+    cmd: &RenderCommand<'_>,
+    scale: f32,
+    screen_w: f32,
+    screen_h: f32,
+) -> Option<ScrollbarSnapshot> {
+    use crate::style::ScrollbarVisibility;
+
+    let node = cmd.node();
+    let style = node.get_scrollbar_style(context).unwrap_or_default();
+    if style.visibility == ScrollbarVisibility::Never {
+        return None;
+    }
+
+    let c = cmd.computed();
+    let constraints = node.get_constraints(context).unwrap_or_default();
+    let (local, scroll, content_len) = match cmd.kind() {
+        RenderCommandKind::ScrollbarV => {
+            let content_h = node.compute_content_height(context).max(c.h);
+            let visible = match style.visibility {
+                ScrollbarVisibility::Always => true,
+                ScrollbarVisibility::Auto => content_h * scale > c.h * scale + 0.5,
+                ScrollbarVisibility::Never => false,
+            };
+            if !visible {
+                return None;
+            }
+            let pad_top = c.padding.top + c.border.top;
+            let pad_bot = c.padding.bottom + c.border.bottom;
+            let track_h = (c.h - pad_top - pad_bot).max(0.0);
+            if track_h <= 0.0 {
+                return None;
+            }
+            let x = c.x + c.w - c.border.right - style.width - style.margin;
+            let y = c.y + pad_top;
+            (
+                Rect {
+                    x,
+                    y,
+                    w: style.width.max(0.0),
+                    h: track_h,
+                },
+                constraints.scroll.y,
+                content_h,
+            )
+        }
+        RenderCommandKind::ScrollbarH => {
+            let content_w = c.content_w.max(c.w);
+            let visible = match style.visibility {
+                ScrollbarVisibility::Always => true,
+                ScrollbarVisibility::Auto => content_w * scale > c.w * scale + 0.5,
+                ScrollbarVisibility::Never => false,
+            };
+            if !visible {
+                return None;
+            }
+            let pad_left = c.padding.left + c.border.left;
+            let pad_right = c.padding.right + c.border.right;
+            let track_w = (c.w - pad_left - pad_right).max(0.0);
+            if track_w <= 0.0 {
+                return None;
+            }
+            let x = c.x + pad_left;
+            let y = c.y + c.h - c.border.bottom - style.width - style.margin;
+            (
+                Rect {
+                    x,
+                    y,
+                    w: track_w,
+                    h: style.width.max(0.0),
+                },
+                constraints.scroll.x,
+                content_w,
+            )
+        }
+        _ => return None,
+    };
+
+    let world = cmd.transform().bounds(local);
+    let mut x0 = world.x * scale - 2.0;
+    let mut y0 = world.y * scale - 2.0;
+    let mut x1 = (world.x + world.w) * scale + 2.0;
+    let mut y1 = (world.y + world.h) * scale + 2.0;
+    if cmd.has_clip() {
+        let cl = cmd.clip();
+        x0 = x0.max(cl.x * scale);
+        y0 = y0.max(cl.y * scale);
+        x1 = x1.min((cl.x + cl.w) * scale);
+        y1 = y1.min((cl.y + cl.h) * scale);
+    }
+    x0 = x0.clamp(0.0, screen_w);
+    y0 = y0.clamp(0.0, screen_h);
+    x1 = x1.clamp(0.0, screen_w);
+    y1 = y1.clamp(0.0, screen_h);
+    (x1 > x0 && y1 > y0).then_some(ScrollbarSnapshot {
+        rect: [x0, y0, x1, y1],
+        scroll,
+        content_len,
+    })
 }
 
 fn quad_draws_anything(eff: &crate::effects::Effects, computed: crate::layout::Computed) -> bool {
@@ -646,5 +796,65 @@ mod tests {
             tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
             DamageDecision::WarmScene
         ));
+    }
+
+    #[test]
+    fn test_scrollbar_scroll_damages_only_scrollbar_strip() {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .overflow(crate::Overflow::Scroll)
+            .apply_to_node(&mut ctx, root);
+        root.set_scrollbar_style(
+            &mut ctx,
+            crate::ScrollbarStyle {
+                width: 6.0,
+                margin: 2.0,
+                visibility: crate::style::ScrollbarVisibility::Auto,
+                ..Default::default()
+            },
+        );
+        ctx.root_attach(root);
+
+        let child = ctx.create_node();
+        Style::new()
+            .width(Size::px(100.0))
+            .height(Size::px(500.0))
+            .apply_to_node(&mut ctx, child);
+        root.append(&mut ctx, child);
+
+        macro_rules! rebuild {
+            () => {{
+                ctx.compute_layout(200.0, 200.0);
+                ctx.build_render_list(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 200.0,
+                });
+                ctx.render_list().collect::<Vec<_>>()
+            }};
+        }
+
+        let cmds = rebuild!();
+        let mut tracker = DamageTracker::default();
+        let empty = HashSet::new();
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
+        ));
+
+        root.update_constraints(&mut ctx, |c| c.scroll.y = 120.0);
+        let cmds = rebuild!();
+        let decision = tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false);
+        match decision {
+            DamageDecision::Partial(rects) => {
+                assert_eq!(rects.len(), 1);
+                assert!(rects[0].x >= 188 && rects[0].w <= 16);
+            }
+            other => panic!("expected Partial scrollbar strip damage, got {other:?}"),
+        }
     }
 }
