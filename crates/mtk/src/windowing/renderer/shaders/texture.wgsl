@@ -237,11 +237,19 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     let inside = all(raw_uv >= vec2<f32>(0.0)) && all(raw_uv <= vec2<f32>(1.0));
     sampled = sampled * imm.color * select(0.0, 1.0, inside);
 
-    let has_border = imm.border_widths.x > 0.0 || imm.border_widths.y > 0.0 || imm.border_widths.z > 0.0 || imm.border_widths.w > 0.0;
+    let bw = imm.border_widths;
+    let has_border = bw.x > 0.0 || bw.y > 0.0 || bw.z > 0.0 || bw.w > 0.0;
+    let is_inset = imm.shadow_inset > 0.5;
     let r = in.fragBorderRadii;
-    let edge = max(max(r.x, r.y), max(r.z, r.w)) + 2.0 * aa;
-    if !has_border && imm.shadow_color.a <= 0.0 && all(abs(p) < b - vec2<f32>(edge)) {
-        return vec4<f32>(sampled.rgb, sampled.a * in.fragAlpha);
+    let max_r = max(max(r.x, r.y), max(r.z, r.w));
+    let max_bw = max(max(bw.x, bw.y), max(bw.z, bw.w));
+    let edge = max_r + max_bw + 2.0 * aa;
+    if !(imm.shadow_color.a > 0.0 && is_inset) && all(abs(p) < b - vec2<f32>(edge)) {
+        let a = sampled.a * in.fragAlpha;
+        if a <= 0.001 {
+            return vec4<f32>(0.0);
+        }
+        return vec4<f32>(sampled.rgb, a);
     }
 
     let dist = sdRoundedBox(p, b, in.fragBorderRadii);
@@ -277,7 +285,6 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     let offset = imm.shadow_offset;
     let blur_radius = imm.shadow_blur;
     let spread_radius = imm.shadow_spread;
-    let is_inset = imm.shadow_inset > 0.5;
 
     // Box Shadow computation (Outer Drop Shadow and Inner Inset Shadow)
     var shadowColor = vec4<f32>(0.0, 0.0, 0.0, 0.0);

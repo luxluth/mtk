@@ -158,9 +158,10 @@ impl TextBatch {
         let text = node.get_text(context)?;
         let NodeRenderState {
             alpha,
+            full_alpha,
             clip_text: text_effects,
         } = node_render_state(context, node);
-        if alpha <= 0.0 {
+        if full_alpha <= 0.0 {
             return Some((
                 RenderTextData {
                     glyphs: (start as usize)..(start as usize),
@@ -562,7 +563,12 @@ impl TextBatch {
                             None => true,
                             Some(existing) => {
                                 let state = node_render_state(context, node);
-                                (state.alpha - existing.alpha).abs() > 1e-6
+                                let draw_alpha = if state.full_alpha <= 0.0 {
+                                    0.0
+                                } else {
+                                    state.alpha
+                                };
+                                (draw_alpha - existing.alpha).abs() > 1e-6
                                     || state.clip_text.is_some()
                                     || existing.had_clip_text
                             }
@@ -870,6 +876,7 @@ fn has_dirty_effect_ancestor(context: &crate::Context, mut node: crate::Node) ->
 /// the tree.
 pub(crate) struct NodeRenderState<'a> {
     pub alpha: f32,
+    pub full_alpha: f32,
     /// The nearest `background-clip: text` box, the node included.
     pub clip_text: Option<&'a crate::effects::Effects>,
 }
@@ -880,12 +887,20 @@ pub(crate) fn node_render_state(
 ) -> NodeRenderState<'_> {
     let mut state = NodeRenderState {
         alpha: 1.0,
+        full_alpha: 1.0,
         clip_text: None,
     };
+    let mut inside_blur = false;
     let mut curr = Some(node);
     while let Some(n) = curr {
         if let Some(eff) = context.effects.get(&n) {
-            state.alpha *= eff.opacity;
+            if eff.blur > 0.0 {
+                inside_blur = true;
+            }
+            state.full_alpha *= eff.opacity;
+            if !inside_blur {
+                state.alpha *= eff.opacity;
+            }
             if state.clip_text.is_none()
                 && eff.background_clip == crate::effects::BackgroundClip::Text
             {

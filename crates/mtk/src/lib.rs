@@ -1728,6 +1728,7 @@ mod tests {
                     width: 100,
                     height: 100,
                     pixels: std::sync::Arc::from([]),
+                    mipmaps: std::sync::Arc::new(std::sync::OnceLock::new()),
                 },
                 ObjectFit::Cover,
             ),

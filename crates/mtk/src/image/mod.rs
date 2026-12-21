@@ -4,7 +4,7 @@ pub use cache::{CacheKey, ImageCache, downscale_rgba8};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 static NEXT_IMAGE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SVG_ID: AtomicU64 = AtomicU64::new(1);
@@ -32,6 +32,7 @@ pub struct ImageData {
     pub width: u32,
     pub height: u32,
     pub pixels: Arc<[u8]>, // RGBA8 bytes: len = width * height * 4
+    pub(crate) mipmaps: Arc<OnceLock<Vec<(u32, u32, Vec<u8>)>>>,
 }
 
 impl std::fmt::Debug for ImageData {
@@ -61,6 +62,7 @@ impl ImageData {
             width,
             height,
             pixels: pixels.into(),
+            mipmaps: Arc::new(OnceLock::new()),
         })
     }
 
@@ -102,6 +104,7 @@ impl ImageData {
             width,
             height,
             pixels: pixels.into(),
+            mipmaps: Arc::new(OnceLock::new()),
         })
     }
 
@@ -172,6 +175,93 @@ impl ImageData {
         };
         ImageCache::global().load_async_keyed(key, Some(on_complete));
     }
+
+    /// Returns the precomputed RGBA8 mipmap chain, computing and caching it on first access.
+    pub(crate) fn mipmaps(&self) -> &[(u32, u32, Vec<u8>)] {
+        self.mipmaps.get_or_init(|| {
+            generate_rgba8_mipmaps(self.width.max(1), self.height.max(1), &self.pixels)
+        })
+    }
+
+    /// Precomputes and caches the RGBA8 mipmap chain (intended for background decode workers).
+    pub(crate) fn precompute_mipmaps(&self) {
+        let _ = self.mipmaps();
+    }
+
+    /// Returns the total byte size of already-computed mipmaps, or `0` if not yet generated.
+    pub(crate) fn mipmap_bytes(&self) -> usize {
+        self.mipmaps
+            .get()
+            .map_or(0, |mips| mips.iter().map(|(_, _, p)| p.len()).sum())
+    }
+}
+
+/// Generates a full RGBA8 mipmap chain from `base_pixels` (`width` × `height` × 4).
+pub(crate) fn generate_rgba8_mipmaps(
+    width: u32,
+    height: u32,
+    base_pixels: &[u8],
+) -> Vec<(u32, u32, Vec<u8>)> {
+    let mut mips: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut cur_w = width;
+    let mut cur_h = height;
+
+    while cur_w > 1 || cur_h > 1 {
+        let next_w = (cur_w / 2).max(1);
+        let next_h = (cur_h / 2).max(1);
+        let mut next_pixels = vec![0u8; (next_w * next_h * 4) as usize];
+        let src: &[u8] = mips.last().map_or(base_pixels, |(_, _, p)| p.as_slice());
+
+        let interior_w = (cur_w / 2).min(next_w);
+        let interior_h = (cur_h / 2).min(next_h);
+
+        for y in 0..next_h {
+            let src_y0 = y * 2;
+            let src_y1 = (src_y0 + 1).min(cur_h - 1);
+            let row0 = (src_y0 * cur_w * 4) as usize;
+            let row1 = (src_y1 * cur_w * 4) as usize;
+            let dst_row = (y * next_w * 4) as usize;
+
+            if y < interior_h {
+                for x in 0..interior_w as usize {
+                    let s0 = row0 + x * 8;
+                    let s1 = row1 + x * 8;
+                    let d = dst_row + x * 4;
+                    for c in 0..4 {
+                        let sum = src[s0 + c] as u32
+                            + src[s0 + 4 + c] as u32
+                            + src[s1 + c] as u32
+                            + src[s1 + 4 + c] as u32;
+                        next_pixels[d + c] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+
+            let start_x = if y < interior_h { interior_w } else { 0 };
+            for x in start_x..next_w {
+                let src_x0 = (x * 2).min(cur_w - 1);
+                let src_x1 = (src_x0 + 1).min(cur_w - 1);
+                let p00 = row0 + (src_x0 * 4) as usize;
+                let p10 = row0 + (src_x1 * 4) as usize;
+                let p01 = row1 + (src_x0 * 4) as usize;
+                let p11 = row1 + (src_x1 * 4) as usize;
+                let d = dst_row + (x * 4) as usize;
+                for c in 0..4 {
+                    let sum = src[p00 + c] as u32
+                        + src[p10 + c] as u32
+                        + src[p01 + c] as u32
+                        + src[p11 + c] as u32;
+                    next_pixels[d + c] = ((sum + 2) >> 2) as u8;
+                }
+            }
+        }
+
+        mips.push((next_w, next_h, next_pixels));
+        cur_w = next_w;
+        cur_h = next_h;
+    }
+
+    mips
 }
 
 use crate::colors::Color;
@@ -1056,5 +1146,58 @@ mod tests {
         assert_ne!(a.id, c.id);
         assert_eq!(c.id, d.id);
         assert!(Arc::ptr_eq(&c.tree, &d.tree));
+    }
+
+    #[test]
+    fn test_generate_rgba8_mipmaps_even_and_odd() {
+        let even = vec![200u8; 4 * 4 * 4];
+        let even_mips = generate_rgba8_mipmaps(4, 4, &even);
+        assert_eq!(even_mips.len(), 2);
+        assert_eq!(
+            (even_mips[0].0, even_mips[0].1, even_mips[0].2.len()),
+            (2, 2, 16)
+        );
+        assert_eq!(
+            (even_mips[1].0, even_mips[1].1, even_mips[1].2.len()),
+            (1, 1, 4)
+        );
+        assert!(even_mips[1].2.iter().all(|&v| v == 200));
+
+        let odd = vec![100u8; 3 * 5 * 4];
+        let odd_mips = generate_rgba8_mipmaps(3, 5, &odd);
+        assert_eq!(odd_mips.len(), 2);
+        assert_eq!((odd_mips[0].0, odd_mips[0].1), (1, 2));
+        assert_eq!((odd_mips[1].0, odd_mips[1].1), (1, 1));
+        assert!(odd_mips.iter().all(|(_, _, p)| p.iter().all(|&v| v == 100)));
+    }
+
+    #[test]
+    fn test_load_async_keyed_precomputes_mipmaps() {
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("mtk_mipmap_async_{}.ppm", std::process::id()));
+        // Write a tiny valid 4x4 PNG via zune-core/simple raw? Or use a valid PNG headerless? Let's write a 4x4 PPM or BMP or PNG!
+        // zune-image supports PPM (P6)!
+        let mut ppm = b"P6\n4 4\n255\n".to_vec();
+        ppm.extend(std::iter::repeat_n(128u8, 4 * 4 * 3));
+        std::fs::write(&path, ppm).unwrap();
+
+        let cache = ImageCache::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        cache.load_async_keyed(
+            CacheKey {
+                path: path.clone(),
+                max_dim: None,
+            },
+            Some(move |res| {
+                let _ = tx.send(res);
+            }),
+        );
+        let data = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(data.mipmaps.get().is_some());
+        assert_eq!(data.mipmaps().len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 }

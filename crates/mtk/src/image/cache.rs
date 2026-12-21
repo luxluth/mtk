@@ -433,7 +433,7 @@ fn insert_entry_internal(
     key: CacheKey,
     data: ImageData,
 ) {
-    let byte_size = data.pixels.len() + std::mem::size_of::<CacheEntry>();
+    let byte_size = data.pixels.len() + data.mipmap_bytes() + std::mem::size_of::<CacheEntry>();
     evict_to_fit_internal(entries, current_bytes, max_bytes, byte_size);
 
     if let Ok(mut map) = entries.write() {
@@ -522,6 +522,7 @@ fn worker_loop(
         };
 
         if let Ok(ref data) = result {
+            data.precompute_mipmaps();
             let is_full_natural_resolution = match key.max_dim {
                 None => true,
                 Some((max_w, max_h)) => data.width < max_w && data.height < max_h,

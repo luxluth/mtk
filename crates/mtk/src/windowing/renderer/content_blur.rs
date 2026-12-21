@@ -48,6 +48,9 @@ pub(crate) struct GroupPlan {
     pub bounds: [u32; 4],
     /// The Gaussian's standard deviation, in physical pixels.
     pub sigma: f32,
+    /// Opacity of this group relative to its enclosing blur group (or root),
+    /// applied when compositing `out` so ancestor/root fades hit the cache.
+    pub composite_opacity: f32,
     /// The blurred result is computed at 1/`downscale` of the resolution
     /// on each axis (a power of two), and scaled back up when drawn: a
     /// blur this wide has no detail it would lose.
@@ -132,6 +135,20 @@ fn intersect(a: Rect, b: Rect) -> Rect {
 /// show their grid.
 const MIN_REDUCED_SIGMA: f32 = 1.5;
 
+/// Quantizes `sigma` in physical pixels so easing tail frames reuse cached blurs
+/// while preserving standard integer and half-integer radii.
+pub(crate) fn quantize_sigma(sigma: f32) -> f32 {
+    if sigma <= 0.0 {
+        0.0
+    } else if sigma < 0.25 {
+        (sigma * 16.0).round() / 16.0
+    } else if sigma < 4.0 {
+        (sigma * 4.0).round() * 0.25
+    } else {
+        (sigma * 2.0).round() * 0.5
+    }
+}
+
 /// The power of two (up to 16) a blur of `sigma` physical pixels is
 /// computed at a fraction of: its sigma stays at least
 /// [`MIN_REDUCED_SIGMA`] there.
@@ -213,10 +230,22 @@ pub(crate) fn plan(
                 }
                 for &root in chain.iter().rev() {
                     let g = groups.len();
+                    let parent_blur_root = root.parent(context).and_then(&mut owner_of);
                     let item = Item::Group(g);
-                    match root.parent(context).and_then(&mut owner_of) {
+                    match parent_blur_root {
                         Some(p) => groups[index_of[&p]].items.push(item),
                         None => top.push(item),
+                    }
+                    let mut composite_opacity = 1.0f32;
+                    let mut cur = Some(root);
+                    while let Some(n) = cur {
+                        if Some(n) == parent_blur_root {
+                            break;
+                        }
+                        if let Some(eff) = context.effects.get(&n) {
+                            composite_opacity *= eff.opacity;
+                        }
+                        cur = n.parent(context);
                     }
                     let world = context.layout.world_transform(root.0);
                     let root_box = context
@@ -226,7 +255,7 @@ pub(crate) fn plan(
                         .unwrap_or_default();
                     let (ox, oy) = world.apply(root_box.x, root_box.y);
                     let det = (world.a * world.d - world.b * world.c).abs();
-                    let sigma = blur_of(context, root) * scale * det.sqrt();
+                    let sigma = quantize_sigma(blur_of(context, root) * scale * det.sqrt());
                     groups.push(GroupPlan {
                         root,
                         items: Vec::new(),
@@ -235,6 +264,7 @@ pub(crate) fn plan(
                         truncation: [0; 4],
                         bounds: [0; 4],
                         sigma,
+                        composite_opacity,
                         downscale: downscale_for(sigma),
                         clip: None,
                         clip_rect: [-1.0; 4],
@@ -379,7 +409,7 @@ pub(crate) fn composite_immediate(
         pos: [x, y],
         screen_size: [screen_w as f32, screen_h as f32],
         quad_size: [w, h],
-        alpha: 1.0,
+        alpha: group.composite_opacity,
         // Drawn with source-over onto a transparent texture: premultiplied.
         premultiplied: 1.0,
         border_radii: [0.0; 4],

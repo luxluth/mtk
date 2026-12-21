@@ -159,50 +159,6 @@ struct RetainPatchResult {
     blur_cached: u32,
 }
 
-fn generate_rgba8_mipmaps(width: u32, height: u32, base_pixels: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
-    let mut mips = Vec::new();
-    let mut cur_w = width;
-    let mut cur_h = height;
-    let mut cur_pixels = base_pixels.to_vec();
-
-    while cur_w > 1 || cur_h > 1 {
-        let next_w = (cur_w / 2).max(1);
-        let next_h = (cur_h / 2).max(1);
-        let mut next_pixels = vec![0u8; (next_w * next_h * 4) as usize];
-
-        for y in 0..next_h {
-            for x in 0..next_w {
-                let src_x0 = x * 2;
-                let src_x1 = (src_x0 + 1).min(cur_w - 1);
-                let src_y0 = y * 2;
-                let src_y1 = (src_y0 + 1).min(cur_h - 1);
-
-                let p00_idx = ((src_y0 * cur_w + src_x0) * 4) as usize;
-                let p10_idx = ((src_y0 * cur_w + src_x1) * 4) as usize;
-                let p01_idx = ((src_y1 * cur_w + src_x0) * 4) as usize;
-                let p11_idx = ((src_y1 * cur_w + src_x1) * 4) as usize;
-
-                let dst_idx = ((y * next_w + x) * 4) as usize;
-
-                for c in 0..4 {
-                    let sum = cur_pixels[p00_idx + c] as u32
-                        + cur_pixels[p10_idx + c] as u32
-                        + cur_pixels[p01_idx + c] as u32
-                        + cur_pixels[p11_idx + c] as u32;
-                    next_pixels[dst_idx + c] = ((sum + 2) / 4) as u8;
-                }
-            }
-        }
-
-        mips.push((next_w, next_h, next_pixels.clone()));
-        cur_w = next_w;
-        cur_h = next_h;
-        cur_pixels = next_pixels;
-    }
-
-    mips
-}
-
 /// Picks the best swapchain alpha mode for `transparent`: opaque windows skip
 /// OS compositor alpha blending, while transparent ones prefer premultiplied.
 fn choose_alpha_mode(
@@ -1097,7 +1053,7 @@ impl Renderer {
                 self.timings.images += 1;
                 let w = image_data.width.max(1);
                 let h = image_data.height.max(1);
-                let mipmaps = generate_rgba8_mipmaps(w, h, &image_data.pixels);
+                let mipmaps = image_data.mipmaps();
                 let mip_level_count = 1 + mipmaps.len() as u32;
 
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1510,6 +1466,30 @@ pub(crate) fn compute_effective_opacity(context: &crate::Context, mut node: crat
 }
 
 #[inline]
+pub(crate) fn compute_draw_opacity(context: &crate::Context, mut node: crate::Node) -> (f32, f32) {
+    let mut local_alpha = 1.0;
+    let mut full_alpha = 1.0;
+    let mut inside_blur = false;
+    loop {
+        if let Some(eff) = context.effects.get(&node) {
+            if eff.blur > 0.0 {
+                inside_blur = true;
+            }
+            full_alpha *= eff.opacity;
+            if !inside_blur {
+                local_alpha *= eff.opacity;
+            }
+        }
+        if let Some(parent) = node.parent(context) {
+            node = parent;
+        } else {
+            break;
+        }
+    }
+    (local_alpha, full_alpha)
+}
+
+#[inline]
 /// Where `node` draws the layout-space point `pt` (logical pixels), from the
 /// render list's world transform.
 #[cfg(test)]
@@ -1865,8 +1845,8 @@ fn prepare_commands<'a, I>(
 
         if cmd.kind() == RenderCommandKind::DrawQuad {
             let node = cmd.node();
-            let effective_alpha = compute_effective_opacity(context, node);
-            if effective_alpha <= 0.0 {
+            let (effective_alpha, full_alpha) = compute_draw_opacity(context, node);
+            if full_alpha <= 0.0 || effective_alpha <= 0.0 {
                 continue;
             }
             let computed = cmd.computed();
@@ -2430,8 +2410,8 @@ fn prepare_commands<'a, I>(
         } else if cmd.kind() == RenderCommandKind::ScrollbarV {
             let world = cmd.transform().scaled_space(scale_factor);
             let node = cmd.node();
-            let effective_alpha = compute_effective_opacity(context, node);
-            if effective_alpha <= 0.0 {
+            let (effective_alpha, full_alpha) = compute_draw_opacity(context, node);
+            if full_alpha <= 0.0 || effective_alpha <= 0.0 {
                 continue;
             }
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
@@ -2562,8 +2542,8 @@ fn prepare_commands<'a, I>(
         } else if cmd.kind() == RenderCommandKind::ScrollbarH {
             let world = cmd.transform().scaled_space(scale_factor);
             let node = cmd.node();
-            let effective_alpha = compute_effective_opacity(context, node);
-            if effective_alpha <= 0.0 {
+            let (effective_alpha, full_alpha) = compute_draw_opacity(context, node);
+            if full_alpha <= 0.0 || effective_alpha <= 0.0 {
                 continue;
             }
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
@@ -3717,6 +3697,7 @@ fn group_local_signature(
                     }
                 });
                 child_sig.hash(&mut h);
+                child.composite_opacity.to_bits().hash(&mut h);
                 q64(child.origin_phys[0] - ox).hash(&mut h);
                 q64(child.origin_phys[1] - oy).hash(&mut h);
                 child.downscale.hash(&mut h);
@@ -3778,9 +3759,7 @@ fn group_local_signature(
                     0u8.hash(&mut h);
                 }
 
-                compute_effective_opacity(context, node)
-                    .to_bits()
-                    .hash(&mut h);
+                compute_draw_opacity(context, node).0.to_bits().hash(&mut h);
                 (context.highlight_node == Some(node)).hash(&mut h);
 
                 match cmd.kind() {
@@ -6463,6 +6442,251 @@ mod content_blur_tests {
         );
     }
 
+    #[test]
+    fn test_quantize_sigma() {
+        let q = content_blur::quantize_sigma;
+        for s in [1.0, 2.0, 4.0, 8.0, 16.0, 24.0, 60.0] {
+            assert_eq!(q(s), s);
+        }
+        assert_eq!(q(2.04), q(1.96));
+        assert_eq!(q(2.04), 2.0);
+    }
+
+    #[test]
+    fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
+        let Some((device, queue)) = dirty_caching_tests::test_gpu() else {
+            return;
+        };
+        let (w, h) = (100u32, 100u32);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: w,
+            height: h,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let pipelines = Pipelines::new(&device, &config);
+        let atlas = Atlas::new(&device);
+        let text_batch = TextBatch::new(
+            &device,
+            &pipelines.text_bind_group_layout,
+            &atlas.view,
+            &atlas.sampler,
+        );
+        let mut quad_batch = QuadBatch::new(&device);
+        let mut content_blur =
+            ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
+
+        let mut ctx = Context::new();
+        let root = page(&mut ctx, w as f32, h as f32);
+        let parent = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(0.0).top(0.0))
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .opacity(1.0)
+            .apply_to_node(&mut ctx, parent);
+        let blurred = white(&mut ctx, 20.0, 20.0, 60.0, 60.0, 4.0);
+        root.append(&mut ctx, parent);
+        parent.append(&mut ctx, blurred);
+
+        let mut render_frame = |ctx: &mut Context| -> ((u32, u32), Vec<[u8; 4]>) {
+            ctx.compute_layout(w as f32, h as f32);
+            ctx.build_render_list(crate::style::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+            });
+            let cmds: Vec<_> = ctx.render_list().collect();
+            let plan = content_blur::plan(ctx, &cmds, w, h).expect("blur plan");
+            let (texts, canvases, images, svgs) = (
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+                HashMap::new(),
+            );
+            let mut quads = Vec::new();
+            let mut group_batches = Vec::new();
+            content_blur.prepare(
+                &device,
+                &pipelines.texture_bind_group_layout,
+                &pipelines.texture_sampler,
+                w,
+                h,
+                &plan.groups,
+            );
+            evaluate_blur_group_caches(
+                &plan,
+                &cmds,
+                ctx,
+                atlas.generation,
+                false,
+                &canvases,
+                &images,
+                &svgs,
+                &mut content_blur,
+            );
+            for (g, group) in plan.groups.iter().enumerate() {
+                let mut batches = Vec::new();
+                if group.is_visible() && content_blur.is_group_dirty(g) {
+                    prepare_items(
+                        &group.items,
+                        group.unclip,
+                        &cmds,
+                        Some(&plan),
+                        &content_blur,
+                        w,
+                        h,
+                        &texts,
+                        &canvases,
+                        &images,
+                        &svgs,
+                        ctx,
+                        &mut quads,
+                        &mut batches,
+                    );
+                }
+                group_batches.push(batches);
+            }
+            let mut batches = Vec::new();
+            prepare_items(
+                &plan.top,
+                None,
+                &cmds,
+                Some(&plan),
+                &content_blur,
+                w,
+                h,
+                &texts,
+                &canvases,
+                &images,
+                &svgs,
+                ctx,
+                &mut quads,
+                &mut batches,
+            );
+            quad_batch.ensure_capacity(&device, quads.len());
+            quad_batch.upload(&queue, &quads);
+
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let view = target.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let stats = encode_blur_groups(
+                &mut encoder,
+                &plan,
+                &group_batches,
+                w,
+                h,
+                &pipelines,
+                &text_batch.bind_group,
+                &quad_batch.buffer,
+                &canvases,
+                &images,
+                &svgs,
+                &mut content_blur,
+                None,
+            );
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                execute_draw_batches(
+                    &mut pass,
+                    &batches,
+                    w,
+                    h,
+                    None,
+                    &pipelines,
+                    &pipelines.dummy_solid_bind_group,
+                    &text_batch.bind_group,
+                    &quad_batch.buffer,
+                    &canvases,
+                    &images,
+                    &svgs,
+                    &content_blur.slots,
+                    None,
+                );
+            }
+            let bytes_per_row = (w * 4).div_ceil(256) * 256;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (bytes_per_row * h) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                target.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit([encoder.finish()]);
+            readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = readback.slice(..).get_mapped_range().unwrap();
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            for y in 0..h {
+                let row = &data[(y * bytes_per_row) as usize..(y * bytes_per_row + w * 4) as usize];
+                pixels.extend_from_slice(row.as_chunks::<4>().0);
+            }
+            (stats, pixels)
+        };
+
+        let (stats1, px1) = render_frame(&mut ctx);
+        assert_eq!(stats1, (1, 0));
+        let center1 = px1[(50 * w + 50) as usize];
+        assert!(center1[3] >= 245, "center1 alpha: {}", center1[3]);
+
+        parent.update_effects(&mut ctx, |e| e.opacity = 0.5);
+        let (stats2, px2) = render_frame(&mut ctx);
+        assert_eq!(stats2, (0, 1));
+        let center2 = px2[(50 * w + 50) as usize];
+        assert!(
+            (115..=140).contains(&center2[3]),
+            "expected ~50% alpha on cached composite, got {}",
+            center2[3]
+        );
+    }
+
     /// A blurred box half out of an `overflow: hidden` parent blurs in what
     /// the clip hides (as CSS does), then is cut by the clip.
     #[test]
@@ -6606,7 +6830,7 @@ mod dirty_caching_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    pub(super) fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
