@@ -43,6 +43,7 @@ pub struct RenderTextData {
     pub caret: Option<[f32; 4]>,
     pub style: TextStyle,
     pub alpha: f32,
+    pub had_clip_text: bool,
     /// Layout space to screen (logical pixels) for the rectangles above,
     /// which are in layout space.
     pub transform: crate::layout::Affine,
@@ -490,6 +491,7 @@ impl TextBatch {
                 caret: caret_rect,
                 style: text_style.clone(),
                 alpha,
+                had_clip_text: text_effects.is_some(),
                 transform: cmd.transform(),
             },
             focused_caret,
@@ -547,9 +549,17 @@ impl TextBatch {
                         && context.render_command(cmd_index).is_some_and(|c| {
                             c.computed() != *prev_comp || c.transform() != prev_tf
                         });
-                    if geom_changed
-                        || context.dirty_text.contains(&node)
-                        || has_dirty_effect_ancestor(context, node)
+                    let ancestor_effect_affects = has_dirty_effect_ancestor(context, node)
+                        && match self.retained_ranges.get(&cmd_index) {
+                            None => true,
+                            Some(existing) => {
+                                let state = node_render_state(context, node);
+                                (state.alpha - existing.alpha).abs() > 1e-6
+                                    || state.clip_text.is_some()
+                                    || existing.had_clip_text
+                            }
+                        };
+                    if geom_changed || context.dirty_text.contains(&node) || ancestor_effect_affects
                     {
                         dirty_cmds.push(cmd_index);
                     }
@@ -636,16 +646,34 @@ impl TextBatch {
                 }
 
                 if can_patch_all {
-                    let mut uploaded = 0usize;
+                    let mut upload_ranges: Vec<(usize, usize)> =
+                        Vec::with_capacity(patched_entries.len());
+                    let mut actually_dirty_cmds = Vec::with_capacity(patched_entries.len());
                     for (cmd_index, data, instances, fcaret, comp, tf) in patched_entries {
                         let range = data.glyphs.clone();
-                        if !instances.is_empty() {
+                        let glyphs_changed = !instances.is_empty()
+                            && bytemuck::cast_slice::<TextInstance, u8>(&instances)
+                                != bytemuck::cast_slice::<TextInstance, u8>(
+                                    &self.scratch_instances[range.clone()],
+                                );
+                        let meta_changed =
+                            self.retained_ranges.get(&cmd_index).is_none_or(|existing| {
+                                data.glyph_bounds != existing.glyph_bounds
+                                    || data.selections != existing.selections
+                                    || data.strikethroughs != existing.strikethroughs
+                                    || data.underlines != existing.underlines
+                                    || data.caret != existing.caret
+                                    || data.transform != existing.transform
+                                    || (data.alpha - existing.alpha).abs() > 1e-6
+                                    || data.had_clip_text != existing.had_clip_text
+                            });
+
+                        if glyphs_changed {
                             self.scratch_instances[range.clone()].copy_from_slice(&instances);
-                            let byte_offset =
-                                (range.start * std::mem::size_of::<TextInstance>()) as u64;
-                            let bytes = bytemuck::cast_slice(&self.scratch_instances[range]);
-                            queue.write_buffer(&self.buffer, byte_offset, bytes);
-                            uploaded += bytes.len();
+                            upload_ranges.push((range.start, range.end));
+                        }
+                        if glyphs_changed || meta_changed {
+                            actually_dirty_cmds.push(cmd_index);
                         }
                         if context
                             .render_command(cmd_index)
@@ -663,12 +691,35 @@ impl TextBatch {
                             entry.3 = tf;
                         }
                     }
+
+                    let mut uploaded = 0usize;
+                    if !upload_ranges.is_empty() {
+                        upload_ranges.sort_unstable_by_key(|&(start, _)| start);
+                        let mut coalesced: Vec<(usize, usize)> =
+                            Vec::with_capacity(upload_ranges.len());
+                        for (start, end) in upload_ranges {
+                            if let Some(last) = coalesced.last_mut()
+                                && start <= last.1 + 8
+                            {
+                                last.1 = last.1.max(end);
+                            } else {
+                                coalesced.push((start, end));
+                            }
+                        }
+                        let inst_size = std::mem::size_of::<TextInstance>();
+                        for (start, end) in coalesced {
+                            let byte_offset = (start * inst_size) as u64;
+                            let bytes = bytemuck::cast_slice(&self.scratch_instances[start..end]);
+                            queue.write_buffer(&self.buffer, byte_offset, bytes);
+                            uploaded += bytes.len();
+                        }
+                    }
                     self.last_uploaded_bytes = uploaded;
                     self.last_render_list_gen = render_list_gen;
                     return TextPrepareOutput {
                         focused_caret: self.last_focused_caret,
                         decorations_changed,
-                        dirty_cmds,
+                        dirty_cmds: actually_dirty_cmds,
                         full_rebuild: false,
                     };
                 }

@@ -48,7 +48,8 @@ pub(crate) enum DamageDecision {
 #[derive(Default)]
 pub(crate) struct DamageTracker {
     prev_ink: HashMap<Node, [f32; 4]>,
-    prev_order: Vec<Node>,
+    prev_order: Vec<(Node, u8)>,
+    prev_cmd_set: HashSet<(Node, u8)>,
     prev_group_rects: HashMap<Node, [f32; 4]>,
     pub scene_valid: bool,
     width: u32,
@@ -78,15 +79,31 @@ impl DamageTracker {
         no_cache: bool,
     ) -> DamageDecision {
         let mut curr_ink: HashMap<Node, [f32; 4]> = HashMap::with_capacity(cmds.len());
-        let mut curr_order: Vec<Node> = Vec::with_capacity(cmds.len());
+        let mut curr_order: Vec<(Node, u8)> = Vec::with_capacity(cmds.len());
+        let mut curr_cmd_set: HashSet<(Node, u8)> = HashSet::with_capacity(cmds.len());
         let units = context.units();
         let sw = width as f32;
         let sh = height as f32;
+        let canvases = context.canvases.borrow();
+        let images = context.images.borrow();
+        let svgs = context.svgs.borrow();
 
         for cmd in cmds {
             let node = cmd.node();
-            curr_order.push(node);
-            if let Some(rect) = command_screen_ink(context, cmd, scale_factor, sw, sh, &units) {
+            if let Some(rect) = command_screen_ink(
+                context,
+                cmd,
+                scale_factor,
+                sw,
+                sh,
+                &units,
+                &canvases,
+                &images,
+                &svgs,
+            ) {
+                let key = (node, cmd.kind() as u8);
+                curr_order.push(key);
+                curr_cmd_set.insert(key);
                 curr_ink
                     .entry(node)
                     .and_modify(|e| {
@@ -98,6 +115,9 @@ impl DamageTracker {
                     .or_insert(rect);
             }
         }
+        drop(canvases);
+        drop(images);
+        drop(svgs);
 
         let mut curr_group_rects: HashMap<Node, [f32; 4]> =
             HashMap::with_capacity(group_rects.len());
@@ -114,10 +134,23 @@ impl DamageTracker {
 
         let focus_changed = self.prev_focused != context.focused_node();
         let highlight_changed = self.prev_highlight != context.highlight_node;
-        let order_changed = curr_order != self.prev_order;
+        let reordered = if curr_order == self.prev_order {
+            false
+        } else {
+            let prev_common = self
+                .prev_order
+                .iter()
+                .copied()
+                .filter(|k| curr_cmd_set.contains(k));
+            let curr_common = curr_order
+                .iter()
+                .copied()
+                .filter(|k| self.prev_cmd_set.contains(k));
+            !prev_common.eq(curr_common)
+        };
         let mut raw_rects: Vec<[f32; 4]> = Vec::new();
 
-        if !hard_reset && !order_changed {
+        if !hard_reset && !reordered {
             for (&node, &curr) in &curr_ink {
                 match self.prev_ink.get(&node) {
                     Some(&prev) => {
@@ -148,19 +181,36 @@ impl DamageTracker {
                     raw_rects.push(prev);
                 }
             }
+            for &key @ (node, _) in &curr_cmd_set {
+                if !self.prev_cmd_set.contains(&key)
+                    && let Some(&rect) = curr_ink.get(&node)
+                {
+                    raw_rects.push(rect);
+                }
+            }
+            for &key @ (node, _) in &self.prev_cmd_set {
+                if !curr_cmd_set.contains(&key)
+                    && let Some(&rect) = self.prev_ink.get(&node)
+                {
+                    raw_rects.push(rect);
+                }
+            }
             for &(root, curr, dirty) in group_rects {
                 if dirty {
                     raw_rects.push(curr);
                     if let Some(&prev) = self.prev_group_rects.get(&root) {
                         raw_rects.push(prev);
                     }
-                } else if let Some(&prev) = self.prev_group_rects.get(&root)
-                    && ((prev[0] - curr[0]).abs() > 0.01
+                } else if let Some(&prev) = self.prev_group_rects.get(&root) {
+                    if (prev[0] - curr[0]).abs() > 0.01
                         || (prev[1] - curr[1]).abs() > 0.01
                         || (prev[2] - curr[2]).abs() > 0.01
-                        || (prev[3] - curr[3]).abs() > 0.01)
-                {
-                    raw_rects.push(prev);
+                        || (prev[3] - curr[3]).abs() > 0.01
+                    {
+                        raw_rects.push(prev);
+                        raw_rects.push(curr);
+                    }
+                } else {
                     raw_rects.push(curr);
                 }
             }
@@ -173,6 +223,7 @@ impl DamageTracker {
 
         self.prev_ink = curr_ink;
         self.prev_order = curr_order;
+        self.prev_cmd_set = curr_cmd_set;
         self.prev_group_rects = curr_group_rects;
         self.width = width;
         self.height = height;
@@ -186,7 +237,7 @@ impl DamageTracker {
             return DamageDecision::FullDirect;
         }
 
-        if hard_reset || order_changed {
+        if hard_reset || reordered {
             // Warm SceneTarget so the very next localized update can take the partial path.
             self.scene_valid = true;
             return DamageDecision::WarmScene;
@@ -288,6 +339,7 @@ fn union_damage(a: DamageRect, b: DamageRect) -> DamageRect {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn command_screen_ink(
     context: &crate::Context,
     cmd: &RenderCommand<'_>,
@@ -295,6 +347,9 @@ fn command_screen_ink(
     screen_w: f32,
     screen_h: f32,
     units: &crate::style::UnitContext,
+    canvases: &HashMap<Node, crate::CanvasData>,
+    images: &HashMap<Node, (crate::image::ImageData, crate::image::ObjectFit)>,
+    svgs: &HashMap<Node, (crate::image::SvgData, crate::image::ObjectFit)>,
 ) -> Option<[f32; 4]> {
     let c = cmd.computed();
     let mut local = Rect {
@@ -304,31 +359,41 @@ fn command_screen_ink(
         h: c.h,
     };
 
-    if cmd.kind() == RenderCommandKind::DrawQuad
-        && let Some(eff) = context.effects.get(&cmd.node())
-    {
-        let mut l = 0.0f32;
-        let mut t = 0.0f32;
-        let mut r = 0.0f32;
-        let mut b = 0.0f32;
-        let add_shadow = |s: &BoxShadow, l: &mut f32, t: &mut f32, r: &mut f32, b: &mut f32| {
-            if !s.inset && s.color.a > 0.0 {
-                let g = s.resolve(c.w, c.h, units);
-                let ext = g.blur_radius * 1.5 + 1.0 + g.spread_radius.max(0.0);
-                *l = (*l).max((-g.offset[0]).max(0.0) + ext);
-                *r = (*r).max(g.offset[0].max(0.0) + ext);
-                *t = (*t).max((-g.offset[1]).max(0.0) + ext);
-                *b = (*b).max(g.offset[1].max(0.0) + ext);
+    if cmd.kind() == RenderCommandKind::DrawQuad {
+        let node = cmd.node();
+        let has_resource = canvases.contains_key(&node)
+            || images.contains_key(&node)
+            || svgs.contains_key(&node)
+            || context.focused_node() == Some(node);
+        if let Some(eff) = context.effects.get(&node) {
+            if !has_resource && !quad_draws_anything(eff, c) {
+                return None;
             }
-        };
-        add_shadow(&eff.box_shadow, &mut l, &mut t, &mut r, &mut b);
-        for s in &eff.additional_shadows {
-            add_shadow(s, &mut l, &mut t, &mut r, &mut b);
+            let mut l = 0.0f32;
+            let mut t = 0.0f32;
+            let mut r = 0.0f32;
+            let mut b = 0.0f32;
+            let add_shadow = |s: &BoxShadow, l: &mut f32, t: &mut f32, r: &mut f32, b: &mut f32| {
+                if !s.inset && s.color.a > 0.0 {
+                    let g = s.resolve(c.w, c.h, units);
+                    let ext = g.blur_radius * 1.5 + 1.0 + g.spread_radius.max(0.0);
+                    *l = (*l).max((-g.offset[0]).max(0.0) + ext);
+                    *r = (*r).max(g.offset[0].max(0.0) + ext);
+                    *t = (*t).max((-g.offset[1]).max(0.0) + ext);
+                    *b = (*b).max(g.offset[1].max(0.0) + ext);
+                }
+            };
+            add_shadow(&eff.box_shadow, &mut l, &mut t, &mut r, &mut b);
+            for s in &eff.additional_shadows {
+                add_shadow(s, &mut l, &mut t, &mut r, &mut b);
+            }
+            local.x -= l;
+            local.y -= t;
+            local.w += l + r;
+            local.h += t + b;
+        } else if !has_resource {
+            return None;
         }
-        local.x -= l;
-        local.y -= t;
-        local.w += l + r;
-        local.h += t + b;
     }
 
     let world = cmd.transform().bounds(local);
@@ -351,6 +416,27 @@ fn command_screen_ink(
     y1 = y1.clamp(0.0, screen_h);
 
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+fn quad_draws_anything(eff: &crate::effects::Effects, computed: crate::layout::Computed) -> bool {
+    let draws_background = eff.background_clip != crate::effects::BackgroundClip::Text
+        && match &eff.background {
+            crate::Background::Color(c) => c.a > 0.0,
+            crate::Background::Linear(lin) => lin.stops.iter().take(3).any(|s| s.color.a > 0.0),
+            crate::Background::Radial(rad) => rad.stops.iter().take(3).any(|s| s.color.a > 0.0),
+        };
+    let draws_border = eff.border.color.a > 0.0
+        && (computed.border.top > 0.0
+            || computed.border.right > 0.0
+            || computed.border.bottom > 0.0
+            || computed.border.left > 0.0);
+    let draws_shadow =
+        eff.box_shadow.color.a > 0.0 || eff.additional_shadows.iter().any(|s| s.color.a > 0.0);
+    let draws_vibrancy = eff.filters.iter().any(|f| {
+        let crate::effects::Filter::Blur { vibrancy, .. } = *f;
+        vibrancy > 0.0
+    });
+    draws_background || draws_border || draws_shadow || draws_vibrancy
 }
 
 #[cfg(test)]
@@ -435,6 +521,130 @@ mod tests {
         assert!(matches!(
             tracker.compute_damage(&ctx, &cmds, &small_dirty, &[], 200, 200, 1.0, 1, false),
             DamageDecision::Partial(_)
+        ));
+    }
+
+    #[test]
+    fn test_transparent_container_dirty_effects_does_not_damage() {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(10, 10, 10, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let wrapper = ctx.create_node();
+        Style::new()
+            .width(Size::px(180.0))
+            .height(Size::px(180.0))
+            .apply_to_node(&mut ctx, wrapper);
+        root.append(&mut ctx, wrapper);
+
+        ctx.compute_layout(200.0, 200.0);
+        ctx.build_render_list(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        });
+        let cmds: Vec<_> = ctx.render_list().collect();
+
+        let mut tracker = DamageTracker::default();
+        let empty = HashSet::new();
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
+        ));
+
+        let mut dirty = HashSet::new();
+        dirty.insert(wrapper);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &dirty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::Unchanged
+        ));
+    }
+
+    #[test]
+    fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(10, 10, 10, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let a = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(10.0))
+            .width(Size::px(30.0))
+            .height(Size::px(20.0))
+            .bg_color(Color::from_rgba8(100, 100, 100, 255))
+            .apply_to_node(&mut ctx, a);
+        root.append(&mut ctx, a);
+
+        let b = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(40.0))
+            .width(Size::px(30.0))
+            .height(Size::px(20.0))
+            .bg_color(Color::from_rgba8(120, 120, 120, 255))
+            .apply_to_node(&mut ctx, b);
+        root.append(&mut ctx, b);
+
+        macro_rules! rebuild {
+            ($ctx:expr) => {{
+                $ctx.compute_layout(200.0, 200.0);
+                $ctx.build_render_list(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 200.0,
+                });
+                $ctx.render_list().collect::<Vec<_>>()
+            }};
+        }
+
+        let cmds = rebuild!(ctx);
+        let mut tracker = DamageTracker::default();
+        let empty = HashSet::new();
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
+        ));
+
+        // Add child c at end -> Partial
+        let c = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(70.0))
+            .width(Size::px(30.0))
+            .height(Size::px(20.0))
+            .bg_color(Color::from_rgba8(140, 140, 140, 255))
+            .apply_to_node(&mut ctx, c);
+        root.append(&mut ctx, c);
+        let cmds = rebuild!(ctx);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::Partial(_)
+        ));
+
+        // Remove child b -> Partial
+        b.remove(&mut ctx);
+        let cmds = rebuild!(ctx);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::Partial(_)
+        ));
+
+        // Reorder c before a -> WarmScene
+        c.put_before(&mut ctx, a);
+        let cmds = rebuild!(ctx);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
         ));
     }
 }

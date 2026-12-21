@@ -488,6 +488,20 @@ impl Default for Effects {
 }
 
 impl Effects {
+    /// Returns whether two `Effects` produce identical rendering, ignoring
+    /// style-merge metadata (`explicit_opacity`, `transform_parts`).
+    pub fn visually_eq(&self, other: &Self) -> bool {
+        self.background == other.background
+            && self.background_clip == other.background_clip
+            && self.border == other.border
+            && self.box_shadow == other.box_shadow
+            && self.additional_shadows == other.additional_shadows
+            && self.filters == other.filters
+            && self.blur == other.blur
+            && self.opacity == other.opacity
+            && self.transform == other.transform
+    }
+
     /// Sets the background clipping boundary.
     pub fn bg_clip(mut self, clip: BackgroundClip) -> Self {
         self.background_clip = clip;

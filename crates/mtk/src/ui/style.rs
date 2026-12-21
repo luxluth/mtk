@@ -701,6 +701,31 @@ pub struct StyledView<V> {
     pub(crate) style: Style,
 }
 
+fn commit_style_layer(
+    ctx: &mut Context,
+    layer: &mut Option<(Node, usize)>,
+    node: Node,
+    active: Style,
+) {
+    let index = match *layer {
+        Some((n, i)) if n == node && i < ctx.style_layer_count(node) => i,
+        _ => {
+            let i = ctx.push_style_layer(node, Style::new());
+            *layer = Some((node, i));
+            i
+        }
+    };
+    if ctx.style_layer_count(node) == 1 {
+        StyledView::<()>::apply_resolved_style(ctx, node, &active);
+        ctx.set_style_layer(node, index, active);
+    } else {
+        ctx.set_style_layer(node, index, active);
+        if let Some(merged) = ctx.merged_style_layers(node) {
+            StyledView::<()>::apply_resolved_style(ctx, node, &merged);
+        }
+    }
+}
+
 impl<V> StyledView<V> {
     /// Merges `style` over this view's style: what `style` sets wins, the rest
     /// is kept. Without this, `.style(a).style(b)` would wrap the view twice and
@@ -1002,23 +1027,7 @@ impl<V> StyledView<V> {
         node: Node,
         active: Style,
     ) {
-        let index = match view_state.layer {
-            Some((n, i)) if n == node && i < ctx.style_layer_count(node) => i,
-            _ => {
-                let i = ctx.push_style_layer(node, Style::new());
-                view_state.layer = Some((node, i));
-                i
-            }
-        };
-        if ctx.style_layer_count(node) == 1 {
-            Self::apply_resolved_style(ctx, node, &active);
-            ctx.set_style_layer(node, index, active);
-        } else {
-            ctx.set_style_layer(node, index, active);
-            if let Some(merged) = ctx.merged_style_layers(node) {
-                Self::apply_resolved_style(ctx, node, &merged);
-            }
-        }
+        commit_style_layer(ctx, &mut view_state.layer, node, active);
     }
 
     fn apply_style(&self, ctx: &mut Context, view_state: &mut StyledViewState, node: Node) -> bool {
@@ -1259,6 +1268,7 @@ pub struct KeyframedView<V> {
 pub struct KeyframedViewState {
     pub start_time: f64,
     pub is_active: bool,
+    pub(crate) layer: Option<(Node, usize)>,
 }
 
 impl<State, V: View<State>> View<State> for KeyframedView<V> {
@@ -1271,7 +1281,8 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
         let start_time = now_ms();
 
         let (style, is_active) = self.keyframes.evaluate(0.0);
-        self.apply_evaluated_style(ctx, node, &style);
+        let mut layer = None;
+        commit_style_layer(ctx, &mut layer, node, style);
 
         if is_active {
             ctx.request_frame();
@@ -1282,6 +1293,7 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
             KeyframedViewState {
                 start_time,
                 is_active,
+                layer,
             },
         )
     }
@@ -1292,7 +1304,28 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
         let elapsed = now_ms() - element.1.start_time;
         let (style, is_active) = self.keyframes.evaluate(elapsed);
         element.1.is_active = is_active;
-        self.apply_evaluated_style(ctx, node, &style);
+        commit_style_layer(ctx, &mut element.1.layer, node, style);
+
+        if is_active {
+            ctx.request_frame();
+        }
+    }
+
+    fn rebuild_with_parent(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut Self::Element,
+        parent: Node,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .rebuild_with_parent(&prev.inner, ctx, &mut element.0, parent, next_sibling);
+        let node = self.inner.get_node(&element.0);
+        let elapsed = now_ms() - element.1.start_time;
+        let (style, is_active) = self.keyframes.evaluate(elapsed);
+        element.1.is_active = is_active;
+        commit_style_layer(ctx, &mut element.1.layer, node, style);
 
         if is_active {
             ctx.request_frame();
@@ -1300,7 +1333,9 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
+        let node = self.inner.get_node(&element.0);
         self.inner.teardown(ctx, &mut element.0);
+        ctx.style_layers.remove(&node);
     }
 
     fn get_node(&self, element: &Self::Element) -> Node {
@@ -1319,7 +1354,7 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
             let elapsed = now_ms() - element.1.start_time;
             let (style, is_active) = self.keyframes.evaluate(elapsed);
             element.1.is_active = is_active;
-            self.apply_evaluated_style(ctx, node, &style);
+            commit_style_layer(ctx, &mut element.1.layer, node, style);
 
             if is_active {
                 ctx.request_frame();
@@ -1336,44 +1371,6 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
         ctx: &mut Context,
     ) {
         self.inner.on_layout(&mut element.0, computed, ctx);
-    }
-}
-
-impl<V> KeyframedView<V> {
-    fn apply_evaluated_style(&self, ctx: &mut Context, node: Node, style: &Style) {
-        node.update_constraints(ctx, |c| {
-            let overflow = c.overflow;
-            let scroll = c.scroll;
-            let flex_dir = style.flex_direction.unwrap_or(c.flex_direction);
-            let positioning = c.positioning.clone();
-            let unclipped = c.unclipped;
-            let z_index = c.z_index;
-            *c = style.base_constraints.clone();
-            c.flex_direction = flex_dir;
-
-            if style.base_constraints.overflow == Overflow::Visible && overflow != Overflow::Visible
-            {
-                c.overflow = overflow;
-            }
-            c.scroll = scroll;
-
-            if !style.flags.contains(StyleFlags::UNCLIPPED) && unclipped {
-                c.unclipped = true;
-            }
-            if !style.flags.contains(StyleFlags::Z_INDEX) && z_index != 0 {
-                c.z_index = z_index;
-            }
-            if !style.flags.contains(StyleFlags::POSITIONING)
-                && !matches!(positioning, PositionStrategy::Inflow)
-            {
-                c.positioning = positioning;
-            }
-        });
-
-        node.set_effects(ctx, style.base_effects.clone());
-        style.sync_grid_template(ctx, node);
-        style.sync_cursor(ctx, node);
-        node.sync_text_style(ctx, &style.base_text_style);
     }
 }
 
@@ -2549,5 +2546,84 @@ mod tests {
 
         let cons = node.get_constraints(&ctx).unwrap();
         assert_eq!(cons.padding.top, Length::Px(8.0));
+    }
+
+    #[test]
+    fn test_styled_keyframed_view_rebuild_after_finish_is_noop() {
+        let mut ctx = Context::new();
+        let inner_style = Style::new()
+            .width(Size::px(120.0))
+            .bg_color(crate::rgb!(20, 30, 40));
+
+        // 1. Final keyframe matching inner style (Orchestre's isle entrance pattern).
+        let kf_same = Keyframes::new()
+            .keyframe(0.0, inner_style.clone().opacity(0.0).scale(0.97))
+            .keyframe(1.0, inner_style.clone().opacity(1.0).scale(1.0))
+            .duration_ms(100.0);
+        let view1 = column((text::<_, ()>("Row"),))
+            .style(inner_style.clone())
+            .animate_keyframes(kf_same.clone());
+
+        let mut el1 = View::<()>::build(&view1, &mut ctx);
+        let node1 = View::<()>::get_node(&view1, &el1);
+        el1.1.start_time -= 500.0;
+
+        let view1_next = column((text::<_, ()>("Row"),))
+            .style(inner_style.clone())
+            .animate_keyframes(kf_same);
+        View::<()>::rebuild(&view1_next, &view1, &mut ctx, &mut el1);
+        ctx.dirty_effects.clear();
+        ctx.dirty_text.clear();
+
+        View::<()>::rebuild(&view1_next, &view1_next, &mut ctx, &mut el1);
+        assert!(ctx.dirty_effects.is_empty());
+        assert!(ctx.dirty_text.is_empty());
+        assert_eq!(ctx.style_layer_count(node1), 2);
+
+        // 2. Final keyframe with a different opacity from inner style.
+        let kf_fade = Keyframes::new()
+            .keyframe(0.0, Style::new().opacity(0.0))
+            .keyframe(1.0, Style::new().opacity(0.6))
+            .duration_ms(100.0);
+        let view2 = column((text::<_, ()>("Row"),))
+            .style(inner_style.clone())
+            .animate_keyframes(kf_fade.clone());
+        let mut el2 = View::<()>::build(&view2, &mut ctx);
+        let node2 = View::<()>::get_node(&view2, &el2);
+        el2.1.start_time -= 500.0;
+
+        let view2_next = column((text::<_, ()>("Row"),))
+            .style(inner_style.clone())
+            .animate_keyframes(kf_fade);
+        View::<()>::rebuild(&view2_next, &view2, &mut ctx, &mut el2);
+        ctx.dirty_effects.clear();
+        ctx.dirty_text.clear();
+
+        View::<()>::rebuild(&view2_next, &view2_next, &mut ctx, &mut el2);
+        assert!(ctx.dirty_effects.is_empty());
+        assert!(ctx.dirty_text.is_empty());
+        assert!((ctx.effects.get(&node2).unwrap().opacity - 0.6).abs() < 1e-6);
+
+        // 3. Partial keyframe preserves inner StyledView width and background.
+        let kf_rot = Keyframes::new()
+            .keyframe(0.0, Style::new().rotate_deg(0.0))
+            .keyframe(1.0, Style::new().rotate_deg(45.0))
+            .duration_ms(100.0);
+        let view3 = column((text::<_, ()>("Row"),))
+            .style(inner_style)
+            .animate_keyframes(kf_rot);
+        let mut el3 = View::<()>::build(&view3, &mut ctx);
+        let node3 = View::<()>::get_node(&view3, &el3);
+        el3.1.start_time -= 500.0;
+        View::<()>::rebuild(&view3, &view3, &mut ctx, &mut el3);
+        assert_eq!(node3.get_constraints(&ctx).unwrap().width, Size::px(120.0));
+        assert_eq!(
+            ctx.effects.get(&node3).unwrap().background,
+            crate::Background::Color(crate::rgb!(20, 30, 40))
+        );
+        assert!((ctx.effects.get(&node3).unwrap().transform.rotate - 45.0).abs() < 1e-4);
+
+        View::<()>::teardown(&view3, &mut ctx, &mut el3);
+        assert_eq!(ctx.style_layer_count(node3), 0);
     }
 }

@@ -3352,11 +3352,37 @@ fn try_retain_and_patch_scene(
         }
     }
 
-    for (start, count) in dirty_quad_ranges {
-        quad_batch.upload_range(queue, start, &quad_instances[start..start + count]);
-        if last_uploaded_quads.len() == quad_instances.len() {
-            last_uploaded_quads[start..start + count]
-                .copy_from_slice(&quad_instances[start..start + count]);
+    if !dirty_quad_ranges.is_empty() {
+        let can_diff = last_uploaded_quads.len() == quad_instances.len();
+        let mut upload_spans: Vec<(usize, usize)> = Vec::with_capacity(dirty_quad_ranges.len());
+        for (start, count) in dirty_quad_ranges {
+            let end = start + count;
+            if can_diff
+                && bytemuck::cast_slice::<QuadInstance, u8>(&quad_instances[start..end])
+                    == bytemuck::cast_slice::<QuadInstance, u8>(&last_uploaded_quads[start..end])
+            {
+                continue;
+            }
+            upload_spans.push((start, end));
+        }
+        if !upload_spans.is_empty() {
+            upload_spans.sort_unstable_by_key(|&(start, _)| start);
+            let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(upload_spans.len());
+            for (start, end) in upload_spans {
+                if let Some(last) = coalesced.last_mut()
+                    && start <= last.1 + 4
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    coalesced.push((start, end));
+                }
+            }
+            for (start, end) in coalesced {
+                quad_batch.upload_range(queue, start, &quad_instances[start..end]);
+                if can_diff {
+                    last_uploaded_quads[start..end].copy_from_slice(&quad_instances[start..end]);
+                }
+            }
         }
     }
 
@@ -5345,6 +5371,7 @@ mod tests {
                 caret: None,
                 style: Default::default(),
                 alpha: 1.0,
+                had_clip_text: false,
                 transform: crate::layout::Affine::IDENTITY,
             },
         );
@@ -5426,6 +5453,7 @@ mod tests {
                 caret: None,
                 style: Default::default(),
                 alpha: 1.0,
+                had_clip_text: false,
                 transform: crate::layout::Affine::IDENTITY,
             },
         );
@@ -5507,6 +5535,7 @@ mod tests {
                 caret: Some([20.0, 5.0, 2.0, 15.0]),
                 style: Default::default(),
                 alpha: 1.0,
+                had_clip_text: false,
                 transform: crate::layout::Affine::IDENTITY,
             },
         );
@@ -8709,5 +8738,159 @@ mod dirty_caching_tests {
         queue.submit([encoder.finish()]);
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "unexpected validation error: {err:?}");
+    }
+
+    #[test]
+    fn test_parent_bg_skips_text_upload_and_child_add_remove_stays_partial() {
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, 400, 400, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, 400, 400, true);
+
+        let setup = || {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(400.0))
+                .height(Size::px(400.0))
+                .bg_color(Color::from_rgba8(24, 24, 28, 255))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            let card = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(20.0))
+                .width(Size::px(160.0))
+                .height(Size::px(120.0))
+                .bg_color(Color::from_rgba8(40, 40, 48, 255))
+                .border(1.0, Color::from_rgba8(80, 80, 90, 255))
+                .apply_to_node(&mut ctx, card);
+            root.append(&mut ctx, card);
+
+            let mut texts = Vec::new();
+            for i in 0..3 {
+                let t = ctx.create_node();
+                t.set_text(&mut ctx, &format!("Line {i}"));
+                t.set_text_with_userdata(
+                    &mut ctx,
+                    &format!("Line {i}"),
+                    crate::style::TextStyle {
+                        font_size: crate::style::Length::Px(14.0),
+                        color: Color::from_rgba8(240, 240, 245, 255),
+                        ..Default::default()
+                    },
+                );
+                Style::new()
+                    .position(
+                        PositionStrategy::absolute()
+                            .left(10.0)
+                            .top(10.0 + i as f32 * 26.0),
+                    )
+                    .width(Size::px(120.0))
+                    .height(Size::px(20.0))
+                    .apply_to_node(&mut ctx, t);
+                card.append(&mut ctx, t);
+                texts.push(t);
+            }
+
+            let list = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(170.0))
+                .width(Size::px(180.0))
+                .height(Size::px(180.0))
+                .bg_color(Color::from_rgba8(32, 32, 38, 255))
+                .overflow(crate::style::Overflow::Hidden)
+                .apply_to_node(&mut ctx, list);
+            root.append(&mut ctx, list);
+
+            let row_a = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(10.0))
+                .width(Size::px(100.0))
+                .height(Size::px(30.0))
+                .bg_color(Color::from_rgba8(90, 130, 200, 255))
+                .apply_to_node(&mut ctx, row_a);
+            list.append(&mut ctx, row_a);
+
+            (ctx, card, texts, list)
+        };
+
+        let (mut ctx_c, card_c, texts_c, list_c) = setup();
+        let (mut ctx_u, card_u, texts_u, list_u) = setup();
+
+        // Warmup
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u);
+
+        // 1. Changing parent card bg_color / border_color must NOT upload text.
+        for (card, ctx) in [(card_c, &mut ctx_c), (card_u, &mut ctx_u)] {
+            card.update_effects(ctx, |e| {
+                e.background = crate::Background::Color(Color::from_rgba8(55, 55, 65, 255));
+                e.border.color = Color::from_rgba8(120, 140, 180, 255);
+            });
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "parent bg change pixel mismatch");
+        assert_eq!(
+            pipe_cached.text_batch.last_uploaded_bytes, 0,
+            "parent bg/border change must not trigger text uploads"
+        );
+
+        // 2. Updating multiple adjacent text nodes coalesces uploads and matches pixel-for-pixel.
+        for (texts, ctx) in [(&texts_c, &mut ctx_c), (&texts_u, &mut ctx_u)] {
+            for (i, &t) in texts.iter().enumerate() {
+                t.set_text(ctx, &format!("Edit {i}"));
+            }
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "multi-text update pixel mismatch");
+        assert!(pipe_cached.text_batch.last_uploaded_bytes > 0);
+
+        // 3. Adding a clipped child inside list stays on Partial damage (<50%) and matches pixel-for-pixel.
+        let mut added_c = None;
+        for (i, (list, ctx)) in [(list_c, &mut ctx_c), (list_u, &mut ctx_u)]
+            .into_iter()
+            .enumerate()
+        {
+            let row_b = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(50.0))
+                .width(Size::px(100.0))
+                .height(Size::px(30.0))
+                .bg_color(Color::from_rgba8(200, 110, 90, 255))
+                .apply_to_node(ctx, row_b);
+            list.append(ctx, row_b);
+            if i == 0 {
+                added_c = Some(row_b);
+            }
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "child add pixel mismatch");
+        assert!(
+            pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+            "child add should use Partial damage, got {:.2}%",
+            pipe_cached.last_damage_pct
+        );
+
+        // 4. Removing the added child also stays on Partial damage and matches pixel-for-pixel.
+        added_c.unwrap().remove(&mut ctx_c);
+        let last_u = list_u.last_child(&ctx_u).unwrap();
+        last_u.remove(&mut ctx_u);
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "child remove pixel mismatch");
+        assert!(
+            pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+            "child remove should use Partial damage, got {:.2}%",
+            pipe_cached.last_damage_pct
+        );
     }
 }

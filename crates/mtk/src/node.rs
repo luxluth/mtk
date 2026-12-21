@@ -184,7 +184,11 @@ impl Node {
 
     /// Set effects on a node.
     pub fn set_effects(&self, ctxt: &mut Context, effects: Effects) {
-        if ctxt.effects.get(self) == Some(&effects) {
+        if ctxt
+            .effects
+            .get(self)
+            .is_some_and(|old| old.visually_eq(&effects))
+        {
             return;
         }
         let transform = effects.transform.clone();
@@ -216,7 +220,7 @@ impl Node {
             if let Some(effects) = ctxt.effects.get_mut(self) {
                 let before = effects.clone();
                 update_fn(effects);
-                if *effects == before {
+                if effects.visually_eq(&before) {
                     (false, false, crate::effects::Transform::IDENTITY, None)
                 } else {
                     let t_changed = before.transform != effects.transform;
@@ -225,7 +229,7 @@ impl Node {
             } else {
                 let mut effects = Effects::default();
                 update_fn(&mut effects);
-                if effects == Effects::default() {
+                if effects.visually_eq(&Effects::default()) {
                     (false, false, crate::effects::Transform::IDENTITY, None)
                 } else {
                     let after_t = effects.transform.clone();
@@ -312,6 +316,9 @@ impl Node {
 
     /// Transform a node into a text element, making it partake in text sizing.
     pub fn set_text(&self, ctxt: &mut Context, text: &str) {
+        if ctxt.layout.get_text(self.0) == Some(text) {
+            return;
+        }
         let existing_userdata = ctxt
             .layout
             .texts
@@ -489,5 +496,42 @@ mod tests {
 
         node.update_scrollbar_style(&mut ctx, |sb| sb.width = 12.0);
         assert!(ctx.dirty_effects.contains(&node));
+    }
+
+    #[test]
+    fn test_set_effects_metadata_only_change_does_not_mark_dirty() {
+        let mut ctx = Context::new();
+        let node = ctx.create_node();
+
+        let base = crate::Effects::default();
+        node.set_effects(&mut ctx, base);
+        assert!(ctx.dirty_effects.contains(&node));
+        ctx.dirty_effects.clear();
+
+        let with_meta = crate::Effects::default().opacity(1.0).scale(1.0);
+        node.set_effects(&mut ctx, with_meta);
+        assert!(ctx.dirty_effects.is_empty());
+
+        node.update_effects(&mut ctx, |e| {
+            e.explicit_opacity = false;
+            e.transform_parts = crate::effects::TransformParts::NONE;
+        });
+        assert!(ctx.dirty_effects.is_empty());
+    }
+
+    #[test]
+    fn test_set_text_noop_does_not_mark_dirty() {
+        let mut ctx = Context::new();
+        let node = ctx.create_node();
+
+        node.set_text(&mut ctx, "hello");
+        assert!(ctx.dirty_text.contains(&node));
+        ctx.dirty_text.clear();
+
+        node.set_text(&mut ctx, "hello");
+        assert!(ctx.dirty_text.is_empty());
+
+        node.set_text(&mut ctx, "world");
+        assert!(ctx.dirty_text.contains(&node));
     }
 }
