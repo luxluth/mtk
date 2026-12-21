@@ -31,6 +31,7 @@ pub struct CanvasGpuResource {
     pub bind_group: wgpu::BindGroup,
     pub width: u32,
     pub height: u32,
+    pub format: wgpu::TextureFormat,
     pub revision: u64,
 }
 
@@ -100,7 +101,9 @@ pub struct Renderer {
     pub(crate) next_svg_gen: u64,
     next_resource_rev: u64,
     no_cache: bool,
+    supports_view_formats: bool,
     pub(crate) scratch_quad_instances: Vec<QuadInstance>,
+    last_uploaded_quads: Vec<QuadInstance>,
     scratch_items: Vec<Item>,
     scratch_group_batches: Vec<Vec<DrawBatch>>,
     scratch_batches_pass1: Vec<DrawBatch>,
@@ -256,6 +259,10 @@ impl Renderer {
             .await
             .unwrap();
 
+        let supports_view_formats = adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::VIEW_FORMATS);
         let cap = surface.get_capabilities(&adapter);
         // Draw through a non-sRGB view of the surface: colors reach the GPU
         // sRGB-encoded and are blended as such, as in CSS. An sRGB view
@@ -363,7 +370,9 @@ impl Renderer {
             next_svg_gen: 0,
             next_resource_rev: 1,
             no_cache: crate::windowing::frame_stats::no_cache_enabled(),
+            supports_view_formats,
             scratch_quad_instances: Vec::with_capacity(1024),
+            last_uploaded_quads: Vec::with_capacity(1024),
             scratch_items: Vec::with_capacity(256),
             scratch_group_batches: Vec::new(),
             scratch_batches_pass1: Vec::with_capacity(64),
@@ -520,6 +529,7 @@ impl Renderer {
             &mut batches,
             &mut batch_bounds,
             &self.quad_batch,
+            &mut self.last_uploaded_quads,
             &self.queue,
         ) {
             self.timings.blur_groups_cached += patch_res.blur_cached;
@@ -673,9 +683,14 @@ impl Renderer {
 
                 prepare_debug_highlight(context, &mut quad_instances, &mut batches_pass3);
 
-                self.quad_batch
-                    .ensure_capacity(&self.device, quad_instances.len());
-                self.quad_batch.upload(&self.queue, &quad_instances);
+                upload_quads_diff(
+                    &mut self.quad_batch,
+                    &self.device,
+                    &self.queue,
+                    &quad_instances,
+                    &mut self.last_uploaded_quads,
+                    self.no_cache,
+                );
                 self.count_quads(&quad_instances);
                 self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
 
@@ -858,9 +873,14 @@ impl Renderer {
 
                 prepare_debug_highlight(context, &mut quad_instances, &mut batches);
 
-                self.quad_batch
-                    .ensure_capacity(&self.device, quad_instances.len());
-                self.quad_batch.upload(&self.queue, &quad_instances);
+                upload_quads_diff(
+                    &mut self.quad_batch,
+                    &self.device,
+                    &self.queue,
+                    &quad_instances,
+                    &mut self.last_uploaded_quads,
+                    self.no_cache,
+                );
                 self.count_quads(&quad_instances);
                 self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
 
@@ -1011,6 +1031,7 @@ impl Renderer {
             &mut self.canvas_textures,
             &mut self.next_resource_rev,
             self.no_cache,
+            self.supports_view_formats,
             context,
             encoder,
         );
@@ -1658,15 +1679,29 @@ fn pack_clip_radii(r: [f32; 4]) -> [f32; 2] {
 }
 
 /// The texture shader's `premultiplied` mode for a canvas: 0 for straight
-/// alpha; 1 for a premultiplied pixel buffer, whose bytes are sRGB-encoded
-/// and premultiplied as they are; 2 for a premultiplied GPU painter, which
-/// premultiplied linear colors before its sRGB target encoded them.
-fn canvas_premultiplied_mode(context: &crate::Context, node: crate::Node) -> f32 {
+/// alpha; 1 for a premultiplied pixel buffer (or non-sRGB GPU canvas), whose
+/// bytes are sRGB-encoded and premultiplied as they are; 2 for a premultiplied
+/// GPU painter on an sRGB target, which premultiplied linear colors before
+/// encoding.
+fn canvas_premultiplied_mode(
+    context: &crate::Context,
+    node: crate::Node,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+) -> f32 {
     use crate::ui::widgets::CanvasPainterKind;
     match context.canvases.borrow().get(&node) {
         Some(data) if data.premultiplied => match data.painter {
             CanvasPainterKind::Pixel(_) => 1.0,
-            CanvasPainterKind::Wgpu(_) => 2.0,
+            CanvasPainterKind::Wgpu(_) => {
+                if canvas_textures
+                    .get(&node)
+                    .is_some_and(|r| r.format.has_srgb_suffix())
+                {
+                    2.0
+                } else {
+                    1.0
+                }
+            }
         },
         _ => 0.0,
     }
@@ -1889,7 +1924,7 @@ fn prepare_commands<'a, I>(
             let (prim_offset, prim_params, prim_color) = make_shadow_data(&effects.box_shadow);
 
             if canvas_textures.contains_key(&node) {
-                let premultiplied = canvas_premultiplied_mode(context, node);
+                let premultiplied = canvas_premultiplied_mode(context, node, canvas_textures);
                 let immediate = ImmediateData {
                     color: [1.0, 1.0, 1.0, 1.0],
                     pos: [scaled_x, scaled_y],
@@ -2609,6 +2644,7 @@ fn has_backdrop_blur(context: &crate::Context, cmd: &crate::render::RenderComman
 /// Synchronizes offscreen GPU textures for mounted canvases, painting only
 /// newly created, resized, rebuilt, or frame-requesting (`dirty`) canvases.
 /// Returns `(canvases_painted, any_canvas_requested_frame)`.
+#[allow(clippy::too_many_arguments)]
 fn sync_canvas_textures(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -2617,6 +2653,7 @@ fn sync_canvas_textures(
     canvas_textures: &mut HashMap<crate::Node, CanvasGpuResource>,
     next_resource_rev: &mut u64,
     no_cache: bool,
+    supports_view_formats: bool,
     context: &crate::Context,
     encoder: &mut wgpu::CommandEncoder,
 ) -> (u32, bool) {
@@ -2645,6 +2682,17 @@ fn sync_canvas_textures(
             None => true,
         };
 
+        let canvas_format = if supports_view_formats {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+        let canvas_view_formats: &[wgpu::TextureFormat] = if supports_view_formats {
+            &[wgpu::TextureFormat::Rgba8Unorm]
+        } else {
+            &[]
+        };
+
         if needs_recreate {
             let texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Canvas Offscreen Texture"),
@@ -2656,22 +2704,27 @@ fn sync_canvas_textures(
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                format: canvas_format,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+                view_formats: canvas_view_formats,
                 texture_binding_view_dimension: None,
             });
 
-            // Painters draw linear colors into the sRGB view, which
-            // stores them encoded; the renderer samples the encoded
-            // values through a plain view, like every other texture.
+            // Painters draw linear colors into the sRGB view when view_formats
+            // are supported, and the renderer samples the encoded values through
+            // a plain view; on backends without VIEW_FORMATS (e.g. OpenGL ES /
+            // RenderDoc), both views use Rgba8Unorm.
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let sample_view = texture.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(wgpu::TextureFormat::Rgba8Unorm),
-                ..Default::default()
-            });
+            let sample_view = if supports_view_formats {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    format: Some(wgpu::TextureFormat::Rgba8Unorm),
+                    ..Default::default()
+                })
+            } else {
+                texture.create_view(&wgpu::TextureViewDescriptor::default())
+            };
 
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Canvas Bind Group"),
@@ -2697,6 +2750,7 @@ fn sync_canvas_textures(
                     bind_group,
                     width: w,
                     height: h,
+                    format: canvas_format,
                     revision: *next_resource_rev,
                 },
             ) {
@@ -2713,7 +2767,7 @@ fn sync_canvas_textures(
                 }
                 crate::ui::widgets::CanvasPainterKind::Wgpu(p) => {
                     if !canvas_data.initialized {
-                        p.init(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+                        p.init(device, queue, canvas_format);
                         canvas_data.initialized = true;
                     }
                     p.resize(device, queue, w, h);
@@ -2766,7 +2820,7 @@ fn sync_canvas_textures(
                 // A painter that replaced another one on a canvas
                 // already sized: initialize it and give it the size.
                 if !canvas_data.initialized {
-                    p.init(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb);
+                    p.init(device, queue, gpu_res.format);
                     canvas_data.initialized = true;
                     p.resize(device, queue, w, h);
                 }
@@ -2779,7 +2833,7 @@ fn sync_canvas_textures(
                     target: &gpu_res.view,
                     width: w,
                     height: h,
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                    format: gpu_res.format,
                     dt: context.dt,
                     scale_factor,
                     frame_requested: &this_requested_frame,
@@ -3106,6 +3160,43 @@ fn collect_descendants(context: &crate::Context, root: crate::Node, out: &mut Ve
     }
 }
 
+fn upload_quads_diff(
+    quad_batch: &mut QuadBatch,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    quads: &[QuadInstance],
+    prev: &mut Vec<QuadInstance>,
+    no_cache: bool,
+) -> usize {
+    if quads.len() > quad_batch.capacity {
+        quad_batch.ensure_capacity(device, quads.len());
+        prev.clear();
+    }
+    if !no_cache && quads.len() == prev.len() {
+        let mut first = None;
+        let mut last = 0usize;
+        for (i, (a, b)) in quads.iter().zip(prev.iter()).enumerate() {
+            if bytemuck::bytes_of(a) != bytemuck::bytes_of(b) {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = i;
+            }
+        }
+        let Some(lo) = first else {
+            return 0;
+        };
+        quad_batch.upload_range(queue, lo, &quads[lo..=last]);
+        prev[lo..=last].copy_from_slice(&quads[lo..=last]);
+        (last - lo + 1) * std::mem::size_of::<QuadInstance>()
+    } else {
+        quad_batch.upload(queue, quads);
+        prev.clear();
+        prev.extend_from_slice(quads);
+        std::mem::size_of_val(quads)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_retain_and_patch_scene(
     retained: &mut RetainedScene,
@@ -3124,6 +3215,7 @@ fn try_retain_and_patch_scene(
     batches: &mut [DrawBatch],
     _batch_bounds: &mut [[f32; 4]],
     quad_batch: &QuadBatch,
+    last_uploaded_quads: &mut [QuadInstance],
     queue: &wgpu::Queue,
 ) -> Option<RetainPatchResult> {
     let scale = context.scale_factor.max(0.1);
@@ -3262,6 +3354,10 @@ fn try_retain_and_patch_scene(
 
     for (start, count) in dirty_quad_ranges {
         quad_batch.upload_range(queue, start, &quad_instances[start..start + count]);
+        if last_uploaded_quads.len() == quad_instances.len() {
+            last_uploaded_quads[start..start + count]
+                .copy_from_slice(&quad_instances[start..start + count]);
+        }
     }
 
     let blur_cached = retained.blur_plan.as_ref().map_or(0, |p| {
@@ -3613,7 +3709,7 @@ fn group_local_signature(
                         if let Some(r) = canvas_textures.get(&node) {
                             1u8.hash(&mut h);
                             (r.revision, r.width, r.height).hash(&mut h);
-                            canvas_premultiplied_mode(context, node)
+                            canvas_premultiplied_mode(context, node, canvas_textures)
                                 .to_bits()
                                 .hash(&mut h);
                         } else if let Some(r) = image_textures.get(&node) {
@@ -6493,6 +6589,7 @@ mod dirty_caching_tests {
                 &mut canvas_textures,
                 &mut next_rev,
                 false,
+                true,
                 ctx,
                 &mut encoder,
             );
@@ -6922,12 +7019,14 @@ mod dirty_caching_tests {
         retained: RetainedScene,
         damage: DamageTracker,
         scratch_quads: Vec<QuadInstance>,
+        last_uploaded_quads: Vec<QuadInstance>,
         scratch_batches: Vec<DrawBatch>,
         scratch_batch_bounds: Vec<[f32; 4]>,
         next_rev: u64,
         resource_topology_rev: u64,
         last_damage_pct: f32,
         last_batches: usize,
+        last_quad_uploaded_bytes: usize,
         svgs_uploaded: u32,
         no_cache: bool,
         target: wgpu::Texture,
@@ -7009,12 +7108,14 @@ mod dirty_caching_tests {
                 retained: RetainedScene::default(),
                 damage: DamageTracker::default(),
                 scratch_quads: Vec::new(),
+                last_uploaded_quads: Vec::new(),
                 scratch_batches: Vec::new(),
                 scratch_batch_bounds: Vec::new(),
                 next_rev: 1,
                 resource_topology_rev: 1,
                 last_damage_pct: 100.0,
                 last_batches: 0,
+                last_quad_uploaded_bytes: 0,
                 svgs_uploaded: 0,
                 no_cache,
                 target,
@@ -7190,6 +7291,7 @@ mod dirty_caching_tests {
                 &mut self.canvas_textures,
                 &mut self.next_rev,
                 self.no_cache,
+                true,
                 ctx,
                 &mut encoder,
             );
@@ -7230,8 +7332,10 @@ mod dirty_caching_tests {
                 &mut batches,
                 &mut batch_bounds,
                 &self.quad_batch,
+                &mut self.last_uploaded_quads,
                 &self.queue,
             ) {
+                self.last_quad_uploaded_bytes = 0;
                 blur_cached = patch_res.blur_cached;
                 compute_batch_bounds(
                     &batches,
@@ -7359,8 +7463,14 @@ mod dirty_caching_tests {
                             b,
                         );
                     }
-                    self.quad_batch.ensure_capacity(&self.device, quads.len());
-                    self.quad_batch.upload(&self.queue, &quads);
+                    self.last_quad_uploaded_bytes = upload_quads_diff(
+                        &mut self.quad_batch,
+                        &self.device,
+                        &self.queue,
+                        &quads,
+                        &mut self.last_uploaded_quads,
+                        self.no_cache,
+                    );
                     if let Some(plan) = &plan {
                         (blur_redrawn, blur_cached) = encode_blur_groups(
                             &mut encoder,
@@ -7486,8 +7596,14 @@ mod dirty_caching_tests {
                         &mut batches,
                         (!self.no_cache).then_some(&mut self.retained),
                     );
-                    self.quad_batch.ensure_capacity(&self.device, quads.len());
-                    self.quad_batch.upload(&self.queue, &quads);
+                    self.last_quad_uploaded_bytes = upload_quads_diff(
+                        &mut self.quad_batch,
+                        &self.device,
+                        &self.queue,
+                        &quads,
+                        &mut self.last_uploaded_quads,
+                        self.no_cache,
+                    );
                     if let Some(plan) = &plan {
                         (blur_redrawn, blur_cached) = encode_blur_groups(
                             &mut encoder,
@@ -8495,13 +8611,103 @@ mod dirty_caching_tests {
             "expected localized damage (<5%), got {:.2}%",
             pipe_cached.last_damage_pct
         );
+        assert!(
+            pipe_cached.text_batch.last_uploaded_bytes < 2048,
+            "expected partial text upload (<2048B), got {}B",
+            pipe_cached.text_batch.last_uploaded_bytes
+        );
+        assert!(
+            pipe_cached.last_quad_uploaded_bytes <= 512,
+            "expected partial quad upload (<=512B), got {}B",
+            pipe_cached.last_quad_uploaded_bytes
+        );
         eprintln!(
-            "[bench Orchestre-scale 1500x975 20 frames] batches={} damage={:.2}% svgs_uploaded={} | MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+            "[bench Orchestre-scale 1500x975 20 frames] batches={} damage={:.2}% svgs_uploaded={} text_upload={}B quad_upload={}B | MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
             pipe_cached.last_batches,
             pipe_cached.last_damage_pct,
             pipe_cached.svgs_uploaded,
+            pipe_cached.text_batch.last_uploaded_bytes,
+            pipe_cached.last_quad_uploaded_bytes,
             t_uncached.as_secs_f64() * 1000.0 / 20.0,
             t_cached.as_secs_f64() * 1000.0 / 20.0,
         );
+    }
+
+    #[test]
+    fn test_wgpu_canvas_without_view_formats_no_validation_error() {
+        use crate::ui::widgets::{PaintContext, WgpuPainter, wgpu_canvas};
+
+        #[derive(Clone)]
+        struct DummyWgpuPainter;
+        impl WgpuPainter for DummyWgpuPainter {
+            fn init(
+                &mut self,
+                _device: &wgpu::Device,
+                _queue: &wgpu::Queue,
+                format: wgpu::TextureFormat,
+            ) {
+                assert_eq!(format, wgpu::TextureFormat::Rgba8Unorm);
+            }
+            fn paint(&mut self, ctx: &mut PaintContext) {
+                let _pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: ctx.target,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    ..Default::default()
+                });
+            }
+        }
+
+        let Some((device, queue)) = test_gpu() else {
+            return;
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            width: 64,
+            height: 64,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let pipelines = Pipelines::new(&device, &config);
+        let mut ctx = Context::new();
+        let view = wgpu_canvas::<_, (), ()>(DummyWgpuPainter)
+            .premultiplied(true)
+            .style(Style::new().width(Size::px(64.)).height(Size::px(64.)));
+        let el = view.build(&mut ctx);
+        let node = view.get_node(&el);
+        ctx.root_attach(node);
+        ctx.compute_layout(64.0, 64.0);
+
+        let mut canvas_textures = HashMap::new();
+        let mut next_rev = 1u64;
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let (painted, _) = sync_canvas_textures(
+            &device,
+            &queue,
+            &pipelines.texture_bind_group_layout,
+            &pipelines.texture_sampler,
+            &mut canvas_textures,
+            &mut next_rev,
+            false,
+            false, // supports_view_formats = false (OpenGL ES / RenderDoc)
+            &ctx,
+            &mut encoder,
+        );
+        assert_eq!(painted, 1);
+        assert_eq!(canvas_premultiplied_mode(&ctx, node, &canvas_textures), 1.0);
+        queue.submit([encoder.finish()]);
+        let err = pollster::block_on(scope.pop());
+        assert!(err.is_none(), "unexpected validation error: {err:?}");
     }
 }

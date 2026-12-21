@@ -252,6 +252,9 @@ impl Node {
 
     /// Sets the scrollbar style on this node.
     pub fn set_scrollbar_style(&self, ctxt: &mut Context, style: ScrollbarStyle) {
+        if ctxt.scrollbars.get(self) == Some(&style) {
+            return;
+        }
         ctxt.scrollbars.insert(*self, style);
         ctxt.dirty_effects.insert(*self);
     }
@@ -266,14 +269,20 @@ impl Node {
     where
         F: FnOnce(&mut ScrollbarStyle),
     {
-        if let Some(sb) = ctxt.scrollbars.get_mut(self) {
+        let changed = if let Some(sb) = ctxt.scrollbars.get_mut(self) {
+            let before = sb.clone();
             update_fn(sb);
+            *sb != before
         } else {
             let mut sb = ScrollbarStyle::default();
             update_fn(&mut sb);
+            let changed = sb != ScrollbarStyle::default();
             ctxt.scrollbars.insert(*self, sb);
+            changed
+        };
+        if changed {
+            ctxt.dirty_effects.insert(*self);
         }
-        ctxt.dirty_effects.insert(*self);
     }
 
     /// Builder method to set scrollbar style on a node.
@@ -460,5 +469,25 @@ mod tests {
 
         Style::new().apply_to_node(&mut ctx, node);
         assert_eq!(ink(&ctx), None);
+    }
+
+    #[test]
+    fn test_scrollbar_style_noop_does_not_mark_dirty() {
+        let mut ctx = Context::new();
+        let node = ctx.create_node();
+        let style = crate::ScrollbarStyle::default();
+
+        node.set_scrollbar_style(&mut ctx, style.clone());
+        assert!(ctx.dirty_effects.contains(&node));
+        ctx.dirty_effects.clear();
+
+        node.set_scrollbar_style(&mut ctx, style);
+        assert!(ctx.dirty_effects.is_empty());
+
+        node.update_scrollbar_style(&mut ctx, |_| {});
+        assert!(ctx.dirty_effects.is_empty());
+
+        node.update_scrollbar_style(&mut ctx, |sb| sb.width = 12.0);
+        assert!(ctx.dirty_effects.contains(&node));
     }
 }

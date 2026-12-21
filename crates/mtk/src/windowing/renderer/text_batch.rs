@@ -65,7 +65,14 @@ pub struct TextBatch {
     pub scratch_instances: Vec<TextInstance>,
     /// Retained per-command text metadata, indexed by command index in `render_list`.
     pub retained_ranges: HashMap<usize, RenderTextData>,
-    retained_text_cmds: Vec<(usize, crate::Node)>,
+    retained_text_cmds: Vec<(
+        usize,
+        crate::Node,
+        crate::layout::Computed,
+        crate::layout::Affine,
+    )>,
+    retained_render_list_len: usize,
+    pub last_uploaded_bytes: usize,
     last_focused_caret: Option<[f32; 4]>,
     last_focused_node: Option<crate::Node>,
     last_scale_factor: f32,
@@ -119,6 +126,8 @@ impl TextBatch {
             scratch_instances: Vec::with_capacity(capacity),
             retained_ranges: HashMap::new(),
             retained_text_cmds: Vec::new(),
+            retained_render_list_len: 0,
+            last_uploaded_bytes: 0,
             last_focused_caret: None,
             last_focused_node: None,
             last_scale_factor: 1.0,
@@ -502,6 +511,7 @@ impl TextBatch {
         let scale_factor = context.scale_factor.max(0.1);
         let render_list_gen = context.layout.render_list_generation;
         self.frame += 1;
+        self.last_uploaded_bytes = 0;
         if no_cache || self.atlas_generation != atlas.generation {
             self.node_glyphs.clear();
             self.atlas_generation = atlas.generation;
@@ -510,124 +520,158 @@ impl TextBatch {
 
         let can_retain = !no_cache
             && self.retained_valid
-            && self.last_render_list_gen == render_list_gen
             && self.last_scale_factor == scale_factor
             && self.last_focused_node == context.focused_node();
 
         if can_retain {
-            if context.dirty_text.is_empty() && context.dirty_effects.is_empty() {
-                return TextPrepareOutput {
-                    focused_caret: self.last_focused_caret,
-                    decorations_changed: false,
-                    dirty_cmds: Vec::new(),
-                    full_rebuild: false,
-                };
-            }
-
-            let mut dirty_cmds = Vec::new();
-            for &(cmd_index, node) in &self.retained_text_cmds {
-                if context.dirty_text.contains(&node) || has_dirty_effect_ancestor(context, node) {
-                    dirty_cmds.push(cmd_index);
+            let gen_changed = self.last_render_list_gen != render_list_gen;
+            let mut topology_ok = !gen_changed;
+            if gen_changed && context.layout.render_list.len() == self.retained_render_list_len {
+                let text_count = context
+                    .render_list()
+                    .filter(|c| c.kind() == RenderCommandKind::Text)
+                    .count();
+                if text_count == self.retained_text_cmds.len() {
+                    topology_ok = self.retained_text_cmds.iter().all(|&(ci, node, _, _)| {
+                        context.render_command(ci).is_some_and(|c| {
+                            c.kind() == RenderCommandKind::Text && c.node() == node
+                        })
+                    });
                 }
             }
 
-            if dirty_cmds.is_empty() {
-                return TextPrepareOutput {
-                    focused_caret: self.last_focused_caret,
-                    decorations_changed: false,
-                    dirty_cmds: Vec::new(),
-                    full_rebuild: false,
-                };
-            }
-
-            // Try in-place patching of affected text commands.
-            let mut can_patch_all = true;
-            let mut decorations_changed = false;
-            let mut patch_instances = Vec::new();
-            let mut patched_entries: Vec<(
-                usize,
-                RenderTextData,
-                Vec<TextInstance>,
-                Option<[f32; 4]>,
-            )> = Vec::with_capacity(dirty_cmds.len());
-
-            {
-                let mut text_ctx = context.text_context.lock().unwrap();
-                atlas.overflowed = false;
-                for &cmd_index in &dirty_cmds {
-                    let Some(cmd) = context.render_command(cmd_index) else {
-                        can_patch_all = false;
-                        break;
-                    };
-                    let Some(existing) = self.retained_ranges.get(&cmd_index) else {
-                        can_patch_all = false;
-                        break;
-                    };
-                    patch_instances.clear();
-                    let Some((mut data, fcaret)) = Self::prepare_one_command(
-                        &mut self.node_glyphs,
-                        self.frame,
-                        atlas,
-                        queue,
-                        &mut text_ctx,
-                        context,
-                        &cmd,
-                        scale_factor,
-                        &mut patch_instances,
-                    ) else {
-                        can_patch_all = false;
-                        break;
-                    };
-                    if atlas.overflowed || patch_instances.len() != existing.glyphs.len() {
-                        can_patch_all = false;
-                        break;
-                    }
-                    data.glyphs = existing.glyphs.clone();
-                    if data.glyph_bounds != existing.glyph_bounds
-                        || data.selections != existing.selections
-                        || data.strikethroughs != existing.strikethroughs
-                        || data.underlines != existing.underlines
-                        || data.caret != existing.caret
-                        || data.transform != existing.transform
-                        || (data.alpha != existing.alpha
-                            && (!data.selections.is_empty()
-                                || !data.strikethroughs.is_empty()
-                                || !data.underlines.is_empty()
-                                || data.caret.is_some()))
+            if topology_ok {
+                let mut dirty_cmds = Vec::new();
+                for &(cmd_index, node, ref prev_comp, prev_tf) in &self.retained_text_cmds {
+                    let geom_changed = gen_changed
+                        && context.render_command(cmd_index).is_some_and(|c| {
+                            c.computed() != *prev_comp || c.transform() != prev_tf
+                        });
+                    if geom_changed
+                        || context.dirty_text.contains(&node)
+                        || has_dirty_effect_ancestor(context, node)
                     {
-                        decorations_changed = true;
+                        dirty_cmds.push(cmd_index);
                     }
-                    patched_entries.push((cmd_index, data, patch_instances.clone(), fcaret));
                 }
-            }
 
-            if can_patch_all {
-                for (cmd_index, data, instances, fcaret) in patched_entries {
-                    let range = data.glyphs.clone();
-                    if !instances.is_empty() {
-                        self.scratch_instances[range.clone()].copy_from_slice(&instances);
-                        let byte_offset =
-                            (range.start * std::mem::size_of::<TextInstance>()) as u64;
-                        queue.write_buffer(
-                            &self.buffer,
-                            byte_offset,
-                            bytemuck::cast_slice(&self.scratch_instances[range]),
-                        );
-                    }
-                    if context
-                        .render_command(cmd_index)
-                        .is_some_and(|c| Some(c.node()) == context.focused_node())
-                    {
-                        self.last_focused_caret = fcaret;
-                    }
-                    self.retained_ranges.insert(cmd_index, data);
+                if dirty_cmds.is_empty() {
+                    self.last_render_list_gen = render_list_gen;
+                    return TextPrepareOutput {
+                        focused_caret: self.last_focused_caret,
+                        decorations_changed: false,
+                        dirty_cmds: Vec::new(),
+                        full_rebuild: false,
+                    };
                 }
-                return TextPrepareOutput {
-                    focused_caret: self.last_focused_caret,
-                    decorations_changed,
-                    dirty_cmds,
-                    full_rebuild: false,
-                };
+
+                // Try in-place patching of affected text commands.
+                let mut can_patch_all = true;
+                let mut decorations_changed = false;
+                let mut patch_instances = Vec::new();
+                let mut patched_entries: Vec<(
+                    usize,
+                    RenderTextData,
+                    Vec<TextInstance>,
+                    Option<[f32; 4]>,
+                    crate::layout::Computed,
+                    crate::layout::Affine,
+                )> = Vec::with_capacity(dirty_cmds.len());
+
+                {
+                    let mut text_ctx = context.text_context.lock().unwrap();
+                    atlas.overflowed = false;
+                    for &cmd_index in &dirty_cmds {
+                        let Some(cmd) = context.render_command(cmd_index) else {
+                            can_patch_all = false;
+                            break;
+                        };
+                        let Some(existing) = self.retained_ranges.get(&cmd_index) else {
+                            can_patch_all = false;
+                            break;
+                        };
+                        patch_instances.clear();
+                        let Some((mut data, fcaret)) = Self::prepare_one_command(
+                            &mut self.node_glyphs,
+                            self.frame,
+                            atlas,
+                            queue,
+                            &mut text_ctx,
+                            context,
+                            &cmd,
+                            scale_factor,
+                            &mut patch_instances,
+                        ) else {
+                            can_patch_all = false;
+                            break;
+                        };
+                        if atlas.overflowed || patch_instances.len() != existing.glyphs.len() {
+                            can_patch_all = false;
+                            break;
+                        }
+                        data.glyphs = existing.glyphs.clone();
+                        if data.glyph_bounds != existing.glyph_bounds
+                            || data.selections != existing.selections
+                            || data.strikethroughs != existing.strikethroughs
+                            || data.underlines != existing.underlines
+                            || data.caret != existing.caret
+                            || data.transform != existing.transform
+                            || (data.alpha != existing.alpha
+                                && (!data.selections.is_empty()
+                                    || !data.strikethroughs.is_empty()
+                                    || !data.underlines.is_empty()
+                                    || data.caret.is_some()))
+                        {
+                            decorations_changed = true;
+                        }
+                        patched_entries.push((
+                            cmd_index,
+                            data,
+                            patch_instances.clone(),
+                            fcaret,
+                            cmd.computed(),
+                            cmd.transform(),
+                        ));
+                    }
+                }
+
+                if can_patch_all {
+                    let mut uploaded = 0usize;
+                    for (cmd_index, data, instances, fcaret, comp, tf) in patched_entries {
+                        let range = data.glyphs.clone();
+                        if !instances.is_empty() {
+                            self.scratch_instances[range.clone()].copy_from_slice(&instances);
+                            let byte_offset =
+                                (range.start * std::mem::size_of::<TextInstance>()) as u64;
+                            let bytes = bytemuck::cast_slice(&self.scratch_instances[range]);
+                            queue.write_buffer(&self.buffer, byte_offset, bytes);
+                            uploaded += bytes.len();
+                        }
+                        if context
+                            .render_command(cmd_index)
+                            .is_some_and(|c| Some(c.node()) == context.focused_node())
+                        {
+                            self.last_focused_caret = fcaret;
+                        }
+                        self.retained_ranges.insert(cmd_index, data);
+                        if let Some(entry) = self
+                            .retained_text_cmds
+                            .iter_mut()
+                            .find(|(ci, _, _, _)| *ci == cmd_index)
+                        {
+                            entry.2 = comp;
+                            entry.3 = tf;
+                        }
+                    }
+                    self.last_uploaded_bytes = uploaded;
+                    self.last_render_list_gen = render_list_gen;
+                    return TextPrepareOutput {
+                        focused_caret: self.last_focused_caret,
+                        decorations_changed,
+                        dirty_cmds,
+                        full_rebuild: false,
+                    };
+                }
             }
         }
 
@@ -661,7 +705,12 @@ impl TextBatch {
                         if fcaret.is_some() {
                             focused_caret = fcaret;
                         }
-                        self.retained_text_cmds.push((cmd_index, cmd.node()));
+                        self.retained_text_cmds.push((
+                            cmd_index,
+                            cmd.node(),
+                            cmd.computed(),
+                            cmd.transform(),
+                        ));
                         self.retained_ranges.insert(cmd_index, data);
                     }
 
@@ -717,16 +766,23 @@ impl TextBatch {
                 });
             }
 
-            queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&text_instances));
+            let bytes = bytemuck::cast_slice(&text_instances);
+            queue.write_buffer(&self.buffer, 0, bytes);
+            self.last_uploaded_bytes = bytes.len();
         }
 
         self.scratch_instances = text_instances;
+        self.retained_render_list_len = context.layout.render_list.len();
         self.last_focused_caret = focused_caret;
         self.last_focused_node = context.focused_node();
         self.last_scale_factor = scale_factor;
         self.last_render_list_gen = render_list_gen;
         self.retained_valid = !no_cache;
-        let dirty_cmds = self.retained_text_cmds.iter().map(|(i, _)| *i).collect();
+        let dirty_cmds = self
+            .retained_text_cmds
+            .iter()
+            .map(|(i, _, _, _)| *i)
+            .collect();
         TextPrepareOutput {
             focused_caret,
             decorations_changed: true,

@@ -105,17 +105,19 @@ impl DamageTracker {
             curr_group_rects.insert(root, rect);
         }
 
-        let env_changed = no_cache
-            || !self.scene_valid
+        let hard_reset = no_cache
             || self.width != width
             || self.height != height
             || (self.scale_factor - scale_factor).abs() > 1e-6
-            || self.atlas_gen != atlas_gen;
+            || self.atlas_gen != atlas_gen
+            || self.prev_ink.is_empty();
 
+        let focus_changed = self.prev_focused != context.focused_node();
+        let highlight_changed = self.prev_highlight != context.highlight_node;
         let order_changed = curr_order != self.prev_order;
         let mut raw_rects: Vec<[f32; 4]> = Vec::new();
 
-        if !env_changed && !order_changed {
+        if !hard_reset && !order_changed {
             for (&node, &curr) in &curr_ink {
                 match self.prev_ink.get(&node) {
                     Some(&prev) => {
@@ -123,12 +125,16 @@ impl DamageTracker {
                             || (prev[1] - curr[1]).abs() > 0.01
                             || (prev[2] - curr[2]).abs() > 0.01
                             || (prev[3] - curr[3]).abs() > 0.01;
+                        let focus_touched = focus_changed
+                            && (self.prev_focused == Some(node)
+                                || context.focused_node() == Some(node));
+                        let highlight_touched = highlight_changed
+                            && (self.prev_highlight == Some(node)
+                                || context.highlight_node == Some(node));
                         if moved
                             || dirty_nodes.contains(&node)
-                            || self.prev_focused == Some(node)
-                            || context.focused_node() == Some(node)
-                            || self.prev_highlight == Some(node)
-                            || context.highlight_node == Some(node)
+                            || focus_touched
+                            || highlight_touched
                         {
                             raw_rects.push(prev);
                             raw_rects.push(curr);
@@ -180,27 +186,27 @@ impl DamageTracker {
             return DamageDecision::FullDirect;
         }
 
-        if !self.scene_valid || order_changed || env_changed {
-            // If we're resizing or order changed with full redraw, warm SceneTarget
-            // so the very next localized update can take the partial path.
+        if hard_reset || order_changed {
+            // Warm SceneTarget so the very next localized update can take the partial path.
             self.scene_valid = true;
             return DamageDecision::WarmScene;
         }
 
-        if raw_rects.is_empty() {
-            return DamageDecision::Unchanged;
-        }
-
         let coalesced = coalesce_rects(&raw_rects, width, height);
-        if coalesced.is_empty() {
-            return DamageDecision::Unchanged;
-        }
-
         let screen_area = (width.max(1) as u64) * (height.max(1) as u64);
         let damaged_area: u64 = coalesced.iter().map(|r| r.area()).sum();
         if damaged_area * 2 > screen_area {
             self.scene_valid = false;
             return DamageDecision::FullDirect;
+        }
+
+        if !self.scene_valid {
+            self.scene_valid = true;
+            return DamageDecision::WarmScene;
+        }
+
+        if coalesced.is_empty() {
+            return DamageDecision::Unchanged;
         }
 
         DamageDecision::Partial(coalesced)
@@ -345,4 +351,90 @@ fn command_screen_ink(
     y1 = y1.clamp(0.0, screen_h);
 
     (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::{PositionStrategy, Size, Style};
+    use crate::{Color, Context};
+
+    #[test]
+    fn test_stable_focus_and_full_direct_no_ping_pong() {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(10, 10, 10, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let focused = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(10.0))
+            .width(Size::px(40.0))
+            .height(Size::px(20.0))
+            .bg_color(Color::from_rgba8(80, 80, 80, 255))
+            .apply_to_node(&mut ctx, focused);
+        root.append(&mut ctx, focused);
+
+        let big = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(0.0).top(0.0))
+            .width(Size::px(180.0))
+            .height(Size::px(180.0))
+            .bg_color(Color::from_rgba8(30, 30, 30, 255))
+            .apply_to_node(&mut ctx, big);
+        root.append(&mut ctx, big);
+
+        ctx.focused_node = Some(focused);
+        ctx.compute_layout(200.0, 200.0);
+        ctx.build_render_list(Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        });
+        let cmds: Vec<_> = ctx.render_list().collect();
+
+        let mut tracker = DamageTracker::default();
+        let empty = HashSet::new();
+
+        // 1. Initial frame -> WarmScene
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
+        ));
+
+        // 2. Stable focused_node -> Unchanged (must not damage focused node)
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::Unchanged
+        ));
+
+        // 3. Consecutive >50% damage frames stay in FullDirect (no WarmScene ping-pong)
+        let mut big_dirty = HashSet::new();
+        big_dirty.insert(big);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &big_dirty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::FullDirect
+        ));
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &big_dirty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::FullDirect
+        ));
+
+        // 4. Once damage drops <=50%, warms SceneTarget once then goes Partial
+        let mut small_dirty = HashSet::new();
+        small_dirty.insert(focused);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &small_dirty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
+        ));
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &small_dirty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::Partial(_)
+        ));
+    }
 }
