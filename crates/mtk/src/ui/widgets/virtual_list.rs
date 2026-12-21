@@ -418,10 +418,8 @@ impl<T, F, V> VirtualList<T, F, V> {
         }
 
         let (old_start, old_end) = element.rendered_range;
-        let can_incremental = !force_rebuild
-            && !element.visible_elements.is_empty()
-            && start_idx < old_end
-            && end_idx > old_start;
+        let can_incremental =
+            !element.visible_elements.is_empty() && start_idx < old_end && end_idx > old_start;
 
         if can_incremental {
             let keep_start = start_idx.max(old_start);
@@ -432,6 +430,10 @@ impl<T, F, V> VirtualList<T, F, V> {
                 if idx < start_idx || idx >= end_idx {
                     prev_view.get_node(&elem).remove(ctx);
                     prev_view.teardown(ctx, &mut elem);
+                } else if force_rebuild {
+                    let new_view = self.render_fn.call(idx, self.items.as_ref());
+                    new_view.rebuild(&prev_view, ctx, &mut elem);
+                    survivors.push((idx, new_view, elem));
                 } else {
                     survivors.push((idx, prev_view, elem));
                 }
@@ -530,9 +532,12 @@ impl<T, F, V> VirtualList<T, F, V> {
             c.flex_direction = FlexDirection::Column;
         });
 
+        let range_changed = new_range != element.rendered_range;
         element.rendered_range = new_range;
-        element.content_node.set_dirty(ctx);
-        element.container_node.set_dirty(ctx);
+        if range_changed || !can_incremental {
+            element.content_node.set_dirty(ctx);
+            element.container_node.set_dirty(ctx);
+        }
     }
 }
 
@@ -873,5 +878,48 @@ mod tests {
         }
 
         View::<()>::teardown(&widget, &mut ctx, &mut element);
+    }
+
+    #[test]
+    fn test_virtual_list_force_rebuild_same_range_does_not_dirty_or_detach() {
+        let mut ctx = Context::new();
+        let make = |label: &'static str| {
+            virtual_list_count(100, 40.0, move |idx| {
+                text::<String, ()>(format!("{label} {idx}"))
+            })
+            .buffer(1)
+        };
+
+        let w1 = make("Item");
+        let mut element = View::<()>::build(&w1, &mut ctx);
+        ctx.root_attach(element.container_node);
+        ctx.compute_layout(400.0, 200.0);
+        w1.sync_visible_range::<(), ()>(&mut ctx, &mut element, false);
+        ctx.compute_layout(400.0, 200.0);
+        assert!(!element.visible_elements.is_empty());
+
+        let nodes_before: Vec<Node> = element
+            .visible_elements
+            .iter()
+            .map(|(_, v, e)| View::<()>::get_node(v, e))
+            .collect();
+
+        // Rebuild with identical output -> nodes stay attached and layout stays clean
+        ctx.dirty_text.clear();
+        ctx.dirty_effects.clear();
+        let w2 = make("Item");
+        View::<()>::rebuild(&w2, &w1, &mut ctx, &mut element);
+
+        let nodes_after: Vec<Node> = element
+            .visible_elements
+            .iter()
+            .map(|(_, v, e)| View::<()>::get_node(v, e))
+            .collect();
+        assert_eq!(nodes_before, nodes_after);
+        assert!(!ctx.layout.is_dirty(element.content_node.0));
+        assert!(!ctx.layout.is_dirty(element.container_node.0));
+        assert!(ctx.dirty_text.is_empty());
+
+        View::<()>::teardown(&w2, &mut ctx, &mut element);
     }
 }

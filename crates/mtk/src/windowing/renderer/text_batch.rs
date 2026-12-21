@@ -41,7 +41,8 @@ pub struct RenderTextData {
     pub strikethroughs: Vec<DecorationLine>,
     pub underlines: Vec<DecorationLine>,
     pub caret: Option<[f32; 4]>,
-    pub style: TextStyle,
+    pub selection_bg: [f32; 4],
+    pub caret_color: [f32; 4],
     pub alpha: f32,
     pub had_clip_text: bool,
     /// Layout space to screen (logical pixels) for the rectangles above,
@@ -168,7 +169,8 @@ impl TextBatch {
                     strikethroughs: Vec::new(),
                     underlines: Vec::new(),
                     caret: None,
-                    style: TextStyle::default(),
+                    selection_bg: [0.0; 4],
+                    caret_color: [0.0; 4],
                     alpha: 0.0,
                     had_clip_text: false,
                     transform: cmd.transform(),
@@ -392,24 +394,30 @@ impl TextBatch {
             }
         }
 
+        let need_strike = text_style.strikethrough || spans.iter().any(|s| s.style.strikethrough);
+        let need_under = text_style.underline || spans.iter().any(|s| s.style.underline);
         let mut strikethroughs: Vec<DecorationLine> = Vec::new();
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
-
-                if let Some(ref decor) = glyph_run.style().strikethrough {
+        let mut underlines: Vec<DecorationLine> = Vec::new();
+        if need_strike || need_under {
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                        continue;
+                    };
                     let font_size = glyph_run.run().font_size();
                     let base_y = glyph_run.baseline();
-                    let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
-                    let offset = decor.offset.unwrap_or(font_size * 0.28);
-                    let line_y = text_y + base_y - offset - (thickness * 0.5);
                     let run_x = text_x + glyph_run.offset();
                     let run_w = glyph_run.advance();
-                    let color: [f32; 4] = decor.brush.into();
+                    if run_w <= 0.0 {
+                        continue;
+                    }
 
-                    if run_w > 0.0 {
+                    if need_strike && let Some(ref decor) = glyph_run.style().strikethrough {
+                        let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
+                        let offset = decor.offset.unwrap_or(font_size * 0.28);
+                        let line_y = text_y + base_y - offset - (thickness * 0.5);
+                        let color: [f32; 4] = decor.brush.into();
+
                         if let Some(last) = strikethroughs.last_mut()
                             && (last.rect[1] - line_y).abs() < 0.2
                             && (last.rect[3] - thickness).abs() < 0.2
@@ -417,36 +425,20 @@ impl TextBatch {
                             && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
                         {
                             last.rect[2] = (run_x + run_w) - last.rect[0];
-                            continue;
+                        } else {
+                            strikethroughs.push(DecorationLine {
+                                rect: [run_x, line_y, run_w, thickness],
+                                color,
+                            });
                         }
-
-                        strikethroughs.push(DecorationLine {
-                            rect: [run_x, line_y, run_w, thickness],
-                            color,
-                        });
                     }
-                }
-            }
-        }
 
-        let mut underlines: Vec<DecorationLine> = Vec::new();
-        for line in layout.lines() {
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                    continue;
-                };
+                    if need_under && let Some(ref decor) = glyph_run.style().underline {
+                        let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
+                        let offset = decor.offset.unwrap_or(font_size * 0.12);
+                        let line_y = text_y + base_y + offset;
+                        let color: [f32; 4] = decor.brush.into();
 
-                if let Some(ref decor) = glyph_run.style().underline {
-                    let font_size = glyph_run.run().font_size();
-                    let base_y = glyph_run.baseline();
-                    let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
-                    let offset = decor.offset.unwrap_or(font_size * 0.12);
-                    let line_y = text_y + base_y + offset;
-                    let run_x = text_x + glyph_run.offset();
-                    let run_w = glyph_run.advance();
-                    let color: [f32; 4] = decor.brush.into();
-
-                    if run_w > 0.0 {
                         if let Some(last) = underlines.last_mut()
                             && (last.rect[1] - line_y).abs() < 0.2
                             && (last.rect[3] - thickness).abs() < 0.2
@@ -454,13 +446,12 @@ impl TextBatch {
                             && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
                         {
                             last.rect[2] = (run_x + run_w) - last.rect[0];
-                            continue;
+                        } else {
+                            underlines.push(DecorationLine {
+                                rect: [run_x, line_y, run_w, thickness],
+                                color,
+                            });
                         }
-
-                        underlines.push(DecorationLine {
-                            rect: [run_x, line_y, run_w, thickness],
-                            color,
-                        });
                     }
                 }
             }
@@ -505,7 +496,8 @@ impl TextBatch {
                 strikethroughs,
                 underlines,
                 caret: caret_rect,
-                style: text_style.clone(),
+                selection_bg: text_style.selection_bg.into(),
+                caret_color: text_style.resolved_caret_color().into(),
                 alpha,
                 had_clip_text: text_effects.is_some(),
                 transform: cmd.transform(),
