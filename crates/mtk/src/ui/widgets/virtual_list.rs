@@ -417,46 +417,85 @@ impl<T, F, V> VirtualList<T, F, V> {
             return;
         }
 
-        // 1. Separate preserved elements from those outside the range
-        let mut old_elements = std::mem::take(&mut element.visible_elements);
-        let mut preserved = std::collections::HashMap::new();
+        let (old_start, old_end) = element.rendered_range;
+        let can_incremental = !force_rebuild
+            && !element.visible_elements.is_empty()
+            && start_idx < old_end
+            && end_idx > old_start;
 
-        for (idx, prev_view, mut elem) in old_elements.drain(..) {
-            if idx >= start_idx && idx < end_idx {
-                let node = prev_view.get_node(&elem);
-                node.remove(ctx);
-                preserved.insert(idx, (prev_view, elem));
-            } else {
-                let node = prev_view.get_node(&elem);
-                node.remove(ctx);
-                prev_view.teardown(ctx, &mut elem);
+        if can_incremental {
+            let keep_start = start_idx.max(old_start);
+            let keep_end = end_idx.min(old_end);
+            let mut survivors = Vec::with_capacity(keep_end - keep_start);
+            let mut old_elements = std::mem::take(&mut element.visible_elements);
+            for (idx, prev_view, mut elem) in old_elements.drain(..) {
+                if idx < start_idx || idx >= end_idx {
+                    prev_view.get_node(&elem).remove(ctx);
+                    prev_view.teardown(ctx, &mut elem);
+                } else {
+                    survivors.push((idx, prev_view, elem));
+                }
             }
-        }
 
-        // 2. Detach spacers before appending children in strict sequential order
-        element.top_spacer.remove(ctx);
-        element.bottom_spacer.remove(ctx);
-
-        // 3. Append in exact sequential order: top_spacer -> child[start..end] -> bottom_spacer
-        element.content_node.append(ctx, element.top_spacer);
-
-        for idx in start_idx..end_idx {
-            if let Some((prev_view, mut elem)) = preserved.remove(&idx) {
-                let new_view = self.render_fn.call(idx, self.items.as_ref());
-                new_view.rebuild(&prev_view, ctx, &mut elem);
-                let node = new_view.get_node(&elem);
-                element.content_node.append(ctx, node);
-                element.visible_elements.push((idx, new_view, elem));
-            } else {
+            let mut anchor = element.top_spacer;
+            for idx in start_idx..keep_start {
                 let new_view = self.render_fn.call(idx, self.items.as_ref());
                 let elem = new_view.build(ctx);
                 let node = new_view.get_node(&elem);
-                element.content_node.append(ctx, node);
+                node.put_after(ctx, anchor);
+                anchor = node;
                 element.visible_elements.push((idx, new_view, elem));
             }
-        }
+            element.visible_elements.extend(survivors);
+            for idx in keep_end..end_idx {
+                let new_view = self.render_fn.call(idx, self.items.as_ref());
+                let elem = new_view.build(ctx);
+                let node = new_view.get_node(&elem);
+                node.put_before(ctx, element.bottom_spacer);
+                element.visible_elements.push((idx, new_view, elem));
+            }
+        } else {
+            // 1. Separate preserved elements from those outside the range
+            let mut old_elements = std::mem::take(&mut element.visible_elements);
+            let mut preserved = std::collections::HashMap::new();
 
-        element.content_node.append(ctx, element.bottom_spacer);
+            for (idx, prev_view, mut elem) in old_elements.drain(..) {
+                if idx >= start_idx && idx < end_idx {
+                    let node = prev_view.get_node(&elem);
+                    node.remove(ctx);
+                    preserved.insert(idx, (prev_view, elem));
+                } else {
+                    let node = prev_view.get_node(&elem);
+                    node.remove(ctx);
+                    prev_view.teardown(ctx, &mut elem);
+                }
+            }
+
+            // 2. Detach spacers before appending children in strict sequential order
+            element.top_spacer.remove(ctx);
+            element.bottom_spacer.remove(ctx);
+
+            // 3. Append in exact sequential order: top_spacer -> child[start..end] -> bottom_spacer
+            element.content_node.append(ctx, element.top_spacer);
+
+            for idx in start_idx..end_idx {
+                if let Some((prev_view, mut elem)) = preserved.remove(&idx) {
+                    let new_view = self.render_fn.call(idx, self.items.as_ref());
+                    new_view.rebuild(&prev_view, ctx, &mut elem);
+                    let node = new_view.get_node(&elem);
+                    element.content_node.append(ctx, node);
+                    element.visible_elements.push((idx, new_view, elem));
+                } else {
+                    let new_view = self.render_fn.call(idx, self.items.as_ref());
+                    let elem = new_view.build(ctx);
+                    let node = new_view.get_node(&elem);
+                    element.content_node.append(ctx, node);
+                    element.visible_elements.push((idx, new_view, elem));
+                }
+            }
+
+            element.content_node.append(ctx, element.bottom_spacer);
+        }
 
         // 4. Update spacer constraints
         let top_spacer_h = (start_idx as f32 * item_h).round() as u32;
@@ -757,6 +796,81 @@ mod tests {
         let cons_after = element.container_node.get_constraints(&ctx).unwrap();
         let resolved_after = cons_after.resolved_scroll_y(max_scroll_y);
         assert!((resolved_after - resolved).abs() < 1.0);
+
+        View::<()>::teardown(&widget, &mut ctx, &mut element);
+    }
+
+    #[test]
+    fn test_virtual_list_scroll_preserves_surviving_rows_without_rebuild() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut ctx = Context::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+
+        let widget = virtual_list_count(100, 40.0, move |idx| {
+            calls_cb.fetch_add(1, Ordering::Relaxed);
+            text::<String, ()>(format!("Row {idx}"))
+        })
+        .buffer(1);
+        let mut element = View::<()>::build(&widget, &mut ctx);
+        ctx.root_attach(element.container_node);
+        ctx.compute_layout(400.0, 200.0);
+        widget.sync_visible_range::<(), ()>(&mut ctx, &mut element, false);
+
+        let (start0, end0) = element.rendered_range;
+        let first_surviving_node = element
+            .visible_elements
+            .iter()
+            .find(|(idx, _, _)| *idx == start0 + 1)
+            .map(|(_, v, e)| View::<()>::get_node(v, e))
+            .unwrap();
+        let calls_before = calls.load(Ordering::Relaxed);
+
+        // Scroll down past the 1-row buffer (2 rows = 80px) so start_idx advances by 1
+        element
+            .container_node
+            .update_constraints(&mut ctx, |c| c.scroll.y = 80.0);
+        widget.sync_visible_range::<(), ()>(&mut ctx, &mut element, false);
+
+        let (start1, end1) = element.rendered_range;
+        assert_eq!(start1, start0 + 1);
+        assert!(end1 >= end0);
+
+        // Surviving row kept exact same NodeId and was NOT re-rendered via render_fn
+        let surviving_after = element
+            .visible_elements
+            .iter()
+            .find(|(idx, _, _)| *idx == start0 + 1)
+            .map(|(_, v, e)| View::<()>::get_node(v, e))
+            .unwrap();
+        assert_eq!(surviving_after, first_surviving_node);
+
+        let new_calls = calls.load(Ordering::Relaxed) - calls_before;
+        assert_eq!(new_calls, end1 - end0);
+
+        // Verify DOM child order: top_spacer -> visible_elements -> bottom_spacer
+        let children = element.content_node.children(&ctx);
+        assert_eq!(children.first().copied(), Some(element.top_spacer));
+        assert_eq!(children.last().copied(), Some(element.bottom_spacer));
+        assert_eq!(children.len(), element.visible_elements.len() + 2);
+        for (i, (_, v, e)) in element.visible_elements.iter().enumerate() {
+            assert_eq!(children[i + 1], View::<()>::get_node(v, e));
+        }
+
+        // Scroll back up by 1 row
+        element
+            .container_node
+            .update_constraints(&mut ctx, |c| c.scroll.y = 0.0);
+        widget.sync_visible_range::<(), ()>(&mut ctx, &mut element, false);
+        assert_eq!(element.rendered_range.0, start0);
+        let children_up = element.content_node.children(&ctx);
+        assert_eq!(children_up.first().copied(), Some(element.top_spacer));
+        assert_eq!(children_up.last().copied(), Some(element.bottom_spacer));
+        for (i, (_, v, e)) in element.visible_elements.iter().enumerate() {
+            assert_eq!(children_up[i + 1], View::<()>::get_node(v, e));
+        }
 
         View::<()>::teardown(&widget, &mut ctx, &mut element);
     }

@@ -399,6 +399,9 @@ fn command_screen_ink(
     images: &HashMap<Node, (crate::image::ImageData, crate::image::ObjectFit)>,
     svgs: &HashMap<Node, (crate::image::SvgData, crate::image::ObjectFit)>,
 ) -> Option<[f32; 4]> {
+    if super::is_node_invisible(context, cmd.node()) {
+        return None;
+    }
     let c = cmd.computed();
     let mut local = Rect {
         x: c.x,
@@ -476,6 +479,9 @@ fn scrollbar_snapshot(
     use crate::style::ScrollbarVisibility;
 
     let node = cmd.node();
+    if super::is_node_invisible(context, node) {
+        return None;
+    }
     let style = node.get_scrollbar_style(context).unwrap_or_default();
     if style.visibility == ScrollbarVisibility::Never {
         return None;
@@ -856,5 +862,74 @@ mod tests {
             }
             other => panic!("expected Partial scrollbar strip damage, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_zero_opacity_subtree_and_scrollbar_culled_from_damage() {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(10, 10, 10, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let hidden_scroll = ctx.create_node();
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(40, 40, 40, 255))
+            .opacity(0.0)
+            .overflow(crate::Overflow::Scroll)
+            .apply_to_node(&mut ctx, hidden_scroll);
+        hidden_scroll.set_scrollbar_style(
+            &mut ctx,
+            crate::ScrollbarStyle {
+                width: 6.0,
+                margin: 2.0,
+                visibility: crate::style::ScrollbarVisibility::Always,
+                ..Default::default()
+            },
+        );
+        root.append(&mut ctx, hidden_scroll);
+
+        let child = ctx.create_node();
+        Style::new()
+            .width(Size::px(100.0))
+            .height(Size::px(400.0))
+            .bg_color(Color::from_rgba8(200, 100, 100, 255))
+            .apply_to_node(&mut ctx, child);
+        hidden_scroll.append(&mut ctx, child);
+
+        macro_rules! rebuild {
+            () => {{
+                ctx.compute_layout(200.0, 200.0);
+                ctx.build_render_list(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 200.0,
+                });
+                ctx.render_list().collect::<Vec<_>>()
+            }};
+        }
+
+        let cmds = rebuild!();
+        let mut tracker = DamageTracker::default();
+        let empty = HashSet::new();
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::WarmScene
+        ));
+
+        hidden_scroll.update_constraints(&mut ctx, |c| c.scroll.y = 100.0);
+        let cmds = rebuild!();
+        let mut dirty = HashSet::new();
+        dirty.insert(child);
+        assert!(matches!(
+            tracker.compute_damage(&ctx, &cmds, &dirty, &[], 200, 200, 1.0, 1, false),
+            DamageDecision::Unchanged
+        ));
     }
 }

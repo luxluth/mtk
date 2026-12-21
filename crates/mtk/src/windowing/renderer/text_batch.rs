@@ -155,6 +155,27 @@ impl TextBatch {
         let start = text_instances.len() as u32;
         let node = cmd.node();
         let text = node.get_text(context)?;
+        let NodeRenderState {
+            alpha,
+            clip_text: text_effects,
+        } = node_render_state(context, node);
+        if alpha <= 0.0 {
+            return Some((
+                RenderTextData {
+                    glyphs: (start as usize)..(start as usize),
+                    glyph_bounds: None,
+                    selections: Vec::new(),
+                    strikethroughs: Vec::new(),
+                    underlines: Vec::new(),
+                    caret: None,
+                    style: TextStyle::default(),
+                    alpha: 0.0,
+                    had_clip_text: false,
+                    transform: cmd.transform(),
+                },
+                None,
+            ));
+        }
         let units = text_ctx.units;
 
         let computed = cmd.computed();
@@ -209,11 +230,6 @@ impl TextBatch {
 
         let text_x = computed.x + computed.padding.left + horizontal_offset - constraints.scroll.x;
         let text_y = computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
-
-        let NodeRenderState {
-            alpha,
-            clip_text: text_effects,
-        } = node_render_state(context, node);
 
         let world = cmd.transform().scaled_space(scale_factor);
         let moved_only = world.is_translation();

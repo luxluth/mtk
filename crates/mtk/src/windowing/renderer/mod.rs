@@ -35,13 +35,23 @@ pub struct CanvasGpuResource {
     pub revision: u64,
 }
 
-pub struct ImageGpuResource {
+pub struct ImageSharedTexture {
     pub texture: wgpu::Texture,
     pub _view: wgpu::TextureView,
     pub bind_group: wgpu::BindGroup,
-    pub image_id: u64,
     pub _width: u32,
     pub _height: u32,
+}
+
+impl Drop for ImageSharedTexture {
+    fn drop(&mut self) {
+        self.texture.destroy();
+    }
+}
+
+pub struct ImageGpuResource {
+    pub shared: Arc<ImageSharedTexture>,
+    pub image_id: u64,
 }
 
 pub struct SvgSharedTexture {
@@ -93,6 +103,7 @@ pub struct Renderer {
     pub quad_batch: QuadBatch,
     pub canvas_textures: HashMap<crate::Node, CanvasGpuResource>,
     pub image_textures: HashMap<crate::Node, ImageGpuResource>,
+    pub image_gpu_cache: HashMap<u64, Arc<ImageSharedTexture>>,
     pub svg_textures: HashMap<crate::Node, SvgGpuResource>,
     pub svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
     pub(crate) svg_pool: SvgRasterPool,
@@ -362,6 +373,7 @@ impl Renderer {
             quad_batch,
             canvas_textures: HashMap::new(),
             image_textures: HashMap::new(),
+            image_gpu_cache: HashMap::new(),
             timings: Default::default(),
             gpu_timer,
             svg_textures: HashMap::new(),
@@ -415,10 +427,15 @@ impl Renderer {
             return true;
         }
         let canvases = context.canvases.borrow();
-        if canvases.len() != self.canvas_textures.len()
-            || canvases
-                .iter()
-                .any(|(n, c)| c.dirty || !c.initialized || !self.canvas_textures.contains_key(n))
+        let visible_canvas_count = canvases
+            .keys()
+            .filter(|&&n| !is_node_invisible(context, n))
+            .count();
+        if visible_canvas_count != self.canvas_textures.len()
+            || canvases.iter().any(|(n, c)| {
+                !is_node_invisible(context, *n)
+                    && (c.dirty || !c.initialized || !self.canvas_textures.contains_key(n))
+            })
         {
             return true;
         }
@@ -1044,15 +1061,15 @@ impl Renderer {
     }
 
     fn update_image_textures(&mut self, context: &crate::Context) {
-        self.image_textures.retain(|node, res| {
-            let keep = context.images.borrow().contains_key(node);
-            if !keep {
-                res.texture.destroy();
-            }
-            keep
-        });
-
         self.upload_image_texture(context);
+        self.image_textures
+            .retain(|node, _| context.images.borrow().contains_key(node));
+        if self.no_cache {
+            self.image_gpu_cache.clear();
+        } else {
+            self.image_gpu_cache
+                .retain(|_, shared| Arc::strong_count(shared) > 1);
+        }
     }
 
     fn upload_image_texture(&mut self, context: &crate::Context) {
@@ -1064,6 +1081,19 @@ impl Renderer {
             };
 
             if needs_upload {
+                if !self.no_cache
+                    && let Some(shared) = self.image_gpu_cache.get(&image_data.id).cloned()
+                {
+                    self.image_textures.insert(
+                        *node,
+                        ImageGpuResource {
+                            shared,
+                            image_id: image_data.id,
+                        },
+                    );
+                    continue;
+                }
+
                 self.timings.images += 1;
                 let w = image_data.width.max(1);
                 let h = image_data.height.max(1);
@@ -1146,19 +1176,24 @@ impl Renderer {
                     ],
                 });
 
-                if let Some(old) = self.image_textures.insert(
+                let shared = Arc::new(ImageSharedTexture {
+                    texture,
+                    _view: view,
+                    bind_group,
+                    _width: w,
+                    _height: h,
+                });
+                if !self.no_cache {
+                    self.image_gpu_cache
+                        .insert(image_data.id, Arc::clone(&shared));
+                }
+                self.image_textures.insert(
                     *node,
                     ImageGpuResource {
-                        texture,
-                        _view: view,
-                        bind_group,
+                        shared,
                         image_id: image_data.id,
-                        _width: w,
-                        _height: h,
                     },
-                ) {
-                    old.texture.destroy();
-                }
+                );
             }
         }
     }
@@ -1439,6 +1474,22 @@ fn compute_scissor_rect(
         Some((x0, y0, cw, ch))
     } else {
         None
+    }
+}
+
+#[inline]
+pub(crate) fn is_node_invisible(context: &crate::Context, mut node: crate::Node) -> bool {
+    loop {
+        if let Some(eff) = context.effects.get(&node)
+            && eff.opacity <= 0.0
+        {
+            return true;
+        }
+        if let Some(parent) = node.parent(context) {
+            node = parent;
+        } else {
+            return false;
+        }
     }
 }
 
@@ -1814,6 +1865,10 @@ fn prepare_commands<'a, I>(
 
         if cmd.kind() == RenderCommandKind::DrawQuad {
             let node = cmd.node();
+            let effective_alpha = compute_effective_opacity(context, node);
+            if effective_alpha <= 0.0 {
+                continue;
+            }
             let computed = cmd.computed();
             // Borrowed: a copy is only needed when a morph hides the box.
             let stored = context.effects.get(&node);
@@ -1874,8 +1929,6 @@ fn prepare_commands<'a, I>(
                     }
                 }
             }
-
-            let effective_alpha = compute_effective_opacity(context, node);
 
             // Resolved against the box: a percentage of its shorter side.
             let r = effects
@@ -2231,6 +2284,9 @@ fn prepare_commands<'a, I>(
             };
 
             if let Some(range) = text_ranges.get(&cmd_index) {
+                if range.alpha <= 0.0 {
+                    continue;
+                }
                 let text_world = range.transform.scaled_space(scale_factor);
                 for s_rect in &range.selections {
                     let s_quad = QuadInstance::solid(
@@ -2374,6 +2430,10 @@ fn prepare_commands<'a, I>(
         } else if cmd.kind() == RenderCommandKind::ScrollbarV {
             let world = cmd.transform().scaled_space(scale_factor);
             let node = cmd.node();
+            let effective_alpha = compute_effective_opacity(context, node);
+            if effective_alpha <= 0.0 {
+                continue;
+            }
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
             if scrollbar_style.visibility == ScrollbarVisibility::Never {
                 continue;
@@ -2442,7 +2502,7 @@ fn prepare_commands<'a, I>(
                                 [0.0; 4],
                                 [0.0; 4],
                                 [0.0; 4],
-                                [0.0, 0.0, 0.0, 1.0],
+                                [0.0, 0.0, 0.0, effective_alpha],
                                 [0.0; 4],
                                 clip_rect,
                             );
@@ -2466,7 +2526,7 @@ fn prepare_commands<'a, I>(
                                 [0.0; 4],
                                 [0.0; 4],
                                 [0.0; 4],
-                                [0.0, 0.0, 0.0, 1.0],
+                                [0.0, 0.0, 0.0, effective_alpha],
                                 [0.0; 4],
                                 clip_rect,
                             );
@@ -2488,7 +2548,7 @@ fn prepare_commands<'a, I>(
                         [0.0; 4],
                         [0.0; 4],
                         [0.0; 4],
-                        [0.0, 0.0, 0.0, 1.0],
+                        [0.0, 0.0, 0.0, effective_alpha],
                         [0.0; 4],
                         clip_rect,
                     );
@@ -2502,6 +2562,10 @@ fn prepare_commands<'a, I>(
         } else if cmd.kind() == RenderCommandKind::ScrollbarH {
             let world = cmd.transform().scaled_space(scale_factor);
             let node = cmd.node();
+            let effective_alpha = compute_effective_opacity(context, node);
+            if effective_alpha <= 0.0 {
+                continue;
+            }
             let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
             if scrollbar_style.visibility == ScrollbarVisibility::Never {
                 continue;
@@ -2569,7 +2633,7 @@ fn prepare_commands<'a, I>(
                                 [0.0; 4],
                                 [0.0; 4],
                                 [0.0; 4],
-                                [0.0, 0.0, 0.0, 1.0],
+                                [0.0, 0.0, 0.0, effective_alpha],
                                 [0.0; 4],
                                 clip_rect,
                             );
@@ -2593,7 +2657,7 @@ fn prepare_commands<'a, I>(
                                 [0.0; 4],
                                 [0.0; 4],
                                 [0.0; 4],
-                                [0.0, 0.0, 0.0, 1.0],
+                                [0.0, 0.0, 0.0, effective_alpha],
                                 [0.0; 4],
                                 clip_rect,
                             );
@@ -2615,7 +2679,7 @@ fn prepare_commands<'a, I>(
                         [0.0; 4],
                         [0.0; 4],
                         [0.0; 4],
-                        [0.0, 0.0, 0.0, 1.0],
+                        [0.0, 0.0, 0.0, effective_alpha],
                         [0.0; 4],
                         clip_rect,
                     );
@@ -2673,6 +2737,9 @@ fn sync_canvas_textures(
     let scale_factor = context.scale_factor.max(0.1);
     let mut canvases = context.canvases.borrow_mut();
     for (node, canvas_data) in canvases.iter_mut() {
+        if is_node_invisible(context, *node) {
+            continue;
+        }
         let Some(computed) = node.get_computed(context) else {
             continue;
         };
@@ -4179,7 +4246,7 @@ fn execute_draw_batches_inner<'a>(
                         render_pass.set_pipeline(&pipelines.texture);
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
-                    render_pass.set_bind_group(0, &image_res.bind_group, &[]);
+                    render_pass.set_bind_group(0, &image_res.shared.bind_group, &[]);
                     render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
                     render_pass.draw(0..6, 0..1);
                 }
@@ -9006,5 +9073,176 @@ mod dirty_caching_tests {
             "scrollbar style change should use Partial damage, got {:.2}%",
             pipe_cached.last_damage_pct
         );
+    }
+
+    #[test]
+    fn test_zero_opacity_culls_hidden_draws_blur_canvas_text_and_scrollbars() {
+        use crate::image::{ObjectFit, SvgData};
+        use crate::ui::widgets::{PixelBuffer, PixelPainter, pixel_canvas};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Clone)]
+        struct CountingPainter(Arc<AtomicUsize>);
+        impl PixelPainter for CountingPainter {
+            fn paint(&mut self, buf: &mut PixelBuffer) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                buf.fill(0xff78_b414);
+                buf.request_frame();
+            }
+        }
+
+        let Some((dev_c, q_c)) = test_gpu() else {
+            return;
+        };
+        let Some((dev_u, q_u)) = test_gpu() else {
+            return;
+        };
+        let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, 400, 400, false);
+        let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, 400, 400, true);
+
+        let heart_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>"#;
+
+        let setup = |paints: Arc<AtomicUsize>| {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(400.0))
+                .height(Size::px(400.0))
+                .bg_color(Color::from_rgba8(245, 245, 248, 255))
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+
+            let visible_card = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(20.0).top(20.0))
+                .width(Size::px(120.0))
+                .height(Size::px(80.0))
+                .bg_color(Color::from_rgba8(30, 80, 160, 255))
+                .apply_to_node(&mut ctx, visible_card);
+            root.append(&mut ctx, visible_card);
+
+            let hidden_isle = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(160.0).top(20.0))
+                .width(Size::px(200.0))
+                .height(Size::px(260.0))
+                .bg_color(Color::from_rgba8(220, 40, 40, 255))
+                .overflow(crate::style::Overflow::Scroll)
+                .apply_to_node(&mut ctx, hidden_isle);
+            hidden_isle.set_scrollbar_style(
+                &mut ctx,
+                crate::ScrollbarStyle {
+                    width: 8.0,
+                    margin: 4.0,
+                    thumb_color: Color::from_rgba8(100, 100, 110, 255),
+                    track_color: Some(Color::from_rgba8(210, 210, 220, 255)),
+                    visibility: crate::style::ScrollbarVisibility::Always,
+                    ..Default::default()
+                },
+            );
+            root.append(&mut ctx, hidden_isle);
+
+            let blurred = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(10.0))
+                .width(Size::px(150.0))
+                .height(Size::px(40.0))
+                .bg_color(Color::from_rgba8(50, 50, 60, 255))
+                .blur(4.0)
+                .apply_to_node(&mut ctx, blurred);
+            hidden_isle.append(&mut ctx, blurred);
+
+            let hidden_text = ctx.create_node();
+            hidden_text.set_text(&mut ctx, "Hidden text");
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(60.0))
+                .width(Size::px(140.0))
+                .height(Size::px(24.0))
+                .apply_to_node(&mut ctx, hidden_text);
+            hidden_isle.append(&mut ctx, hidden_text);
+
+            let svg_node = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(95.0))
+                .width(Size::px(20.0))
+                .height(Size::px(20.0))
+                .apply_to_node(&mut ctx, svg_node);
+            ctx.svgs.borrow_mut().insert(
+                svg_node,
+                (
+                    SvgData::from_str_with_color(heart_svg, Color::black).unwrap(),
+                    ObjectFit::Contain,
+                ),
+            );
+            hidden_isle.append(&mut ctx, svg_node);
+
+            let canvas_view = pixel_canvas::<_, (), ()>(CountingPainter(paints)).style(
+                Style::new()
+                    .position(PositionStrategy::absolute().left(10.0).top(130.0))
+                    .width(Size::px(60.0))
+                    .height(Size::px(60.0)),
+            );
+            let canvas_el = canvas_view.build(&mut ctx);
+            let canvas_node = canvas_view.get_node(&canvas_el);
+            hidden_isle.append(&mut ctx, canvas_node);
+
+            let tall = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(200.0))
+                .width(Size::px(120.0))
+                .height(Size::px(300.0))
+                .bg_color(Color::from_rgba8(60, 140, 200, 255))
+                .apply_to_node(&mut ctx, tall);
+            hidden_isle.append(&mut ctx, tall);
+
+            (ctx, hidden_isle, hidden_text)
+        };
+
+        let paints_c = Arc::new(AtomicUsize::new(0));
+        let paints_u = Arc::new(AtomicUsize::new(0));
+        let (mut ctx_c, isle_c, text_c) = setup(Arc::clone(&paints_c));
+        let (mut ctx_u, isle_u, text_u) = setup(Arc::clone(&paints_u));
+
+        // 1. Visible (opacity 1.0)
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "opacity 1.0 mismatch");
+
+        // 2. Half opacity (scrollbar & children fade smoothly)
+        for (isle, ctx) in [(isle_c, &mut ctx_c), (isle_u, &mut ctx_u)] {
+            isle.update_effects(ctx, |e| e.opacity = 0.5);
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "opacity 0.5 mismatch");
+
+        // 3. Hidden (opacity 0.0)
+        for (isle, ctx) in [(isle_c, &mut ctx_c), (isle_u, &mut ctx_u)] {
+            isle.update_effects(ctx, |e| e.opacity = 0.0);
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "opacity 0.0 mismatch");
+
+        // Mutate hidden text and scroll while hidden -> 0 canvas paints, 0 text upload, 0% damage
+        let paints_before = paints_c.load(Ordering::Relaxed);
+        for (isle, txt, ctx) in [(isle_c, text_c, &mut ctx_c), (isle_u, text_u, &mut ctx_u)] {
+            txt.set_text(ctx, "Mutated hidden");
+            isle.update_constraints(ctx, |c| c.scroll.y = 80.0);
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "hidden mutation mismatch");
+        assert_eq!(paints_c.load(Ordering::Relaxed), paints_before);
+        assert_eq!(pipe_cached.text_batch.last_uploaded_bytes, 0);
+        assert_eq!(pipe_cached.last_damage_pct, 0.0);
+
+        // 4. Restore visibility (opacity 1.0) -> reappears cleanly pixel-for-pixel
+        for (isle, ctx) in [(isle_c, &mut ctx_c), (isle_u, &mut ctx_u)] {
+            isle.update_effects(ctx, |e| e.opacity = 1.0);
+        }
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "restored opacity 1.0 mismatch");
     }
 }

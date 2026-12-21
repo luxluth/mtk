@@ -172,7 +172,7 @@ pub(crate) fn plan(
                 found = *o;
                 break;
             }
-            if blur_of(context, n) > 0.0 {
+            if blur_of(context, n) > 0.0 && !super::is_node_invisible(context, n) {
                 found = Some(n);
                 break;
             }
@@ -787,6 +787,7 @@ impl ContentBlur {
                 scratch,
                 tmp,
                 group.tmp_size(),
+                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
                 BlurParams {
                     src_origin: [x as f32, y as f32],
                     src_scale: [k, 1.0],
@@ -802,6 +803,7 @@ impl ContentBlur {
                 tmp,
                 out,
                 group.out_size(),
+                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 BlurParams {
                     src_origin: [0.0, 0.0],
                     src_scale: [1.0, k],
@@ -813,14 +815,16 @@ impl ContentBlur {
                 },
             ),
         ];
-        for ((src, dst, (w, h), params), label) in passes.into_iter().zip(["blur x", "blur y"]) {
+        for ((src, dst, (w, h), load, params), label) in
+            passes.into_iter().zip(["blur x", "blur y"])
+        {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Content Blur Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &dst.view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,

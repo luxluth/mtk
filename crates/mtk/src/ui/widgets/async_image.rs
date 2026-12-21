@@ -69,14 +69,15 @@ impl<Msg> AsyncImage<Msg> {
         }
 
         let scale = ctx.scale_factor.max(1.0);
+        let bucket = |v: u32| v.next_power_of_two().clamp(64, 4096);
 
         // 1. Check computed layout bounds from layout pass
         if let Some(comp) = node.get_computed(ctx)
             && comp.w > 0.0
             && comp.h > 0.0
         {
-            let tw = (comp.w * scale).ceil().max(1.0) as u32;
-            let th = (comp.h * scale).ceil().max(1.0) as u32;
+            let tw = bucket((comp.w * scale).ceil().max(1.0) as u32);
+            let th = bucket((comp.h * scale).ceil().max(1.0) as u32);
             return Some((tw, th));
         }
 
@@ -86,7 +87,7 @@ impl<Msg> AsyncImage<Msg> {
                 size.length()
                     .and_then(crate::style::Length::as_px)
                     .filter(|v| *v > 0.0)
-                    .map(|v| (v * scale).ceil().max(1.0) as u32)
+                    .map(|v| bucket((v * scale).ceil().max(1.0) as u32))
             };
             let (w, h) = (px(&cons.width), px(&cons.height));
             match (w, h) {
@@ -378,5 +379,29 @@ mod tests {
         // Teardown should cancel pending load
         View::<()>::teardown(&widget, &mut ctx, &mut element);
         assert!(!ImageCache::global().is_loading_path(&path));
+    }
+
+    #[test]
+    fn test_async_image_auto_dim_is_bucketed() {
+        let mut ctx = Context::new();
+        let node = ctx.create_node();
+        node.update_constraints(&mut ctx, |c| {
+            c.width = crate::Size::px(180.0);
+            c.height = crate::Size::px(180.0);
+        });
+        let auto_widget: AsyncImage<()> = async_image("/virtual/bucketed.png");
+        assert_eq!(auto_widget.resolve_target_dim(&ctx, node), Some((256, 256)));
+
+        node.update_constraints(&mut ctx, |c| {
+            c.width = crate::Size::px(240.0);
+            c.height = crate::Size::px(240.0);
+        });
+        assert_eq!(auto_widget.resolve_target_dim(&ctx, node), Some((256, 256)));
+
+        let explicit_widget: AsyncImage<()> = async_image("/virtual/explicit.png").size(180, 180);
+        assert_eq!(
+            explicit_widget.resolve_target_dim(&ctx, node),
+            Some((180, 180))
+        );
     }
 }
