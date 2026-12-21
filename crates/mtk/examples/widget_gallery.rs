@@ -21,7 +21,8 @@ use mtk::ui::widgets::{
 use mtk::ui::{BoxedView, BoxedViewExt, View, ViewLayerExt, ViewStyleExt};
 use mtk::windowing::{Window, WindowAttributes, WindowDimension};
 use mtk::{
-    BoxShadow, Color, Lens, LinearGradient, TooltipAnimation, TooltipPlacement, clr, rgb, rgba,
+    BoxShadow, Color, Lens, LinearGradient, OsDraggableExt, TooltipAnimation, TooltipPlacement,
+    clr, csd_frame, rgb, rgba,
 };
 
 // ==========================================
@@ -597,18 +598,21 @@ fn app(state: &GalleryState) -> impl View<GalleryState, Message = GalleryMsg> + 
     ))
     .style(Style::new().width(Size::Fill).height(Size::Fill));
 
-    row((sidebar(t, state.page), main))
-        .style(
-            Style::new()
-                .width(Size::percent(1.0))
-                .height(Size::percent(1.0))
-                .bg_color(t.app_bg)
-                .transition_all(200.0, Curve::ease_out()),
-        )
-        .sheet(state.player_open, player_sheet(t))
-        .on_dismiss(|| GalleryMsg::OpenPlayer(false))
-        .modal(state.modal_open, modal_dialog(t))
-        .on_close(|| GalleryMsg::OpenModal(false))
+    csd_frame(
+        row((sidebar(t, state.page).os_draggable(), main))
+            .style(
+                Style::new()
+                    .width(Size::percent(1.0))
+                    .height(Size::percent(1.0))
+                    .bg_color(t.app_bg)
+                    .transition_all(200.0, Curve::ease_out()),
+            )
+            .sheet(state.player_open, player_sheet(t))
+            .on_dismiss(|| GalleryMsg::OpenPlayer(false))
+            .modal(state.modal_open, modal_dialog(t))
+            .on_close(|| GalleryMsg::OpenModal(false)),
+    )
+    .resizable(true)
 }
 
 // ==========================================
@@ -1514,6 +1518,7 @@ fn main() {
             .with_size(WindowDimension {
                 width: 1180,
                 height: 820,
-            }),
+            })
+            .with_csd(true),
     );
 }
