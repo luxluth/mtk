@@ -26,6 +26,13 @@ where
     V: View<S>,
     V::Message: 'static + Send,
 {
+    /// Has the whole tree laid out again.
+    fn mark_root_dirty(&mut self) {
+        self.view
+            .get_node(&self.element)
+            .set_dirty(&mut self.context);
+    }
+
     fn process_clipboard_requests(&mut self, event_loop: &dyn ActiveEventLoop) {
         let (pending_set, fetch_requested) = if let Ok(mut state) = self.context.clipboard.lock() {
             (
@@ -184,17 +191,7 @@ where
             }
         }
 
-        if let (Some(view), Some(element), Some(app_view_fn)) = (
-            self.view.as_deref(),
-            self.element.as_deref_mut(),
-            &mut self.app_view_fn,
-        ) {
-            let new_view = app_view_fn(&self.state);
-            crate::ui::rebuild_root(&new_view, view, &mut self.context, element);
-            if let Some(v) = &mut self.view {
-                **v = new_view;
-            }
-        }
+        self.rebuild_from_root();
 
         if let Some(theme) = self.context.theme {
             self.dispatch_and_rebuild(Event::ThemeChanged(theme));
@@ -334,35 +331,21 @@ where
                             right: (size.width as i32 - content.right).max(0) as f32 / s,
                         };
                     }
-                    if let (Some(view), Some(element)) =
-                        (self.view.as_deref(), self.element.as_deref())
-                    {
-                        let root = view.get_node(element);
-                        root.set_dirty(&mut self.context);
-                    }
+                    self.mark_root_dirty();
                     window.request_redraw();
                 }
             }
             WindowEvent::Occluded(occluded) => {
                 if !occluded {
                     self.force_redraw = true;
-                    if let (Some(view), Some(element)) =
-                        (self.view.as_deref(), self.element.as_deref())
-                    {
-                        let root = view.get_node(element);
-                        root.set_dirty(&mut self.context);
-                    }
+                    self.mark_root_dirty();
                     window.request_redraw();
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
                 self.force_redraw = true;
                 self.context.theme = Some(theme);
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
-                {
-                    let root = view.get_node(element);
-                    root.set_dirty(&mut self.context);
-                }
+                self.mark_root_dirty();
                 let mtk_event = Event::ThemeChanged(theme);
                 self.dispatch_and_rebuild(mtk_event);
                 window.request_redraw();
@@ -370,11 +353,7 @@ where
             WindowEvent::Tiled(edges) => {
                 self.force_redraw = true;
                 self.context.window_tiled_edges = edges;
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
-                {
-                    let root = view.get_node(element);
-                    root.set_dirty(&mut self.context);
-                }
+                self.mark_root_dirty();
                 let mtk_event = Event::WindowTiled(edges);
                 self.dispatch_and_rebuild(mtk_event);
                 window.request_redraw();
@@ -411,17 +390,7 @@ where
                     adapter.set_window_bounds(outer, outer);
                 }
 
-                if let (Some(view), Some(element), Some(app_view_fn)) = (
-                    self.view.as_deref(),
-                    self.element.as_deref_mut(),
-                    &mut self.app_view_fn,
-                ) {
-                    let new_view = app_view_fn(&self.state);
-                    crate::ui::rebuild_root(&new_view, view, &mut self.context, element);
-                    if let Some(v) = &mut self.view {
-                        **v = new_view;
-                    }
-                }
+                self.rebuild_from_root();
 
                 let logical_w = (size.width as f32 / scale_factor).round() as u32;
                 let logical_h = (size.height as f32 / scale_factor).round() as u32;
@@ -451,11 +420,7 @@ where
                     };
                 }
 
-                if let (Some(view), Some(element)) = (self.view.as_deref(), self.element.as_deref())
-                {
-                    let root = view.get_node(element);
-                    root.set_dirty(&mut self.context);
-                }
+                self.mark_root_dirty();
                 window.request_redraw();
             }
             WindowEvent::PointerMoved {
@@ -702,22 +667,7 @@ where
                         };
                         if self.context.safe_area != new_safe_area {
                             self.context.safe_area = new_safe_area;
-                            if let (Some(view), Some(element), Some(app_view_fn)) = (
-                                self.view.as_deref(),
-                                self.element.as_deref_mut(),
-                                &mut self.app_view_fn,
-                            ) {
-                                let new_view = app_view_fn(&self.state);
-                                crate::ui::rebuild_root(
-                                    &new_view,
-                                    view,
-                                    &mut self.context,
-                                    element,
-                                );
-                                if let Some(v) = &mut self.view {
-                                    **v = new_view;
-                                }
-                            }
+                            self.rebuild_from_root();
                         }
                     }
                 }
@@ -726,33 +676,29 @@ where
                 self.context.compute_layout(logical_w, logical_h);
                 let layout_time = t_layout.elapsed();
 
-                let mut post_layout_time = std::time::Duration::ZERO;
                 // Post-layout hook: notify views of their resolved geometry (adaptive, on_resize, etc.).
                 // A second stabilization pass runs if any adaptive view mutated the layout tree.
-                if let (Some(view), Some(element)) =
-                    (self.view.as_deref(), self.element.as_deref_mut())
-                {
-                    let root_comp = self
-                        .context
-                        .layout
-                        .root
-                        .and_then(|r| self.context.layout.get_computed(r))
-                        .copied()
-                        .unwrap_or_default();
+                let root_comp = self
+                    .context
+                    .layout
+                    .root
+                    .and_then(|r| self.context.layout.get_computed(r))
+                    .copied()
+                    .unwrap_or_default();
 
-                    let t_post = Instant::now();
-                    let mut iterations = 0;
-                    while iterations < 3 {
-                        view.on_layout(element, root_comp, &mut self.context);
-                        if self.context.has_dirties() {
-                            self.context.compute_layout(logical_w, logical_h);
-                            iterations += 1;
-                        } else {
-                            break;
-                        }
+                let t_post = Instant::now();
+                let mut iterations = 0;
+                while iterations < 3 {
+                    self.view
+                        .on_layout(&mut self.element, root_comp, &mut self.context);
+                    if self.context.has_dirties() {
+                        self.context.compute_layout(logical_w, logical_h);
+                        iterations += 1;
+                    } else {
+                        break;
                     }
-                    post_layout_time = t_post.elapsed();
                 }
+                let post_layout_time = t_post.elapsed();
 
                 if let Some(tx) = &self.debug_tx {
                     let snapshot =

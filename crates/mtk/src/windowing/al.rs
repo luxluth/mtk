@@ -80,15 +80,15 @@ where
     context: Context,
     state: S,
 
-    app_view_fn: Option<Box<dyn FnMut(&S) -> V>>,
-    update_fn: Option<Box<dyn FnMut(&mut S, V::Message) -> Command<V::Message>>>,
+    app_view_fn: Box<dyn FnMut(&S) -> V>,
+    update_fn: Box<dyn FnMut(&mut S, V::Message) -> Command<V::Message>>,
 
     // Boxed: a view's type, and its element's, are as large as the whole
     // tree. Inline, they make the window as large, and a debug build copies
     // it on every move (`present`, `run_app`) until the main thread's stack
     // overflows.
-    view: Option<Box<V>>,
-    element: Option<Box<V::Element>>,
+    view: Box<V>,
+    element: Box<V::Element>,
     attr: WindowAttributes,
     cursor_pos: (f32, f32),
     last_frame_time: Instant,
@@ -190,11 +190,11 @@ where
             window: None,
             context: ctx,
             state,
-            app_view_fn: Some(Box::new(view_fn)),
-            update_fn: Some(Box::new(move |s, msg| update_fn(s, msg).into_command())),
-            view: Some(Box::new(view)),
+            app_view_fn: Box::new(view_fn),
+            update_fn: Box::new(move |s, msg| update_fn(s, msg).into_command()),
+            view: Box::new(view),
             attr: WindowAttributes::default(),
-            element: Some(Box::new(element)),
+            element: Box::new(element),
             cursor_pos: (0.0, 0.0),
             last_frame_time: Instant::now(),
             force_redraw: true,
@@ -230,29 +230,17 @@ where
 
     /// Executes a [`Command`] synchronously and/or asynchronously against this window.
     pub fn execute_command(&mut self, cmd: Command<V::Message>) {
-        Self::execute_command_inner(&mut self.context, &self.msg_tx, &self.event_proxy, cmd);
-    }
-
-    fn execute_command_inner(
-        context: &mut Context,
-        msg_tx: &Sender<V::Message>,
-        event_proxy: &Arc<Mutex<Option<EventLoopProxy>>>,
-        cmd: Command<V::Message>,
-    ) {
         if cmd.is_empty() {
             return;
         }
         let (sync_actions, async_actions) = cmd.into_actions();
         for action in sync_actions {
-            if let Some(msg) = action(context) {
-                let _ = msg_tx.send(msg);
+            if let Some(msg) = action(&mut self.context) {
+                let _ = self.msg_tx.send(msg);
             }
         }
         if !async_actions.is_empty() {
-            let handle = WindowHandle {
-                tx: msg_tx.clone(),
-                proxy: event_proxy.clone(),
-            };
+            let handle = self.handle();
             for action in async_actions {
                 action(handle.clone());
             }

@@ -792,16 +792,16 @@ fn test_adaptive_metric_cards_layout() {
         .and_then(|r| window.context.layout.get_computed(r))
         .copied()
         .unwrap_or_default();
-    if let (Some(view), Some(element)) = (&window.view, &mut window.element) {
-        let mut iterations = 0;
-        while iterations < 3 {
-            view.on_layout(element, root_comp, &mut window.context);
-            if window.context.has_dirties() {
-                window.context.compute_layout(720.0, 450.0);
-                iterations += 1;
-            } else {
-                break;
-            }
+    let mut iterations = 0;
+    while iterations < 3 {
+        window
+            .view
+            .on_layout(&mut window.element, root_comp, &mut window.context);
+        if window.context.has_dirties() {
+            window.context.compute_layout(720.0, 450.0);
+            iterations += 1;
+        } else {
+            break;
         }
     }
 
@@ -893,9 +893,9 @@ fn test_window_tick_applies_all_sequence_on_resize_messages_in_one_frame() {
         .and_then(|r| window.context.layout.get_computed(r))
         .copied()
         .unwrap_or_default();
-    if let (Some(view), Some(element)) = (&window.view, &mut window.element) {
-        view.on_layout(element, root_comp, &mut window.context);
-    }
+    window
+        .view
+        .on_layout(&mut window.element, root_comp, &mut window.context);
 
     window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
 
@@ -946,12 +946,7 @@ fn test_window_recompose_only_skips_root_view_rebuild_and_recomposes_dirty_scope
     assert_eq!(root_builds.load(Ordering::Relaxed), 1);
     assert_eq!(scope_builds.load(Ordering::Relaxed), 1);
 
-    let node = window
-        .view
-        .as_ref()
-        .zip(window.element.as_ref())
-        .map(|(v, e)| v.get_node(e))
-        .unwrap();
+    let node = window.view.get_node(&window.element);
     window.dispatch_and_rebuild(Event::MouseInput {
         button: winit::event::MouseButton::Left,
         pressed: true,
@@ -1008,12 +1003,7 @@ fn test_window_direct_signal_mutation_in_event_recomposes_without_root_rebuild()
         },
     );
 
-    let node = window
-        .view
-        .as_ref()
-        .zip(window.element.as_ref())
-        .map(|(v, e)| v.get_node(e))
-        .unwrap();
+    let node = window.view.get_node(&window.element);
     window.dispatch_and_rebuild(Event::MouseInput {
         button: winit::event::MouseButton::Left,
         pressed: true,
