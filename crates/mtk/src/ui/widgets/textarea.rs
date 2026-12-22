@@ -93,7 +93,11 @@ impl TextArea {
         let is_focused = Some(element.node) == ctx.focused_node();
 
         let render_info = TextRenderInfo {
-            style: text_style,
+            // A text area scrolls to its caret: it is never shortened.
+            style: TextStyle {
+                ellipsis: None,
+                ..text_style
+            },
             cursor: if is_focused {
                 Some(element.editor.display_cursor())
             } else {

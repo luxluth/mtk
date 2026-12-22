@@ -1,5 +1,7 @@
-use crate::TextStyle;
+mod elide;
+
 use crate::colors::Color;
+use crate::style::{Ellipsis, TextStyle};
 use parley::style::{FontStyle, LineHeight, StyleProperty};
 use parley::{
     AlignmentOptions, BreakReason, Cluster, ClusterSide, Cursor, FontContext, LayoutContext,
@@ -275,6 +277,7 @@ pub struct TextLayoutCacheKey {
     pub font_style: u8,
     pub color_u32: u32,
     pub wrap: bool,
+    pub ellipsis: Option<Ellipsis>,
     pub strikethrough: bool,
     pub underline: bool,
     pub selection: Option<(usize, usize)>,
@@ -292,6 +295,7 @@ pub struct TextLayoutLookupKey<'a> {
     pub font_style: u8,
     pub color_u32: u32,
     pub wrap: bool,
+    pub ellipsis: Option<Ellipsis>,
     pub strikethrough: bool,
     pub underline: bool,
     pub selection: Option<(usize, usize)>,
@@ -309,6 +313,7 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
         self.font_style.hash(state);
         self.color_u32.hash(state);
         self.wrap.hash(state);
+        self.ellipsis.hash(state);
         self.strikethrough.hash(state);
         self.underline.hash(state);
         self.selection.hash(state);
@@ -327,6 +332,7 @@ impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
             && self.font_style == key.font_style
             && self.color_u32 == key.color_u32
             && self.wrap == key.wrap
+            && self.ellipsis == key.ellipsis
             && self.strikethrough == key.strikethrough
             && self.underline == key.underline
             && self.selection == key.selection
@@ -346,6 +352,7 @@ impl<'a> TextLayoutLookupKey<'a> {
             font_style: self.font_style,
             color_u32: self.color_u32,
             wrap: self.wrap,
+            ellipsis: self.ellipsis,
             strikethrough: self.strikethrough,
             underline: self.underline,
             selection: self.selection,
@@ -360,6 +367,33 @@ pub struct TextLayoutCacheEntry {
     pub layout: parley::Layout<Color>,
     pub actual_text_width: f32,
     pub actual_text_height: f32,
+    /// What was left out to make the text fit, when something was.
+    elision: Option<elide::Elision>,
+}
+
+impl TextLayoutCacheEntry {
+    /// Where `layout` shows `range` of the text. They differ once the text is
+    /// shortened with an [`Ellipsis`]: its mark shows all that it hides.
+    pub fn shown_range(&self, range: Range<usize>) -> Range<usize> {
+        match &self.elision {
+            Some(elision) => elision.shown(range),
+            None => range,
+        }
+    }
+
+    /// The byte of the text that `layout` shows at `byte`: the reverse of
+    /// [`shown_range`](Self::shown_range).
+    pub fn full_index(&self, byte: usize) -> usize {
+        match &self.elision {
+            Some(elision) => elision.full(byte),
+            None => byte,
+        }
+    }
+
+    /// Whether the text was too wide, and is shortened.
+    pub fn is_elided(&self) -> bool {
+        self.elision.is_some()
+    }
 }
 
 /// Holds the shared text rendering state.
@@ -417,6 +451,9 @@ impl TextContext {
         Ok(())
     }
 
+    /// The layout of `text` for a box `avail_w` wide, made once and kept.
+    /// Text that wraps breaks its lines at that width, and text with an
+    /// [`Ellipsis`] is shortened to it.
     pub fn get_or_create_layout(
         &mut self,
         text: &str,
@@ -432,7 +469,31 @@ impl TextContext {
             FontStyle::Oblique(_) => 2,
         };
 
-        let inner_w_bits = if text_style.wrap && avail_w.is_finite() && avail_w > 0.0 {
+        let wraps = text_style.wrap && avail_w.is_finite() && avail_w > 0.0;
+        let room = avail_w;
+        // Whole pixels, for a box that changes size smoothly not to lay the
+        // text out again at each step.
+        let avail_w = if wraps { avail_w } else { avail_w.floor() };
+        let ellipsis = text_style
+            .ellipsis
+            .filter(|_| !text_style.wrap && avail_w.is_finite());
+        let mut natural = None;
+        if ellipsis.is_some() {
+            let full = self.get_or_create_layout(
+                text,
+                text_style,
+                f32::INFINITY,
+                selection,
+                preedit_range,
+                spans,
+            );
+            if full.actual_text_width <= room + elide::TOLERANCE {
+                return full;
+            }
+            natural = Some(full);
+        }
+
+        let inner_w_bits = if wraps || ellipsis.is_some() {
             avail_w.to_bits()
         } else {
             u32::MAX
@@ -449,6 +510,7 @@ impl TextContext {
             font_style: font_style_u8,
             color_u32: text_style.color.as_u32(),
             wrap: text_style.wrap,
+            ellipsis,
             strikethrough: text_style.strikethrough,
             underline: text_style.underline,
             selection,
@@ -472,6 +534,55 @@ impl TextContext {
             return cloned_entry;
         }
 
+        let entry = Arc::new(match (ellipsis, natural) {
+            (Some(at), Some(natural)) => self.elide(
+                &natural.layout,
+                text,
+                text_style,
+                at,
+                avail_w,
+                selection,
+                preedit_range,
+                spans,
+            ),
+            _ => {
+                let max_advance = wraps.then_some(avail_w + 0.5);
+                let layout = self.shape(
+                    text,
+                    text_style,
+                    max_advance,
+                    selection,
+                    preedit_range,
+                    spans,
+                );
+                TextLayoutCacheEntry {
+                    actual_text_width: layout.width(),
+                    actual_text_height: layout.height(),
+                    layout,
+                    elision: None,
+                }
+            }
+        });
+
+        if self.current_cache.len() >= self.generation_capacity {
+            self.previous_cache = std::mem::take(&mut self.current_cache);
+        }
+
+        self.current_cache
+            .insert(lookup_key.to_cache_key(), Arc::clone(&entry));
+        entry
+    }
+
+    /// Shapes `text` and breaks it into lines at most `max_advance` wide.
+    fn shape(
+        &mut self,
+        text: &str,
+        text_style: &TextStyle,
+        max_advance: Option<f32>,
+        selection: Option<(usize, usize)>,
+        preedit_range: Option<(usize, usize)>,
+        spans: &[TextSpan<()>],
+    ) -> parley::Layout<Color> {
         let display_scale = 1.0;
         let quantize = true;
 
@@ -538,28 +649,8 @@ impl TextContext {
 
         let mut layout = builder.build(text);
 
-        let max_advance = if text_style.wrap && avail_w.is_finite() && avail_w > 0.0 {
-            Some(avail_w + 0.5)
-        } else {
-            None
-        };
         layout.break_all_lines(max_advance);
-        let actual_text_width = layout.width();
-        let actual_text_height = layout.height();
-
-        let entry = Arc::new(TextLayoutCacheEntry {
-            layout,
-            actual_text_width,
-            actual_text_height,
-        });
-
-        if self.current_cache.len() >= self.generation_capacity {
-            self.previous_cache = std::mem::take(&mut self.current_cache);
-        }
-
-        self.current_cache
-            .insert(lookup_key.to_cache_key(), Arc::clone(&entry));
-        entry
+        layout
     }
 }
 
@@ -580,10 +671,18 @@ pub fn measure_text(
     spans: &[TextSpan<()>],
 ) -> TextComputedOutput {
     let mut ctx_guard = shared_ctx.lock().unwrap();
-    let entry = ctx_guard.get_or_create_layout(text, text_style, avail_w, None, None, spans);
+    // Text that can be shortened asks for its full width, up to what there is:
+    // the width of the shortened text would make its box smaller still.
+    let elides = text_style.ellipsis.is_some() && !text_style.wrap && avail_w > 0.0;
+    let (layout_w, max_w) = if elides {
+        (f32::INFINITY, avail_w)
+    } else {
+        (avail_w, f32::INFINITY)
+    };
+    let entry = ctx_guard.get_or_create_layout(text, text_style, layout_w, None, None, spans);
 
     TextComputedOutput {
-        computed_width: entry.actual_text_width.ceil(),
+        computed_width: entry.actual_text_width.ceil().min(max_w),
         computed_height: entry.actual_text_height.ceil(),
         baseline_offset: entry
             .layout
@@ -647,7 +746,7 @@ pub fn hit_test_text(
     let rel_x = x - horizontal_offset;
     let rel_y = y - vertical_offset;
 
-    if let Some((cluster, side)) = Cluster::from_point(layout, rel_x, rel_y) {
+    let shown = if let Some((cluster, side)) = Cluster::from_point(layout, rel_x, rel_y) {
         let is_leading = side == ClusterSide::Left;
         if cluster.is_rtl() {
             if is_leading {
@@ -665,7 +764,8 @@ pub fn hit_test_text(
     } else {
         let cursor = Cursor::from_point(layout, rel_x, rel_y);
         cursor.index()
-    }
+    };
+    entry.full_index(shown)
 }
 
 /// Returns the bounding rectangles (in local text coordinates `[x, y, w, h]`) of a byte range in the text.
@@ -723,6 +823,7 @@ pub fn get_range_geometry(
     if start >= end {
         return Vec::new();
     }
+    let std::ops::Range { start, end } = entry.shown_range(start..end);
 
     use parley::Selection;
     let start_cursor = Cursor::from_byte_index(layout, start, parley::layout::Affinity::Downstream);

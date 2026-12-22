@@ -220,6 +220,7 @@ pub(super) fn group_local_signature(
         std::mem::discriminant(&ts.vertical_alignment).hash(h);
         ts.wrap.hash(h);
         std::mem::discriminant(&ts.overflow_wrap).hash(h);
+        ts.ellipsis.hash(h);
         hash_color(h, ts.selection_color);
         hash_color(h, ts.selection_bg);
         match ts.caret_color {

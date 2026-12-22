@@ -212,6 +212,13 @@ impl TextBatch {
             spans,
         );
         let layout = &layout_entry.layout;
+        let shown = |(start, end)| {
+            let range = layout_entry.shown_range(start..end);
+            (range.start, range.end)
+        };
+        let cursor = cursor.map(|c| shown((c, c)).0);
+        let selection = selection.map(shown);
+        let preedit_range = preedit_range.map(shown);
         let actual_text_width = layout_entry.actual_text_width;
         let actual_text_height = layout_entry.actual_text_height;
 

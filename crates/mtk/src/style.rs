@@ -39,6 +39,21 @@ pub enum VerticalAlignment {
     Bottom,
 }
 
+/// Where a line that is too wide for its box is shortened: what does not fit is
+/// left out, and an ellipsis (`…`) takes its place.
+///
+/// Set it with [`Style::ellipsis`] or [`TextStyle::ellipsis`]. Without one,
+/// text runs past its box, or is cut there by `overflow(Overflow::Hidden)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Ellipsis {
+    /// `…Music/2026/song.mp3`: keeps the end, such as a folder's.
+    Start,
+    /// `/home/lux…/song.mp3`: keeps both ends, for paths and file names.
+    Middle,
+    /// `When the rain st…`: keeps the beginning, for titles and names.
+    End,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextStyle {
     /// The font size: any length, resolved when the text is shaped (see
@@ -54,6 +69,9 @@ pub struct TextStyle {
     pub vertical_alignment: VerticalAlignment,
     pub wrap: bool,
     pub overflow_wrap: OverflowWrap,
+    /// How a line too wide for its box is shortened; see
+    /// [`TextStyle::ellipsis`].
+    pub ellipsis: Option<Ellipsis>,
     pub selection_color: Color,
     pub selection_bg: Color,
     /// The caret's color. `None` (the default) draws it in the text's
@@ -76,6 +94,7 @@ impl TextStyle {
             || self.vertical_alignment != other.vertical_alignment
             || self.wrap != other.wrap
             || self.overflow_wrap != other.overflow_wrap
+            || self.ellipsis != other.ellipsis
     }
 }
 
@@ -92,6 +111,7 @@ impl Default for TextStyle {
             vertical_alignment: VerticalAlignment::Top,
             wrap: false,
             overflow_wrap: OverflowWrap::default(),
+            ellipsis: None,
             selection_color: clr!(white),
             selection_bg: clr!(ll_blue),
             caret_color: None,
@@ -279,6 +299,17 @@ impl TextStyle {
         self
     }
 
+    /// Shortens each line that is too wide for its box with an ellipsis.
+    ///
+    /// Only what is drawn is shorter: the text itself stays whole for screen
+    /// readers and for the spans of rich text. Text that wraps is never too
+    /// wide, so this does nothing with [`wrap(true)`](Self::wrap), nor in text
+    /// inputs, which scroll.
+    pub fn ellipsis(mut self, at: Ellipsis) -> Self {
+        self.ellipsis = Some(at);
+        self
+    }
+
     pub fn selection_color(mut self, color: Color) -> Self {
         self.selection_color = color;
         self
@@ -338,6 +369,9 @@ impl TextStyle {
         }
         if other.wrap {
             self.wrap = other.wrap;
+        }
+        if other.ellipsis.is_some() {
+            self.ellipsis = other.ellipsis;
         }
         if other.strikethrough {
             self.strikethrough = other.strikethrough;
@@ -508,6 +542,7 @@ impl StyleFlags {
     pub const OVERFLOW_CLIP_MARGIN: Self = Self(1 << 58);
     /// The content blur ([`Style::blur`]).
     pub const BLUR: Self = Self(1 << 59);
+    pub const ELLIPSIS: Self = Self(1 << 60);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -822,6 +857,9 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::WRAP) {
                 self.base_text_style.wrap = other.base_text_style.wrap;
+            }
+            if other.flags.contains(StyleFlags::ELLIPSIS) {
+                self.base_text_style.ellipsis = other.base_text_style.ellipsis;
             }
             if other.flags.contains(StyleFlags::LINE_HEIGHT) {
                 self.base_text_style.line_height = other.base_text_style.line_height;
@@ -1522,11 +1560,13 @@ impl Style {
 
     pub fn set_text_style(mut self, t: TextStyle) -> Self {
         self.base_text_style = t;
+        self.shrink_for_ellipsis();
         self
     }
 
     pub fn update_text_style(mut self, f: impl FnOnce(&mut TextStyle)) -> Self {
         f(&mut self.base_text_style);
+        self.shrink_for_ellipsis();
         self
     }
 
@@ -1555,6 +1595,31 @@ impl Style {
         self.base_text_style.wrap = wrap;
         self.flags.insert(StyleFlags::WRAP);
         self
+    }
+
+    /// Shortens each line that is too wide for its box with an ellipsis:
+    /// `text(title).style(Style::new().ellipsis(Ellipsis::End))`. See
+    /// [`TextStyle::ellipsis`] for the details.
+    ///
+    /// Such a text also gives way when its row lacks room, as if with
+    /// `flex_shrink(1.0)`, unless [`flex_shrink`](Self::flex_shrink) says
+    /// otherwise.
+    ///
+    /// Rich text has its own text style: give it a [`TextStyle`] with an
+    /// ellipsis, and `flex_shrink(1.0)` for it to give way in a row.
+    pub fn ellipsis(mut self, at: Ellipsis) -> Self {
+        self.base_text_style.ellipsis = Some(at);
+        self.flags.insert(StyleFlags::ELLIPSIS);
+        self.shrink_for_ellipsis();
+        self
+    }
+
+    /// Lets a text with an ellipsis shrink, unless told whether it should.
+    fn shrink_for_ellipsis(&mut self) {
+        if self.base_text_style.ellipsis.is_some() && !self.flags.contains(StyleFlags::FLEX_SHRINK)
+        {
+            self.base_constraints.flex_shrink = 1.0;
+        }
     }
 
     /// Disables text wrapping, forcing text to render on a single line.

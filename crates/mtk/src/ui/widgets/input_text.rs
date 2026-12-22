@@ -138,7 +138,11 @@ impl InputText {
         };
 
         let render_info = TextRenderInfo {
-            style: final_text_style,
+            // An input scrolls to its caret: it is never shortened.
+            style: TextStyle {
+                ellipsis: None,
+                ..final_text_style
+            },
             cursor: if is_focused && !show_placeholder {
                 Some(element.editor.display_cursor())
             } else if is_focused && show_placeholder {
