@@ -8,9 +8,13 @@ use super::retained::prepare_items_retained;
 use super::text_batch::RenderTextData;
 use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
-use crate::effects::Filter;
-use crate::render::RenderCommandKind;
-use crate::style::ScrollbarVisibility;
+use crate::colors::{Background, ColorStop};
+use crate::effects::{BackgroundClip, BoxShadow, Effects, Filter};
+use crate::render::{RenderCommand, RenderCommandKind};
+use crate::style::{Computed, Rect, ScrollbarVisibility};
+use bytemuck::Zeroable;
+use mtk_layout::Affine;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use winit::dpi::PhysicalSize;
 
@@ -105,891 +109,612 @@ pub(super) fn prepare_commands<'a, I>(
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) where
-    I: Iterator<Item = (usize, crate::render::RenderCommand<'a>)>,
+    I: Iterator<Item = (usize, RenderCommand<'a>)>,
 {
-    let screen_w_f32 = screen.width as f32;
-    let screen_h_f32 = screen.height as f32;
-    let scale_factor = context.scale_factor.max(0.1);
-
+    let mut painter = Painter {
+        context,
+        textures,
+        screen: [screen.width as f32, screen.height as f32],
+        scale: context.scale_factor.max(0.1),
+        quads: quad_instances,
+        batches: draw_batches,
+    };
     // Rounded clips, by clipping node: one walk up the tree per node.
     let mut rounded_clips: HashMap<crate::Node, [f32; 4]> = HashMap::new();
-    // The quads the previous command pushed, from this index on, are drawn
-    // through these packed clip radii.
-    let mut pending_clip_radii: Option<(usize, [f32; 2])> = None;
-    let apply_clip_radii = |quads: &mut Vec<QuadInstance>, pending: Option<(usize, [f32; 2])>| {
-        if let Some((from, packed)) = pending {
-            for q in &mut quads[from..] {
+
+    for (cmd_index, cmd) in commands {
+        let clipped = cmd.has_clip() && (unclip.is_none() || cmd.clip_node() != unclip);
+        let Some(clip) = painter.command_clip(&cmd, clipped, &mut rounded_clips) else {
+            continue;
+        };
+        let first_quad = painter.quads.len();
+        match cmd.kind() {
+            RenderCommandKind::DrawQuad => painter.draw_box(&cmd, &clip),
+            RenderCommandKind::Text => {
+                if let Some(text) = text_ranges.get(&cmd_index) {
+                    painter.draw_text(text, &clip);
+                }
+            }
+            RenderCommandKind::ScrollbarV => painter.draw_scrollbar(&cmd, &clip, true),
+            RenderCommandKind::ScrollbarH => painter.draw_scrollbar(&cmd, &clip, false),
+        }
+        if clip.radii.iter().any(|r| *r > 0.0) {
+            let packed = pack_clip_radii(clip.radii);
+            for q in &mut painter.quads[first_quad..] {
                 q.effects[1] = packed[0];
                 q.effects[2] = packed[1];
             }
         }
-    };
+    }
+}
 
-    for (cmd_index, cmd) in commands {
-        apply_clip_radii(quad_instances, pending_clip_radii.take());
-        let has_clip = cmd.has_clip() && (unclip.is_none() || cmd.clip_node() != unclip);
-        let clip_rect = if has_clip {
-            let c = cmd.clip();
-            let cx = c.x * scale_factor;
-            let cy = c.y * scale_factor;
-            let cw = c.w * scale_factor;
-            let ch = c.h * scale_factor;
-            if cw <= 0.0
-                || ch <= 0.0
-                || cx >= screen_w_f32
-                || cy >= screen_h_f32
-                || cx + cw <= 0.0
-                || cy + ch <= 0.0
-            {
-                continue;
-            }
-            [cx, cy, cw, ch]
-        } else {
-            [-1.0, -1.0, -1.0, -1.0]
-        };
-        // Physical clip radii (tl, tr, br, bl); zero when the clip is square.
-        let clip_radii = match cmd.clip_node() {
-            Some(clip_node) if has_clip => rounded_clips
-                .entry(clip_node)
-                .or_insert_with(|| rounded_clip_radii(context, clip_node, cmd.clip()))
-                .map(|r| r * scale_factor),
-            _ => [0.0; 4],
-        };
-        if clip_radii.iter().any(|r| *r > 0.0) {
-            pending_clip_radii = Some((quad_instances.len(), pack_clip_radii(clip_radii)));
-        }
+/// What clips a command, in physical pixels.
+struct CommandClip {
+    /// The clip's box, or -1s without a clip.
+    rect: [f32; 4],
+    /// Its corner radii (tl, tr, br, bl): zero when it is square.
+    radii: [f32; 4],
+    /// The clip's box, for the batches that are clipped by a scissor.
+    scissor: Option<Rect>,
+}
 
-        if cmd.kind() == RenderCommandKind::DrawQuad {
-            let node = cmd.node();
-            let (effective_alpha, full_alpha) = compute_draw_opacity(context, node);
-            if full_alpha <= 0.0 || effective_alpha <= 0.0 {
-                continue;
-            }
-            let computed = cmd.computed();
-            // Borrowed: a copy is only needed when a morph hides the box.
-            let stored = context.effects.get(&node);
-            let effects: std::borrow::Cow<'_, crate::effects::Effects> =
-                if context.morph_suppressed_nodes.contains(&node) {
-                    let mut e = stored.cloned().unwrap_or_default();
-                    e.background = crate::Background::Color(crate::Color::transparent);
-                    e.box_shadow = crate::BoxShadow::default();
-                    e.additional_shadows.clear();
-                    e.border.color = crate::Color::transparent;
-                    std::borrow::Cow::Owned(e)
-                } else {
-                    match stored {
-                        Some(e) => std::borrow::Cow::Borrowed(e),
-                        None => std::borrow::Cow::Owned(Default::default()),
-                    }
-                };
-            // Geometry stays in (physical) layout space; the node's world
-            // transform maps it to the screen on the GPU.
-            let world = cmd.transform().scaled_space(scale_factor);
-            let scaled_w = computed.w * scale_factor;
-            let scaled_h = computed.h * scale_factor;
-            let scaled_x = computed.x * scale_factor;
-            let scaled_y = computed.y * scale_factor;
+/// Where a box is drawn, in physical layout space, and the transform that maps
+/// it to the screen on the GPU.
+struct BoxPlace {
+    pos: [f32; 2],
+    size: [f32; 2],
+    world: Affine,
+}
 
-            let border_widths = [
-                computed.border.top * scale_factor,
-                computed.border.right * scale_factor,
-                computed.border.bottom * scale_factor,
-                computed.border.left * scale_factor,
-            ];
+/// The color and gradient fields of a [`QuadInstance`].
+struct Fill {
+    color: [f32; 4],
+    gradient_color: [f32; 4],
+    gradient_color2: [f32; 4],
+    params: [f32; 4],
+    stops: [f32; 4],
+}
 
-            let padding_widths = [
-                computed.padding.top * scale_factor,
-                computed.padding.right * scale_factor,
-                computed.padding.bottom * scale_factor,
-                computed.padding.left * scale_factor,
-            ];
-
-            let bg_clip_val = match effects.background_clip {
-                crate::effects::BackgroundClip::BorderBox => 0.0,
-                crate::effects::BackgroundClip::PaddingBox => 1.0,
-                crate::effects::BackgroundClip::ContentBox => 2.0,
-                crate::effects::BackgroundClip::Text => 3.0,
-            };
-
-            let mut vibrancy = 0.0;
-            let mut passes = 0.0;
-            for f in &effects.filters {
-                match *f {
-                    Filter::Blur {
-                        vibrancy: v,
-                        passes: p,
-                        ..
-                    } => {
-                        vibrancy = v;
-                        passes = p;
-                    }
-                }
-            }
-
-            // Resolved against the box: a percentage of its shorter side.
-            let r = effects
-                .border
-                .radius
-                .resolve(computed.w, computed.h, &context.units())
-                .scaled(scale_factor);
-            let border_radii = [r.tl, r.tr, r.br, r.bl];
-
-            let shadow_scale = scale_factor;
-            let units = context.units();
-            let make_shadow_data = |s: &crate::effects::BoxShadow| {
-                // Resolved against the box, then to physical pixels.
-                let g = s.resolve(computed.w, computed.h, &units);
-                let offset = [
-                    g.offset[0] * shadow_scale,
-                    g.offset[1] * shadow_scale,
-                    g.blur_radius * shadow_scale,
-                    g.spread_radius * shadow_scale,
-                ];
-                let params = [if s.inset { 1.0 } else { 0.0 }, 0.0, 0.0, effective_alpha];
-                let color: [f32; 4] = s.color.into();
-                (offset, params, color)
-            };
-
-            for s in effects.additional_shadows.iter().rev() {
-                let (s_offset, s_params, s_color) = make_shadow_data(s);
-                let shadow_quad = QuadInstance::solid(
-                    [scaled_x, scaled_y],
-                    [scaled_w, scaled_h],
-                    [0.0; 4],
-                    border_radii,
-                    [0.0; 4],
-                    [0.0; 4],
-                    s_color,
-                    s_offset,
-                    s_params,
-                    [0.0; 4],
-                    clip_rect,
-                );
-                push_solid_quad(
-                    quad_instances,
-                    draw_batches,
-                    shadow_quad.with_transform(&world),
-                );
-            }
-
-            let (prim_offset, prim_params, prim_color) = make_shadow_data(&effects.box_shadow);
-
-            if textures.canvases.contains_key(&node) {
-                let premultiplied = canvas_premultiplied_mode(context, node, &textures.canvases);
-                let immediate = ImmediateData {
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    pos: [scaled_x, scaled_y],
-                    screen_size: [screen_w_f32, screen_h_f32],
-                    quad_size: [scaled_w, scaled_h],
-                    alpha: effective_alpha,
-                    premultiplied,
-                    border_radii,
-                    border_color: effects.border.color.into(),
-                    shadow_color: prim_color,
-                    border_widths,
-                    shadow_offset: [prim_offset[0], prim_offset[1]],
-                    shadow_blur: prim_offset[2],
-                    shadow_spread: prim_offset[3],
-                    shadow_inset: prim_params[0],
-                    vibrancy,
-                    vibrancy_darkness: 0.0,
-                    passes,
-                    image_rect: [0.0; 4],
-                    transform: [1.0, 0.0, 0.0, 1.0],
-                    translate: [0.0; 2],
-                    _pad1: [0.0; 2],
-                    clip_rect,
-                    clip_radii,
-                };
-                let immediate = immediate.with_transform(&world);
-                draw_batches.push(DrawBatch::CanvasTexture {
-                    node,
-                    immediate,
-                    clip: if has_clip {
-                        let c = cmd.clip();
-                        Some(crate::style::Rect {
-                            x: c.x * scale_factor,
-                            y: c.y * scale_factor,
-                            w: c.w * scale_factor,
-                            h: c.h * scale_factor,
-                        })
-                    } else {
-                        None
-                    },
-                });
-            } else if textures.images.contains_key(&node) {
-                let image_rect = context
-                    .images
-                    .borrow()
-                    .get(&node)
-                    .map(|(data, fit)| {
-                        object_fit_rect(
-                            *fit,
-                            data.width as f32,
-                            data.height as f32,
-                            scaled_w,
-                            scaled_h,
-                        )
-                    })
-                    .unwrap_or([0.0; 4]);
-                let immediate = ImmediateData {
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    pos: [scaled_x, scaled_y],
-                    screen_size: [screen_w_f32, screen_h_f32],
-                    quad_size: [scaled_w, scaled_h],
-                    alpha: effective_alpha,
-                    premultiplied: 0.0,
-                    border_radii,
-                    border_color: effects.border.color.into(),
-                    shadow_color: prim_color,
-                    border_widths,
-                    shadow_offset: [prim_offset[0], prim_offset[1]],
-                    shadow_blur: prim_offset[2],
-                    shadow_spread: prim_offset[3],
-                    shadow_inset: prim_params[0],
-                    vibrancy,
-                    vibrancy_darkness: 0.0,
-                    passes,
-                    image_rect,
-                    transform: [1.0, 0.0, 0.0, 1.0],
-                    translate: [0.0; 2],
-                    _pad1: [0.0; 2],
-                    clip_rect,
-                    clip_radii,
-                };
-                let immediate = immediate.with_transform(&world);
-                draw_batches.push(DrawBatch::ImageTexture {
-                    node,
-                    immediate,
-                    clip: if has_clip {
-                        let c = cmd.clip();
-                        Some(crate::style::Rect {
-                            x: c.x * scale_factor,
-                            y: c.y * scale_factor,
-                            w: c.w * scale_factor,
-                            h: c.h * scale_factor,
-                        })
-                    } else {
-                        None
-                    },
-                });
-            } else if textures.svgs.contains_key(&node) {
-                let (svg_pos, svg_size, svg_world) =
-                    svg_quad(scaled_x, scaled_y, scaled_w, scaled_h, &world);
-                let immediate = ImmediateData {
-                    color: [1.0, 1.0, 1.0, 1.0],
-                    pos: svg_pos,
-                    screen_size: [screen_w_f32, screen_h_f32],
-                    quad_size: svg_size,
-                    alpha: effective_alpha,
-                    // resvg rasterizes premultiplied.
-                    premultiplied: 1.0,
-                    border_radii,
-                    border_color: effects.border.color.into(),
-                    shadow_color: prim_color,
-                    border_widths,
-                    shadow_offset: [prim_offset[0], prim_offset[1]],
-                    shadow_blur: prim_offset[2],
-                    shadow_spread: prim_offset[3],
-                    shadow_inset: prim_params[0],
-                    vibrancy,
-                    vibrancy_darkness: 0.0,
-                    passes,
-                    image_rect: [0.0; 4],
-                    transform: [1.0, 0.0, 0.0, 1.0],
-                    translate: [0.0; 2],
-                    _pad1: [0.0; 2],
-                    clip_rect,
-                    clip_radii,
-                };
-                let immediate = immediate.with_transform(&svg_world);
-                draw_batches.push(DrawBatch::SvgTexture {
-                    node,
-                    immediate,
-                    clip: if has_clip {
-                        let c = cmd.clip();
-                        Some(crate::style::Rect {
-                            x: c.x * scale_factor,
-                            y: c.y * scale_factor,
-                            w: c.w * scale_factor,
-                            h: c.h * scale_factor,
-                        })
-                    } else {
-                        None
-                    },
-                });
-            } else {
-                let (color, grad_color, grad_color2, grad_params, grad_stops) =
-                    match &effects.background {
-                        crate::Background::Color(c) => (
-                            (*c).into(),
-                            [0.0; 4],
-                            [0.0; 4],
-                            [0.0; 4],
-                            [0.0, 1.0, 1.0, 1.0],
-                        ),
-                        crate::Background::Linear(lin) => {
-                            let (c0, c1, c2, p0, p1, p2, num) = match lin.stops.len() {
-                                0 => ([0.0; 4], [0.0; 4], [0.0; 4], 0.0, 1.0, 1.0, 0.0),
-                                1 => (
-                                    lin.stops[0].color.into(),
-                                    [0.0; 4],
-                                    [0.0; 4],
-                                    0.0,
-                                    1.0,
-                                    1.0,
-                                    1.0,
-                                ),
-                                2 => (
-                                    lin.stops[0].color.into(),
-                                    lin.stops[1].color.into(),
-                                    [0.0; 4],
-                                    lin.stops[0].position,
-                                    lin.stops[1].position,
-                                    1.0,
-                                    2.0,
-                                ),
-                                _ => (
-                                    lin.stops[0].color.into(),
-                                    lin.stops[1].color.into(),
-                                    lin.stops[2].color.into(),
-                                    lin.stops[0].position,
-                                    lin.stops[1].position,
-                                    lin.stops[2].position,
-                                    3.0,
-                                ),
-                            };
-                            (c0, c1, c2, [1.0, lin.angle, 0.0, 0.0], [p0, p1, p2, num])
-                        }
-                        crate::Background::Radial(rad) => {
-                            let (c0, c1, c2, p0, p1, p2, num) = match rad.stops.len() {
-                                0 => ([0.0; 4], [0.0; 4], [0.0; 4], 0.0, 1.0, 1.0, 0.0),
-                                1 => (
-                                    rad.stops[0].color.into(),
-                                    [0.0; 4],
-                                    [0.0; 4],
-                                    0.0,
-                                    1.0,
-                                    1.0,
-                                    1.0,
-                                ),
-                                2 => (
-                                    rad.stops[0].color.into(),
-                                    rad.stops[1].color.into(),
-                                    [0.0; 4],
-                                    rad.stops[0].position,
-                                    rad.stops[1].position,
-                                    1.0,
-                                    2.0,
-                                ),
-                                _ => (
-                                    rad.stops[0].color.into(),
-                                    rad.stops[1].color.into(),
-                                    rad.stops[2].color.into(),
-                                    rad.stops[0].position,
-                                    rad.stops[1].position,
-                                    rad.stops[2].position,
-                                    3.0,
-                                ),
-                            };
-                            (
-                                c0,
-                                c1,
-                                c2,
-                                [2.0, rad.center.0, rad.center.1, rad.radius],
-                                [p0, p1, p2, num],
-                            )
-                        }
-                    };
-                // Most boxes are layout containers that draw nothing, yet a
-                // quad would run the box shader over their whole area (and
-                // pages nest several window-sized ones): skip them.
-                let border_color: [f32; 4] = effects.border.color.into();
-                let draws_background = bg_clip_val < 2.5
-                    && (color[3] > 0.0 || grad_color[3] > 0.0 || grad_color2[3] > 0.0);
-                let draws_border = border_color[3] > 0.0 && border_widths.iter().any(|w| *w > 0.0);
-                let draws_shadow = prim_color[3] > 0.0;
-                let draws_something =
-                    draws_background || draws_border || draws_shadow || vibrancy > 0.0;
-                if draws_something && effective_alpha > 0.0 {
-                    let quad = QuadInstance {
-                        pos: [scaled_x, scaled_y],
-                        quad_size: [scaled_w, scaled_h],
-                        color,
-                        border_radii,
-                        border_color: effects.border.color.into(),
-                        border_widths,
-                        shadow_color: prim_color,
-                        shadow_offset: prim_offset,
-                        shadow_params: prim_params,
-                        effects: [vibrancy, 0.0, 0.0, bg_clip_val],
-                        clip_rect,
-                        gradient_color: grad_color,
-                        gradient_color2: grad_color2,
-                        gradient_params: grad_params,
-                        gradient_stops: grad_stops,
-                        padding_widths,
-                        transform: [1.0, 0.0, 0.0, 1.0],
-                    }
-                    .with_transform(&world);
-                    push_solid_quad(quad_instances, draw_batches, quad);
-                }
-            }
-
-            if focus_ring_visible(context, node) {
-                let ring_thickness = 2.0 * scale_factor;
-                let ring_radii = [
-                    border_radii[0] + ring_thickness,
-                    border_radii[1] + ring_thickness,
-                    border_radii[2] + ring_thickness,
-                    border_radii[3] + ring_thickness,
-                ];
-                let ring_quad = QuadInstance::solid(
-                    [scaled_x - ring_thickness, scaled_y - ring_thickness],
-                    [
-                        scaled_w + ring_thickness * 2.0,
-                        scaled_h + ring_thickness * 2.0,
-                    ],
-                    [0.0; 4],
-                    ring_radii,
-                    [0.0, 0.47, 1.0, 1.0],
-                    [ring_thickness; 4],
-                    [0.0; 4],
-                    [0.0; 4],
-                    [0.0, 0.0, 0.0, effective_alpha],
-                    [0.0; 4],
-                    clip_rect,
-                );
-                push_solid_quad(
-                    quad_instances,
-                    draw_batches,
-                    ring_quad.with_transform(&world),
-                );
-            }
-        } else if cmd.kind() == RenderCommandKind::Text {
-            let text_clip = if has_clip {
-                let c = cmd.clip();
-                Some(crate::style::Rect {
-                    x: c.x * scale_factor,
-                    y: c.y * scale_factor,
-                    w: c.w * scale_factor,
-                    h: c.h * scale_factor,
-                })
-            } else {
-                None
-            };
-
-            if let Some(range) = text_ranges.get(&cmd_index) {
-                if range.alpha <= 0.0 {
-                    continue;
-                }
-                let text_world = range.transform.scaled_space(scale_factor);
-                for s_rect in &range.selections {
-                    let s_quad = QuadInstance::solid(
-                        [s_rect[0] * scale_factor, s_rect[1] * scale_factor],
-                        [s_rect[2] * scale_factor, s_rect[3] * scale_factor],
-                        range.selection_bg,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, range.alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        s_quad.with_transform(&text_world),
-                    );
-                }
-
-                let glyph_start = range.glyphs.start as u32;
-                let glyph_end = range.glyphs.end as u32;
-                let count = glyph_end.saturating_sub(glyph_start);
-                if count > 0 {
-                    let effective_clip = match (text_clip, range.glyph_bounds) {
-                        (Some(clip), Some([gx0, gy0, gx1, gy1])) => {
-                            let [cx0, cy0, cx1, cy1] = clip_pixels(clip);
-                            if gx1 <= clip.x
-                                || gy1 <= clip.y
-                                || gx0 >= clip.x + clip.w
-                                || gy0 >= clip.y + clip.h
-                            {
-                                None
-                            } else if gx0 >= cx0
-                                && gy0 >= cy0
-                                && gx1 <= cx1
-                                && gy1 <= cy1
-                                && gx0 >= 0.0
-                                && gy0 >= 0.0
-                                && gx1 <= screen_w_f32
-                                && gy1 <= screen_h_f32
-                            {
-                                Some(None)
-                            } else {
-                                Some(Some(clip))
-                            }
-                        }
-                        _ => Some(text_clip),
-                    };
-                    if let Some(batch_clip) = effective_clip {
-                        if let Some(DrawBatch::TextGlyphs {
-                            start: prev_start,
-                            count: prev_count,
-                            clip: prev_clip,
-                        }) = draw_batches.last_mut()
-                        {
-                            if *prev_clip == batch_clip && *prev_start + *prev_count == glyph_start
-                            {
-                                *prev_count += count;
-                            } else {
-                                draw_batches.push(DrawBatch::TextGlyphs {
-                                    start: glyph_start,
-                                    count,
-                                    clip: batch_clip,
-                                });
-                            }
-                        } else {
-                            draw_batches.push(DrawBatch::TextGlyphs {
-                                start: glyph_start,
-                                count,
-                                clip: batch_clip,
-                            });
-                        }
-                    }
-                }
-
-                if let Some(c_rect) = range.caret {
-                    let c_quad = QuadInstance::solid(
-                        [c_rect[0] * scale_factor, c_rect[1] * scale_factor],
-                        [c_rect[2] * scale_factor, c_rect[3] * scale_factor],
-                        range.caret_color,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, range.alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        c_quad.with_transform(&text_world),
-                    );
-                }
-
-                for st in &range.strikethroughs {
-                    let st_quad = QuadInstance::solid(
-                        [st.rect[0] * scale_factor, st.rect[1] * scale_factor],
-                        [st.rect[2] * scale_factor, st.rect[3] * scale_factor],
-                        st.color,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, range.alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        st_quad.with_transform(&text_world),
-                    );
-                }
-
-                for un in &range.underlines {
-                    let un_quad = QuadInstance::solid(
-                        [un.rect[0] * scale_factor, un.rect[1] * scale_factor],
-                        [un.rect[2] * scale_factor, un.rect[3] * scale_factor],
-                        un.color,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, range.alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        un_quad.with_transform(&text_world),
-                    );
-                }
-            }
-        } else if cmd.kind() == RenderCommandKind::ScrollbarV {
-            let world = cmd.transform().scaled_space(scale_factor);
-            let node = cmd.node();
-            let (effective_alpha, full_alpha) = compute_draw_opacity(context, node);
-            if full_alpha <= 0.0 || effective_alpha <= 0.0 {
-                continue;
-            }
-            let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
-            if scrollbar_style.visibility == ScrollbarVisibility::Never {
-                continue;
-            }
-
-            let computed = cmd.computed();
-            let constraints = node.get_constraints(context).unwrap_or_default();
-            let content_h = node.compute_content_height(context).max(computed.h) * scale_factor;
-            let computed_h_scaled = computed.h * scale_factor;
-
-            let should_render = match scrollbar_style.visibility {
-                ScrollbarVisibility::Always => true,
-                ScrollbarVisibility::Auto => content_h > computed_h_scaled + 0.5,
-                ScrollbarVisibility::Never => false,
-            };
-
-            if should_render {
-                let padding_top = (computed.padding.top + computed.border.top) * scale_factor;
-                let padding_bottom =
-                    (computed.padding.bottom + computed.border.bottom) * scale_factor;
-                let track_h = (computed_h_scaled - padding_top - padding_bottom).max(0.0);
-                if track_h > 0.0 {
-                    let min_thumb_len = scrollbar_style.min_thumb_len * scale_factor;
-                    let ratio = (computed_h_scaled / content_h).clamp(0.0, 1.0);
-                    let thumb_h = (track_h * ratio).clamp(min_thumb_len.min(track_h), track_h);
-                    let max_scroll_y = (content_h - computed_h_scaled).max(0.0);
-                    let scroll_pct = if max_scroll_y > 0.0 {
-                        ((constraints.scroll.y * scale_factor) / max_scroll_y).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let thumb_w = scrollbar_style.width * scale_factor;
-                    let margin = scrollbar_style.margin * scale_factor;
-                    let gap = scrollbar_style.gap * scale_factor;
-                    let thumb_x = (computed.x + computed.w - computed.border.right) * scale_factor
-                        - thumb_w
-                        - margin;
-                    let track_top = computed.y * scale_factor + padding_top;
-                    let track_bottom = track_top + track_h;
-                    let thumb_y = track_top + scroll_pct * (track_h - thumb_h);
-
-                    // Resolved against the thumb (a percentage of its thickness).
-                    let r = scrollbar_style
-                        .radius
-                        .resolve(
-                            thumb_w / scale_factor,
-                            thumb_h / scale_factor,
-                            &context.units(),
-                        )
-                        .scaled(scale_factor);
-                    let border_radii = [r.tl, r.tr, r.br, r.bl];
-
-                    // Material 3 segmented track quads
-                    if let Some(track_color) = scrollbar_style.track_color {
-                        let track_rgba: [f32; 4] = track_color.into();
-
-                        // Top track segment: [track_top .. thumb_y - gap]
-                        let top_track_h = (thumb_y - track_top - gap).max(0.0);
-                        if top_track_h > 0.5 {
-                            let top_track_quad = QuadInstance::solid(
-                                [thumb_x, track_top],
-                                [thumb_w, top_track_h],
-                                track_rgba,
-                                border_radii,
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0, 0.0, 0.0, effective_alpha],
-                                [0.0; 4],
-                                clip_rect,
-                            );
-                            push_solid_quad(
-                                quad_instances,
-                                draw_batches,
-                                top_track_quad.with_transform(&world),
-                            );
-                        }
-
-                        // Bottom track segment: [thumb_y + thumb_h + gap .. track_bottom]
-                        let bot_track_y = thumb_y + thumb_h + gap;
-                        let bot_track_h = (track_bottom - bot_track_y).max(0.0);
-                        if bot_track_h > 0.5 {
-                            let bot_track_quad = QuadInstance::solid(
-                                [thumb_x, bot_track_y],
-                                [thumb_w, bot_track_h],
-                                track_rgba,
-                                border_radii,
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0, 0.0, 0.0, effective_alpha],
-                                [0.0; 4],
-                                clip_rect,
-                            );
-                            push_solid_quad(
-                                quad_instances,
-                                draw_batches,
-                                bot_track_quad.with_transform(&world),
-                            );
-                        }
-                    }
-
-                    // Draggable Thumb
-                    let thumb_quad = QuadInstance::solid(
-                        [thumb_x, thumb_y],
-                        [thumb_w, thumb_h],
-                        scrollbar_style.thumb_color.into(),
-                        border_radii,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, effective_alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        thumb_quad.with_transform(&world),
-                    );
-                }
-            }
-        } else if cmd.kind() == RenderCommandKind::ScrollbarH {
-            let world = cmd.transform().scaled_space(scale_factor);
-            let node = cmd.node();
-            let (effective_alpha, full_alpha) = compute_draw_opacity(context, node);
-            if full_alpha <= 0.0 || effective_alpha <= 0.0 {
-                continue;
-            }
-            let scrollbar_style = node.get_scrollbar_style(context).unwrap_or_default();
-            if scrollbar_style.visibility == ScrollbarVisibility::Never {
-                continue;
-            }
-
-            let computed = cmd.computed();
-            let constraints = node.get_constraints(context).unwrap_or_default();
-            let content_w = computed.content_w.max(computed.w) * scale_factor;
-            let computed_w_scaled = computed.w * scale_factor;
-
-            let should_render = match scrollbar_style.visibility {
-                ScrollbarVisibility::Always => true,
-                ScrollbarVisibility::Auto => content_w > computed_w_scaled + 0.5,
-                ScrollbarVisibility::Never => false,
-            };
-
-            if should_render {
-                let padding_left = (computed.padding.left + computed.border.left) * scale_factor;
-                let padding_right = (computed.padding.right + computed.border.right) * scale_factor;
-                let track_w = (computed_w_scaled - padding_left - padding_right).max(0.0);
-                if track_w > 0.0 {
-                    let min_thumb_len = scrollbar_style.min_thumb_len * scale_factor;
-                    let ratio = (computed_w_scaled / content_w).clamp(0.0, 1.0);
-                    let thumb_w = (track_w * ratio).clamp(min_thumb_len.min(track_w), track_w);
-                    let max_scroll_x = (content_w - computed_w_scaled).max(0.0);
-                    let scroll_pct = if max_scroll_x > 0.0 {
-                        ((constraints.scroll.x * scale_factor) / max_scroll_x).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    let thumb_h = scrollbar_style.width * scale_factor;
-                    let margin = scrollbar_style.margin * scale_factor;
-                    let gap = scrollbar_style.gap * scale_factor;
-                    let track_left = computed.x * scale_factor + padding_left;
-                    let track_right = track_left + track_w;
-                    let thumb_x = track_left + scroll_pct * (track_w - thumb_w);
-                    let thumb_y = (computed.y + computed.h - computed.border.bottom) * scale_factor
-                        - thumb_h
-                        - margin;
-
-                    // Resolved against the thumb (a percentage of its thickness).
-                    let r = scrollbar_style
-                        .radius
-                        .resolve(
-                            thumb_w / scale_factor,
-                            thumb_h / scale_factor,
-                            &context.units(),
-                        )
-                        .scaled(scale_factor);
-                    let border_radii = [r.tl, r.tr, r.br, r.bl];
-
-                    // Material 3 segmented track quads
-                    if let Some(track_color) = scrollbar_style.track_color {
-                        let track_rgba: [f32; 4] = track_color.into();
-
-                        // Left track segment: [track_left .. thumb_x - gap]
-                        let left_track_w = (thumb_x - track_left - gap).max(0.0);
-                        if left_track_w > 0.5 {
-                            let left_track_quad = QuadInstance::solid(
-                                [track_left, thumb_y],
-                                [left_track_w, thumb_h],
-                                track_rgba,
-                                border_radii,
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0, 0.0, 0.0, effective_alpha],
-                                [0.0; 4],
-                                clip_rect,
-                            );
-                            push_solid_quad(
-                                quad_instances,
-                                draw_batches,
-                                left_track_quad.with_transform(&world),
-                            );
-                        }
-
-                        // Right track segment: [thumb_x + thumb_w + gap .. track_right]
-                        let right_track_x = thumb_x + thumb_w + gap;
-                        let right_track_w = (track_right - right_track_x).max(0.0);
-                        if right_track_w > 0.5 {
-                            let right_track_quad = QuadInstance::solid(
-                                [right_track_x, thumb_y],
-                                [right_track_w, thumb_h],
-                                track_rgba,
-                                border_radii,
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0; 4],
-                                [0.0, 0.0, 0.0, effective_alpha],
-                                [0.0; 4],
-                                clip_rect,
-                            );
-                            push_solid_quad(
-                                quad_instances,
-                                draw_batches,
-                                right_track_quad.with_transform(&world),
-                            );
-                        }
-                    }
-
-                    // Draggable Thumb
-                    let thumb_quad = QuadInstance::solid(
-                        [thumb_x, thumb_y],
-                        [thumb_w, thumb_h],
-                        scrollbar_style.thumb_color.into(),
-                        border_radii,
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0; 4],
-                        [0.0, 0.0, 0.0, effective_alpha],
-                        [0.0; 4],
-                        clip_rect,
-                    );
-                    push_solid_quad(
-                        quad_instances,
-                        draw_batches,
-                        thumb_quad.with_transform(&world),
-                    );
-                }
+impl Fill {
+    fn new(background: &Background) -> Self {
+        match background {
+            Background::Color(c) => Self {
+                color: (*c).into(),
+                gradient_color: [0.0; 4],
+                gradient_color2: [0.0; 4],
+                params: [0.0; 4],
+                stops: [0.0, 1.0, 1.0, 1.0],
+            },
+            Background::Linear(lin) => Self::gradient(&lin.stops, [1.0, lin.angle, 0.0, 0.0]),
+            Background::Radial(rad) => {
+                Self::gradient(&rad.stops, [2.0, rad.center.0, rad.center.1, rad.radius])
             }
         }
     }
-    apply_clip_radii(quad_instances, pending_clip_radii.take());
+
+    /// Up to three stops: the shader takes no more.
+    fn gradient(stops: &[ColorStop], params: [f32; 4]) -> Self {
+        let color = |i: usize| stops.get(i).map_or([0.0; 4], |s| s.color.into());
+        let position = |i: usize| stops[i].position;
+        let positions = match stops.len() {
+            0 | 1 => [0.0, 1.0, 1.0],
+            2 => [position(0), position(1), 1.0],
+            _ => [position(0), position(1), position(2)],
+        };
+        Self {
+            color: color(0),
+            gradient_color: color(1),
+            gradient_color2: color(2),
+            params,
+            stops: [
+                positions[0],
+                positions[1],
+                positions[2],
+                stops.len().min(3) as f32,
+            ],
+        }
+    }
+}
+
+/// Appends what commands draw to a frame's quads and batches.
+struct Painter<'a> {
+    context: &'a crate::Context,
+    textures: &'a Textures,
+    /// The screen's size, in physical pixels.
+    screen: [f32; 2],
+    /// Physical pixels per logical one.
+    scale: f32,
+    quads: &'a mut Vec<QuadInstance>,
+    batches: &'a mut Vec<DrawBatch>,
+}
+
+impl Painter<'_> {
+    fn push(&mut self, quad: QuadInstance) {
+        push_solid_quad(self.quads, self.batches, quad);
+    }
+
+    /// A box of one color, with nothing around it.
+    fn push_plain(
+        &mut self,
+        place: BoxPlace,
+        color: [f32; 4],
+        radii: [f32; 4],
+        alpha: f32,
+        clip: &CommandClip,
+    ) {
+        let quad = QuadInstance::solid(
+            place.pos,
+            place.size,
+            color,
+            radii,
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [0.0, 0.0, 0.0, alpha],
+            [0.0; 4],
+            clip.rect,
+        );
+        self.push(quad.with_transform(&place.world));
+    }
+
+    /// The clip of `cmd`, if `clipped`, or `None` when it hides all of it.
+    fn command_clip(
+        &self,
+        cmd: &RenderCommand<'_>,
+        clipped: bool,
+        rounded: &mut HashMap<crate::Node, [f32; 4]>,
+    ) -> Option<CommandClip> {
+        if !clipped {
+            return Some(CommandClip {
+                rect: [-1.0; 4],
+                radii: [0.0; 4],
+                scissor: None,
+            });
+        }
+        let c = cmd.clip();
+        let [x, y, w, h] = [c.x, c.y, c.w, c.h].map(|v| v * self.scale);
+        if w <= 0.0
+            || h <= 0.0
+            || x >= self.screen[0]
+            || y >= self.screen[1]
+            || x + w <= 0.0
+            || y + h <= 0.0
+        {
+            return None;
+        }
+        let radii = match cmd.clip_node() {
+            Some(node) => rounded
+                .entry(node)
+                .or_insert_with(|| rounded_clip_radii(self.context, node, c))
+                .map(|r| r * self.scale),
+            None => [0.0; 4],
+        };
+        Some(CommandClip {
+            rect: [x, y, w, h],
+            radii,
+            scissor: Some(Rect { x, y, w, h }),
+        })
+    }
+
+    /// A node's box: its shadows, then its texture or its background and
+    /// border, then the focus ring.
+    fn draw_box(&mut self, cmd: &RenderCommand<'_>, clip: &CommandClip) {
+        let context = self.context;
+        let scale = self.scale;
+        let node = cmd.node();
+        let (alpha, full_alpha) = compute_draw_opacity(context, node);
+        if full_alpha <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let computed = cmd.computed();
+        // Borrowed: a copy is only needed when a morph hides the box.
+        let stored = context.effects.get(&node);
+        let effects: Cow<'_, Effects> = if context.morph_suppressed_nodes.contains(&node) {
+            let mut e = stored.cloned().unwrap_or_default();
+            e.background = Background::Color(crate::Color::transparent);
+            e.box_shadow = BoxShadow::default();
+            e.additional_shadows.clear();
+            e.border.color = crate::Color::transparent;
+            Cow::Owned(e)
+        } else {
+            stored.map_or_else(|| Cow::Owned(Default::default()), Cow::Borrowed)
+        };
+        let place = BoxPlace {
+            pos: [computed.x * scale, computed.y * scale],
+            size: [computed.w * scale, computed.h * scale],
+            world: cmd.transform().scaled_space(scale),
+        };
+        let units = context.units();
+        // Resolved against the box: a percentage of its shorter side.
+        let r = effects
+            .border
+            .radius
+            .resolve(computed.w, computed.h, &units)
+            .scaled(scale);
+        let border_radii = [r.tl, r.tr, r.br, r.bl];
+
+        // Offset (x, y, blur, spread), params and color of a shadow.
+        let shadow_data = |s: &BoxShadow| {
+            // Resolved against the box, then to physical pixels.
+            let g = s.resolve(computed.w, computed.h, &units);
+            let offset = [g.offset[0], g.offset[1], g.blur_radius, g.spread_radius];
+            let params = [if s.inset { 1.0 } else { 0.0 }, 0.0, 0.0, alpha];
+            (offset.map(|v| v * scale), params, s.color.into())
+        };
+        for s in effects.additional_shadows.iter().rev() {
+            let (offset, params, color) = shadow_data(s);
+            let quad = QuadInstance::solid(
+                place.pos,
+                place.size,
+                [0.0; 4],
+                border_radii,
+                [0.0; 4],
+                [0.0; 4],
+                color,
+                offset,
+                params,
+                [0.0; 4],
+                clip.rect,
+            );
+            self.push(quad.with_transform(&place.world));
+        }
+        let (shadow_offset, shadow_params, shadow_color) = shadow_data(&effects.box_shadow);
+
+        let mut vibrancy = 0.0;
+        let mut passes = 0.0;
+        for f in &effects.filters {
+            match *f {
+                Filter::Blur {
+                    vibrancy: v,
+                    passes: p,
+                    ..
+                } => {
+                    vibrancy = v;
+                    passes = p;
+                }
+            }
+        }
+
+        let b = computed.border;
+        let quad = QuadInstance {
+            pos: place.pos,
+            quad_size: place.size,
+            border_radii,
+            border_color: effects.border.color.into(),
+            border_widths: [b.top, b.right, b.bottom, b.left].map(|v| v * scale),
+            shadow_color,
+            shadow_offset,
+            shadow_params,
+            effects: [vibrancy, 0.0, 0.0, 0.0],
+            clip_rect: clip.rect,
+            transform: [1.0, 0.0, 0.0, 1.0],
+            ..QuadInstance::zeroed()
+        };
+        if !self.draw_texture(node, &place, &quad, passes, clip) {
+            self.draw_background(quad, &effects, &computed, &place.world);
+        }
+
+        if focus_ring_visible(context, node) {
+            let ring = 2.0 * scale;
+            let quad = QuadInstance::solid(
+                [place.pos[0] - ring, place.pos[1] - ring],
+                [place.size[0] + ring * 2.0, place.size[1] + ring * 2.0],
+                [0.0; 4],
+                border_radii.map(|r| r + ring),
+                [0.0, 0.47, 1.0, 1.0],
+                [ring; 4],
+                [0.0; 4],
+                [0.0; 4],
+                [0.0, 0.0, 0.0, alpha],
+                [0.0; 4],
+                clip.rect,
+            );
+            self.push(quad.with_transform(&place.world));
+        }
+    }
+
+    /// Draws `quad`, a node's box, with the node's background in it.
+    fn draw_background(
+        &mut self,
+        mut quad: QuadInstance,
+        effects: &Effects,
+        computed: &Computed,
+        world: &Affine,
+    ) {
+        let fill = Fill::new(&effects.background);
+        let clip_to_text = effects.background_clip == BackgroundClip::Text;
+        // Most boxes are layout containers that draw nothing, yet a quad would
+        // run the box shader over their whole area (and pages nest several
+        // window-sized ones): skip them.
+        let draws_background = !clip_to_text
+            && (fill.color[3] > 0.0
+                || fill.gradient_color[3] > 0.0
+                || fill.gradient_color2[3] > 0.0);
+        let draws_border =
+            quad.border_color[3] > 0.0 && quad.border_widths.iter().any(|w| *w > 0.0);
+        let draws_shadow = quad.shadow_color[3] > 0.0;
+        let vibrancy = quad.effects[0];
+        if !(draws_background || draws_border || draws_shadow || vibrancy > 0.0) {
+            return;
+        }
+        quad.effects[3] = match effects.background_clip {
+            BackgroundClip::BorderBox => 0.0,
+            BackgroundClip::PaddingBox => 1.0,
+            BackgroundClip::ContentBox => 2.0,
+            BackgroundClip::Text => 3.0,
+        };
+        let p = computed.padding;
+        quad.padding_widths = [p.top, p.right, p.bottom, p.left].map(|v| v * self.scale);
+        quad.color = fill.color;
+        quad.gradient_color = fill.gradient_color;
+        quad.gradient_color2 = fill.gradient_color2;
+        quad.gradient_params = fill.params;
+        quad.gradient_stops = fill.stops;
+        self.push(quad.with_transform(world));
+    }
+
+    /// Draws the canvas, image or SVG of `node` in `quad`, its box. Returns
+    /// whether it has one.
+    fn draw_texture(
+        &mut self,
+        node: crate::Node,
+        place: &BoxPlace,
+        quad: &QuadInstance,
+        passes: f32,
+        clip: &CommandClip,
+    ) -> bool {
+        enum Kind {
+            Canvas,
+            Image,
+            Svg,
+        }
+        let ([x, y], [w, h]) = (place.pos, place.size);
+        let mut immediate = ImmediateData {
+            color: [1.0; 4],
+            pos: place.pos,
+            screen_size: self.screen,
+            quad_size: place.size,
+            alpha: quad.shadow_params[3],
+            premultiplied: 0.0,
+            border_radii: quad.border_radii,
+            border_color: quad.border_color,
+            shadow_color: quad.shadow_color,
+            border_widths: quad.border_widths,
+            shadow_offset: [quad.shadow_offset[0], quad.shadow_offset[1]],
+            shadow_blur: quad.shadow_offset[2],
+            shadow_spread: quad.shadow_offset[3],
+            shadow_inset: quad.shadow_params[0],
+            vibrancy: quad.effects[0],
+            vibrancy_darkness: 0.0,
+            passes,
+            image_rect: [0.0; 4],
+            transform: [1.0, 0.0, 0.0, 1.0],
+            translate: [0.0; 2],
+            _pad1: [0.0; 2],
+            clip_rect: clip.rect,
+            clip_radii: clip.radii,
+        };
+        let mut world = place.world;
+        let kind = if self.textures.canvases.contains_key(&node) {
+            immediate.premultiplied =
+                canvas_premultiplied_mode(self.context, node, &self.textures.canvases);
+            Kind::Canvas
+        } else if self.textures.images.contains_key(&node) {
+            if let Some((data, fit)) = self.context.images.borrow().get(&node) {
+                immediate.image_rect =
+                    object_fit_rect(*fit, data.width as f32, data.height as f32, w, h);
+            }
+            Kind::Image
+        } else if self.textures.svgs.contains_key(&node) {
+            // resvg rasterizes premultiplied.
+            immediate.premultiplied = 1.0;
+            (immediate.pos, immediate.quad_size, world) = svg_quad(x, y, w, h, &place.world);
+            Kind::Svg
+        } else {
+            return false;
+        };
+        let immediate = immediate.with_transform(&world);
+        let clip = clip.scissor;
+        self.batches.push(match kind {
+            Kind::Canvas => DrawBatch::CanvasTexture {
+                node,
+                immediate,
+                clip,
+            },
+            Kind::Image => DrawBatch::ImageTexture {
+                node,
+                immediate,
+                clip,
+            },
+            Kind::Svg => DrawBatch::SvgTexture {
+                node,
+                immediate,
+                clip,
+            },
+        });
+        true
+    }
+
+    /// A text: its selection, its glyphs, the caret, then the lines through
+    /// and under it.
+    fn draw_text(&mut self, text: &RenderTextData, clip: &CommandClip) {
+        if text.alpha <= 0.0 {
+            return;
+        }
+        let scale = self.scale;
+        let world = text.transform.scaled_space(scale);
+        let line = |painter: &mut Self, rect: [f32; 4], color: [f32; 4]| {
+            let [x, y, w, h] = rect.map(|v| v * scale);
+            let place = BoxPlace {
+                pos: [x, y],
+                size: [w, h],
+                world,
+            };
+            painter.push_plain(place, color, [0.0; 4], text.alpha, clip);
+        };
+        for rect in &text.selections {
+            line(self, *rect, text.selection_bg);
+        }
+        self.push_glyphs(text, clip.scissor);
+        if let Some(rect) = text.caret {
+            line(self, rect, text.caret_color);
+        }
+        for l in text.strikethroughs.iter().chain(&text.underlines) {
+            line(self, l.rect, l.color);
+        }
+    }
+
+    /// Draws the glyphs of `text`, in the last batch when it can take them.
+    fn push_glyphs(&mut self, text: &RenderTextData, clip: Option<Rect>) {
+        let start = text.glyphs.start as u32;
+        let count = (text.glyphs.end as u32).saturating_sub(start);
+        if count == 0 {
+            return;
+        }
+        let mut clip = clip;
+        if let (Some(c), Some([gx0, gy0, gx1, gy1])) = (clip, text.glyph_bounds) {
+            if gx1 <= c.x || gy1 <= c.y || gx0 >= c.x + c.w || gy0 >= c.y + c.h {
+                return;
+            }
+            // Text that the clip does not cut needs no scissor, and can share
+            // its batch with other text.
+            let [cx0, cy0, cx1, cy1] = clip_pixels(c);
+            if gx0 >= cx0
+                && gy0 >= cy0
+                && gx1 <= cx1
+                && gy1 <= cy1
+                && gx0 >= 0.0
+                && gy0 >= 0.0
+                && gx1 <= self.screen[0]
+                && gy1 <= self.screen[1]
+            {
+                clip = None;
+            }
+        }
+        if let Some(DrawBatch::TextGlyphs {
+            start: last_start,
+            count: last_count,
+            clip: last_clip,
+        }) = self.batches.last_mut()
+            && *last_clip == clip
+            && *last_start + *last_count == start
+        {
+            *last_count += count;
+        } else {
+            self.batches
+                .push(DrawBatch::TextGlyphs { start, count, clip });
+        }
+    }
+
+    /// The scrollbar on the right (`vertical`) or at the bottom of a node: a
+    /// thumb, and the track on both sides of it when it has a color.
+    fn draw_scrollbar(&mut self, cmd: &RenderCommand<'_>, clip: &CommandClip, vertical: bool) {
+        let context = self.context;
+        let scale = self.scale;
+        let node = cmd.node();
+        let (alpha, full_alpha) = compute_draw_opacity(context, node);
+        if full_alpha <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        let style = node.get_scrollbar_style(context).unwrap_or_default();
+        if style.visibility == ScrollbarVisibility::Never {
+            return;
+        }
+        let computed = cmd.computed();
+        let scroll = node.get_constraints(context).unwrap_or_default().scroll;
+        let (pad, bor) = (computed.padding, computed.border);
+
+        // Logical lengths along the bar, then where its outer edge is across.
+        let (content, view, origin, pad_start, pad_end, scrolled, outer_edge) = if vertical {
+            (
+                node.compute_content_height(context).max(computed.h),
+                computed.h,
+                computed.y,
+                pad.top + bor.top,
+                pad.bottom + bor.bottom,
+                scroll.y,
+                computed.x + computed.w - bor.right,
+            )
+        } else {
+            (
+                computed.content_w.max(computed.w),
+                computed.w,
+                computed.x,
+                pad.left + bor.left,
+                pad.right + bor.right,
+                scroll.x,
+                computed.y + computed.h - bor.bottom,
+            )
+        };
+        let content = content * scale;
+        let view = view * scale;
+        if style.visibility == ScrollbarVisibility::Auto && content <= view + 0.5 {
+            return;
+        }
+        let (pad_start, pad_end) = (pad_start * scale, pad_end * scale);
+        let track_len = (view - pad_start - pad_end).max(0.0);
+        if track_len <= 0.0 {
+            return;
+        }
+
+        let min_thumb_len = style.min_thumb_len * scale;
+        let ratio = (view / content).clamp(0.0, 1.0);
+        let thumb_len = (track_len * ratio).clamp(min_thumb_len.min(track_len), track_len);
+        let max_scroll = (content - view).max(0.0);
+        let scrolled = if max_scroll > 0.0 {
+            ((scrolled * scale) / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let thickness = style.width * scale;
+        let gap = style.gap * scale;
+        let across = outer_edge * scale - thickness - style.margin * scale;
+        let track_start = origin * scale + pad_start;
+        let track_end = track_start + track_len;
+        let thumb_start = track_start + scrolled * (track_len - thumb_len);
+
+        let world = cmd.transform().scaled_space(scale);
+        let segment = |start: f32, len: f32| BoxPlace {
+            pos: if vertical {
+                [across, start]
+            } else {
+                [start, across]
+            },
+            size: if vertical {
+                [thickness, len]
+            } else {
+                [len, thickness]
+            },
+            world,
+        };
+        let thumb = segment(thumb_start, thumb_len);
+        // Resolved against the thumb (a percentage of its thickness).
+        let r = style
+            .radius
+            .resolve(
+                thumb.size[0] / scale,
+                thumb.size[1] / scale,
+                &context.units(),
+            )
+            .scaled(scale);
+        let radii = [r.tl, r.tr, r.br, r.bl];
+
+        // Material 3 segmented track: it stops `gap` before the thumb, and
+        // starts again `gap` after it.
+        if let Some(track_color) = style.track_color {
+            let after = thumb_start + thumb_len + gap;
+            for (start, len) in [
+                (track_start, (thumb_start - track_start - gap).max(0.0)),
+                (after, (track_end - after).max(0.0)),
+            ] {
+                if len > 0.5 {
+                    self.push_plain(segment(start, len), track_color.into(), radii, alpha, clip);
+                }
+            }
+        }
+        self.push_plain(thumb, style.thumb_color.into(), radii, alpha, clip);
+    }
 }
 
 /// Prepares a draw list (see [`super::content_blur::Item`]): its commands, in runs,
