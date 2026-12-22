@@ -2,10 +2,11 @@ mod attributes;
 mod dispatch;
 mod events;
 mod frame;
+mod scroll;
 
 pub use attributes::{WindowAttributes, WindowDimension};
 
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use winit::{
     event_loop::{ControlFlow, EventLoop, EventLoopProxy},
@@ -15,7 +16,7 @@ use winit::{
 use crate::{
     Context, Node, TextStyle,
     command::{Command, IntoCommand},
-    ui::{ScrollSource, View},
+    ui::View,
     windowing::renderer::Renderer,
 };
 
@@ -50,23 +51,6 @@ impl<Msg: 'static + Send> WindowHandle<Msg> {
     }
 }
 
-#[derive(Clone, Debug)]
-struct TouchScrollState {
-    tracker: crate::ui::KineticTracker,
-    accum_x: f32,
-    accum_y: f32,
-    last_move_time: Instant,
-}
-
-#[derive(Clone, Debug)]
-struct TouchContentDrag {
-    node: Node,
-    start_pos: (f32, f32),
-    start_scroll: (f32, f32),
-    has_dragged: bool,
-    tracker: crate::ui::KineticTracker,
-}
-
 pub struct Window<S, V>
 where
     V: View<S>,
@@ -95,16 +79,7 @@ where
     last_frame_time: Instant,
     force_redraw: bool,
     frame_stats: super::frame_stats::FrameStats,
-    scroll_trackers: HashMap<Node, crate::ui::KineticTracker>,
-    scroll_tracker_sources: HashMap<Node, ScrollSource>,
-    touch_scroll_states: HashMap<Node, TouchScrollState>,
-    drag_scroll_node: Option<(Node, f32, f32)>,
-    /// The container the current touchpad gesture scrolls: the first one it
-    /// moved. The gesture keeps to it until it ends, so running a list into
-    /// its end does not start scrolling the page around it.
-    touch_scroll_latch: Option<(Node, Instant)>,
-    drag_scroll_x_node: Option<(Node, f32, f32)>,
-    touch_content_drag: Option<TouchContentDrag>,
+    scroll: scroll::ScrollState,
 
     debug_tx: Option<std::sync::mpsc::Sender<crate::debugger::DebugEvent>>,
     debug_rx_cmd: Option<std::sync::mpsc::Receiver<crate::debugger::DebugCommand>>,
@@ -200,13 +175,7 @@ where
             last_frame_time: Instant::now(),
             force_redraw: true,
             frame_stats: super::frame_stats::FrameStats::from_env(),
-            scroll_trackers: HashMap::new(),
-            scroll_tracker_sources: HashMap::new(),
-            touch_scroll_states: HashMap::new(),
-            drag_scroll_node: None,
-            touch_scroll_latch: None,
-            drag_scroll_x_node: None,
-            touch_content_drag: None,
+            scroll: Default::default(),
             debug_tx: None,
             debug_rx_cmd: None,
             hovered_node: None,

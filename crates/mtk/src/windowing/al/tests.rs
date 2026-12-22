@@ -1,5 +1,6 @@
 use super::*;
-use crate::ui::{Event, widgets::text};
+use crate::Node;
+use crate::ui::{Event, ScrollSource, widgets::text};
 use winit::dpi::PhysicalSize;
 
 /// A window opens within its min and max sizes: one asked to be
@@ -446,11 +447,11 @@ fn test_trackpad_scroll_nested_hidden_parent_targets_inner_scroll() {
 
     // The kinetic tracker must be attached to the inner node, NOT the outer node!
     assert!(
-        window.scroll_trackers.contains_key(&inner_node),
+        window.scroll.is_gliding(inner_node),
         "Inner node should receive KineticTracker on release"
     );
     assert!(
-        !window.scroll_trackers.contains_key(&outer_node),
+        !window.scroll.is_gliding(outer_node),
         "Outer hidden node should NEVER receive KineticTracker"
     );
 
@@ -1022,4 +1023,255 @@ fn test_window_direct_signal_mutation_in_event_recomposes_without_root_rebuild()
     assert_eq!(root_builds.load(Ordering::Relaxed), 1);
     assert_eq!(scope_builds.load(Ordering::Relaxed), 2);
     assert_eq!(node.get_text(&window.context), Some("val:99"));
+}
+
+/// What a scroll test's listeners told: the messages, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Told {
+    Scroll(crate::ui::ScrollContext),
+    Thumb(crate::ui::ThumbScrollContext),
+    Click,
+}
+
+/// A 200 × 100 box at the top left of the window that shows a part of
+/// `content` (w, h), and tells what happens to it.
+fn scroll_box(content: (f32, f32)) -> Window<Vec<Told>, impl View<Vec<Told>, Message = Told>> {
+    use crate::style::{Overflow, Size, Style};
+    use crate::ui::{ViewEventExt, ViewStyleExt};
+
+    let mut window = Window::with(
+        Vec::new(),
+        |state: &mut Vec<Told>, msg: Told| state.push(msg),
+        move |_: &Vec<Told>| {
+            crate::ui::widgets::column((text("").style(
+                Style::new()
+                    .width(Size::px(content.0))
+                    .height(Size::px(content.1))
+                    .flex_shrink(0.0),
+            ),))
+            .style(
+                Style::new()
+                    .width(Size::px(200.0))
+                    .height(Size::px(100.0))
+                    .overflow(Overflow::Scroll),
+            )
+            .on_click(|_, _| Some(Told::Click))
+            .on_thumb_scroll(|_, ctx| Some(Told::Thumb(ctx)))
+            .on_scroll(|_, ctx| Some(Told::Scroll(ctx)))
+        },
+    );
+    window.context.compute_layout(400.0, 400.0);
+    window
+}
+
+impl<V: View<Vec<Told>, Message = Told> + 'static> Window<Vec<Told>, V> {
+    fn scroll_node(&self) -> Node {
+        self.view.get_node(&self.element)
+    }
+
+    fn scroll_offset(&self) -> (f32, f32) {
+        let scroll = self
+            .scroll_node()
+            .get_constraints(&self.context)
+            .unwrap()
+            .scroll;
+        (scroll.x, scroll.y)
+    }
+
+    fn mouse(&mut self, pressed: bool, x: f32, y: f32) {
+        let hit_nodes = vec![self.scroll_node()];
+        self.dispatch_and_rebuild(Event::MouseInput {
+            button: winit::event::MouseButton::Left,
+            pressed,
+            x,
+            y,
+            hit_nodes,
+        });
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) {
+        let hit_nodes = vec![self.scroll_node()];
+        self.dispatch_and_rebuild(Event::CursorMoved {
+            x,
+            y,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            hit_nodes,
+        });
+    }
+
+    fn wheel(&mut self, delta_x: f32, delta_y: f32) {
+        let hit_nodes = vec![self.scroll_node()];
+        self.dispatch_and_rebuild(Event::MouseWheel {
+            delta_x,
+            delta_y,
+            is_touchpad: false,
+            phase: winit::event::TouchPhase::Moved,
+            hit_nodes,
+        });
+    }
+
+    fn glide_to_rest(&mut self) {
+        for _ in 0..200 {
+            self.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+        }
+    }
+}
+
+/// Each scrollbar's thumb follows the pointer: over the whole track, the
+/// content goes from one end to the other, and no further.
+#[test]
+fn test_dragging_a_thumb_scrolls_its_axis() {
+    // Vertically, then horizontally: a tenth of the content shows.
+    for (content, across, track) in [
+        ((200.0, 1000.0), 195.0, 100.0),
+        ((2000.0, 100.0), 95.0, 200.0),
+    ] {
+        let vertical = content.1 > 100.0;
+        let mut window = scroll_box(content);
+        let at = |along: f32| {
+            if vertical {
+                (across, along)
+            } else {
+                (along, across)
+            }
+        };
+        let offset = |window: &Window<_, _>| {
+            let (x, y) = window.scroll_offset();
+            if vertical { (y, x) } else { (x, y) }
+        };
+        let max = if vertical { 900.0 } else { 1800.0 };
+
+        let (x, y) = at(2.0);
+        window.mouse(true, x, y);
+        let Some(Told::Thumb(start)) = window.state.last().cloned() else {
+            panic!("no thumb event: {:?}", window.state);
+        };
+        assert!(start.is_dragging);
+        assert_eq!(start.scroll_pct, 0.0);
+        let thumb = if vertical {
+            start.thumb.h
+        } else {
+            start.thumb.w
+        };
+
+        // Half of the way the thumb can go.
+        let (x, y) = at(2.0 + (track - thumb) / 2.0);
+        window.move_to(x, y);
+        let (along, other) = offset(&window);
+        assert!((along - max / 2.0).abs() < 0.01, "{along}");
+        assert_eq!(other, 0.0);
+        assert!(
+            window
+                .state
+                .iter()
+                .any(|told| matches!(told, Told::Scroll(ctx) if ctx.source == ScrollSource::Thumb))
+        );
+
+        // The pointer leaves the window: the end, not beyond.
+        let (x, y) = at(5000.0);
+        window.move_to(x, y);
+        assert_eq!(offset(&window).0, max);
+
+        window.mouse(false, x, y);
+        let thumbs: Vec<_> = window
+            .state
+            .iter()
+            .filter_map(|told| match told {
+                Told::Thumb(ctx) => Some(*ctx),
+                _ => None,
+            })
+            .collect();
+        let end = thumbs.last().unwrap();
+        assert!(!end.is_dragging);
+        assert_eq!(end.scroll_pct, 1.0);
+        let far = if vertical {
+            end.thumb.y + end.thumb.h
+        } else {
+            end.thumb.x + end.thumb.w
+        };
+        assert!((far - track).abs() < 0.01, "the thumb ends at {far}");
+
+        // Let go: the pointer no longer moves it.
+        let (x, y) = at(2.0);
+        window.move_to(x, y);
+        assert_eq!(offset(&window).0, max);
+    }
+}
+
+/// Content dragged by more than 8 px follows the pointer, and the press is
+/// then no click. Below that, it is one, and nothing scrolls.
+#[test]
+fn test_dragging_content_scrolls_it_instead_of_clicking() {
+    let mut window = scroll_box((600.0, 1000.0));
+    window.mouse(true, 100.0, 50.0);
+    window.move_to(104.0, 46.0);
+    window.mouse(false, 104.0, 46.0);
+    assert_eq!(window.scroll_offset(), (0.0, 0.0));
+    assert_eq!(window.state, [Told::Click]);
+
+    window.state.clear();
+    window.mouse(true, 100.0, 50.0);
+    window.move_to(70.0, 10.0);
+    assert_eq!(window.scroll_offset(), (30.0, 40.0));
+    window.move_to(170.0, 20.0);
+    assert_eq!(window.scroll_offset(), (0.0, 30.0));
+    window.mouse(false, 170.0, 20.0);
+    assert!(!window.state.contains(&Told::Click), "{:?}", window.state);
+    window.move_to(0.0, 0.0);
+    assert_eq!(window.scroll_offset(), (0.0, 30.0), "it was let go");
+}
+
+/// Content that moves when it is let go glides on the same way.
+#[test]
+fn test_content_let_go_while_moving_glides() {
+    let mut window = scroll_box((200.0, 5000.0));
+    window.mouse(true, 100.0, 90.0);
+    for step in 1..=4 {
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        window.move_to(100.0, 90.0 - 15.0 * step as f32);
+    }
+    window.mouse(false, 100.0, 30.0);
+    let (_, released) = window.scroll_offset();
+    assert_eq!(released, 60.0);
+    window.glide_to_rest();
+    assert!(window.scroll_offset().1 > released + 10.0);
+    assert!(
+        matches!(window.state.last(), Some(Told::Scroll(ctx)) if ctx.source == ScrollSource::Kinetic)
+    );
+}
+
+/// A wheel notch glides 45 / 4.8 times its delta. It turns to the horizontal
+/// axis when that is the only one that scrolls, and stops at the end.
+#[test]
+fn test_wheel_glides_along_the_axis_that_scrolls() {
+    let mut window = scroll_box((200.0, 1000.0));
+    window.wheel(0.0, -20.0);
+    window.glide_to_rest();
+    let (x, y) = window.scroll_offset();
+    assert_eq!(x, 0.0);
+    assert!((y - 187.5).abs() < 0.1, "{y}");
+    assert!(
+        matches!(window.state.last(), Some(Told::Scroll(ctx)) if ctx.source == ScrollSource::Wheel)
+    );
+    // The other way: a glide does not have to be braked first.
+    window.wheel(0.0, -20.0);
+    window.wheel(0.0, 10.0);
+    window.glide_to_rest();
+    assert!((window.scroll_offset().1 - 93.75).abs() < 0.1);
+    // Notches add up, to 3000 px/s for these: two runs reach the end.
+    for _ in 0..2 {
+        for _ in 0..20 {
+            window.wheel(0.0, -20.0);
+        }
+        window.glide_to_rest();
+    }
+    assert_eq!(window.scroll_offset().1, 900.0);
+
+    let mut window = scroll_box((1000.0, 100.0));
+    window.wheel(0.0, -20.0);
+    window.glide_to_rest();
+    let (x, y) = window.scroll_offset();
+    assert!((x - 187.5).abs() < 0.1, "{x}");
+    assert_eq!(y, 0.0);
 }
