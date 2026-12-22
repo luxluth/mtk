@@ -1,0 +1,2767 @@
+use super::*;
+use crate::style::{PositionStrategy, Size, Style};
+use crate::ui::View;
+use crate::ui::style::ViewStyleExt;
+use crate::ui::widgets::{PixelBuffer, column, pixel_canvas};
+use crate::{Color, Context, Node};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::IMMEDIATES,
+        required_limits: adapter.limits(),
+        ..Default::default()
+    }))
+    .ok()
+}
+
+#[test]
+fn test_choose_alpha_mode_prefers_opaque_unless_transparent() {
+    let all = [
+        wgpu::CompositeAlphaMode::PreMultiplied,
+        wgpu::CompositeAlphaMode::PostMultiplied,
+        wgpu::CompositeAlphaMode::Opaque,
+        wgpu::CompositeAlphaMode::Auto,
+    ];
+    assert_eq!(
+        choose_alpha_mode(&all, false),
+        wgpu::CompositeAlphaMode::Opaque
+    );
+    assert_eq!(
+        choose_alpha_mode(&all, true),
+        wgpu::CompositeAlphaMode::PreMultiplied
+    );
+    assert_eq!(
+        choose_alpha_mode(&[wgpu::CompositeAlphaMode::Opaque], true),
+        wgpu::CompositeAlphaMode::Opaque
+    );
+}
+
+#[test]
+fn test_canvas_dirty_gating_skips_clean_and_repaints_on_rebuild_or_request_frame() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        width: 200,
+        height: 200,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let pipelines = Pipelines::new(&device, &config);
+
+    let static_paints = Arc::new(AtomicUsize::new(0));
+    let anim_paints = Arc::new(AtomicUsize::new(0));
+
+    let build_view = |w: f32| {
+        let sp = Arc::clone(&static_paints);
+        let ap = Arc::clone(&anim_paints);
+        column((
+            pixel_canvas::<_, (), ()>(move |buf: &mut PixelBuffer| {
+                sp.fetch_add(1, Ordering::Relaxed);
+                buf.fill(0xFF00_FF00);
+            })
+            .style(Style::new().width(Size::px(w)).height(Size::px(40.))),
+            pixel_canvas::<_, (), ()>(move |buf: &mut PixelBuffer| {
+                ap.fetch_add(1, Ordering::Relaxed);
+                buf.fill(0xFFFF_0000);
+                buf.request_frame();
+            })
+            .style(Style::new().width(Size::px(60.)).height(Size::px(40.))),
+        ))
+    };
+
+    let mut ctx = Context::new();
+    let v1 = build_view(60.0);
+    let mut el = v1.build(&mut ctx);
+    ctx.root_attach(v1.get_node(&el));
+    ctx.compute_layout(200.0, 200.0);
+
+    let mut canvas_textures = HashMap::new();
+    let mut next_rev = 1u64;
+    let mut sync_once = |ctx: &Context| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let res = sync_canvas_textures(
+            &device,
+            &queue,
+            &pipelines.texture_bind_group_layout,
+            &pipelines.texture_sampler,
+            &mut canvas_textures,
+            &mut next_rev,
+            false,
+            true,
+            ctx,
+            &mut encoder,
+        );
+        queue.submit([encoder.finish()]);
+        res
+    };
+
+    // Frame 1: both canvases paint once.
+    let (painted1, req1) = sync_once(&ctx);
+    assert_eq!((painted1, req1), (2, true));
+    assert_eq!(static_paints.load(Ordering::Relaxed), 1);
+    assert_eq!(anim_paints.load(Ordering::Relaxed), 1);
+
+    // Frame 2 (no rebuild): static canvas is skipped, animated canvas repaints.
+    let (painted2, req2) = sync_once(&ctx);
+    assert_eq!((painted2, req2), (1, true));
+    assert_eq!(static_paints.load(Ordering::Relaxed), 1);
+    assert_eq!(anim_paints.load(Ordering::Relaxed), 2);
+
+    // Frame 3 (after rebuild): static canvas is marked dirty and repaints.
+    let v2 = build_view(60.0);
+    v2.rebuild(&v1, &mut ctx, &mut el);
+    let (painted3, _) = sync_once(&ctx);
+    assert_eq!(painted3, 2);
+    assert_eq!(static_paints.load(Ordering::Relaxed), 2);
+    assert_eq!(anim_paints.load(Ordering::Relaxed), 3);
+
+    // Frame 4 (layout resize without rebuild): resized texture forces repaint.
+    let static_node = v2.get_node(&el).children(&ctx)[0];
+    Style::new()
+        .width(Size::px(80.))
+        .height(Size::px(40.))
+        .apply_to_node(&mut ctx, static_node);
+    ctx.compute_layout(200.0, 200.0);
+    let (painted4, _) = sync_once(&ctx);
+    assert_eq!(painted4, 2);
+    assert_eq!(static_paints.load(Ordering::Relaxed), 3);
+
+    v2.teardown(&mut ctx, &mut el);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+}
+
+#[test]
+fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let (w, h) = (160u32, 120u32);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: w,
+        height: h,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let pipelines = Pipelines::new(&device, &config);
+    let atlas = Atlas::new(&device);
+    let text_batch = TextBatch::new(
+        &device,
+        &pipelines.text_bind_group_layout,
+        &atlas.view,
+        &atlas.sampler,
+    );
+    let mut quad_batch = QuadBatch::new(&device);
+    let mut content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
+
+    let mut ctx = Context::new();
+    let root = ctx.create_node();
+    Style::new()
+        .width(Size::px(w as f32))
+        .height(Size::px(h as f32))
+        .apply_to_node(&mut ctx, root);
+    ctx.root_attach(root);
+
+    let make_box = |ctx: &mut Context, x: f32, y: f32, color: Color, blur: f32| -> Node {
+        let n = ctx.create_node();
+        let mut s = Style::new()
+            .position(PositionStrategy::absolute().left(x).top(y))
+            .width(Size::px(30.))
+            .height(Size::px(30.))
+            .bg_color(color);
+        if blur > 0.0 {
+            s = s.blur(blur);
+        }
+        s.apply_to_node(ctx, n);
+        n
+    };
+
+    let group_a = make_box(
+        &mut ctx,
+        15.0,
+        20.0,
+        Color::from_rgba8(240, 40, 40, 255),
+        4.0,
+    );
+    let group_b = make_box(
+        &mut ctx,
+        95.0,
+        20.0,
+        Color::from_rgba8(40, 120, 240, 255),
+        4.0,
+    );
+    let unblurred_c = make_box(
+        &mut ctx,
+        55.0,
+        75.0,
+        Color::from_rgba8(40, 220, 90, 255),
+        0.0,
+    );
+    root.append(&mut ctx, group_a);
+    root.append(&mut ctx, group_b);
+    root.append(&mut ctx, unblurred_c);
+
+    let mut render_frame = |ctx: &mut Context| -> ((u32, u32), Vec<[u8; 4]>) {
+        ctx.compute_layout(w as f32, h as f32);
+        ctx.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+        });
+        let cmds: Vec<_> = ctx.render_list().collect();
+        let plan = content_blur::plan(ctx, &cmds, w, h).expect("two blurred groups");
+        let (texts, canvases, images, svgs) = (
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let mut quads = Vec::new();
+        let mut group_batches = Vec::new();
+        content_blur.prepare(
+            &device,
+            &pipelines.texture_bind_group_layout,
+            &pipelines.texture_sampler,
+            w,
+            h,
+            &plan.groups,
+        );
+        evaluate_blur_group_caches(
+            &plan,
+            &cmds,
+            ctx,
+            atlas.generation,
+            false,
+            &canvases,
+            &images,
+            &svgs,
+            &mut content_blur,
+        );
+        for (g, group) in plan.groups.iter().enumerate() {
+            let mut batches = Vec::new();
+            if group.is_visible() && content_blur.is_group_dirty(g) {
+                prepare_items(
+                    &group.items,
+                    group.unclip,
+                    &cmds,
+                    Some(&plan),
+                    &content_blur,
+                    w,
+                    h,
+                    &texts,
+                    &canvases,
+                    &images,
+                    &svgs,
+                    ctx,
+                    &mut quads,
+                    &mut batches,
+                );
+            }
+            group_batches.push(batches);
+        }
+        let mut batches = Vec::new();
+        prepare_items(
+            &plan.top,
+            None,
+            &cmds,
+            Some(&plan),
+            &content_blur,
+            w,
+            h,
+            &texts,
+            &canvases,
+            &images,
+            &svgs,
+            ctx,
+            &mut quads,
+            &mut batches,
+        );
+        quad_batch.ensure_capacity(&device, quads.len());
+        quad_batch.upload(&queue, &quads);
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let stats = encode_blur_groups(
+            &mut encoder,
+            &plan,
+            &group_batches,
+            w,
+            h,
+            &pipelines,
+            &text_batch.bind_group,
+            &quad_batch.buffer,
+            &canvases,
+            &images,
+            &svgs,
+            &mut content_blur,
+            None,
+        );
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            execute_draw_batches(
+                &mut pass,
+                &batches,
+                w,
+                h,
+                None,
+                &pipelines,
+                &pipelines.dummy_solid_bind_group,
+                &text_batch.bind_group,
+                &quad_batch.buffer,
+                &canvases,
+                &images,
+                &svgs,
+                &content_blur.slots,
+                None,
+            );
+        }
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row = &data[(y * bytes_per_row) as usize..];
+            pixels.extend((0..w).map(|x| {
+                let i = (x * 4) as usize;
+                [row[i], row[i + 1], row[i + 2], row[i + 3]]
+            }));
+        }
+        drop(data);
+        readback.unmap();
+        (stats, pixels)
+    };
+
+    // Frame 1: both blurred groups render fresh.
+    let (stats1, _) = render_frame(&mut ctx);
+    assert_eq!(stats1, (2, 0));
+
+    // Frame 2: unblurred node changes color; both blurred groups reuse cache!
+    unblurred_c.update_effects(&mut ctx, |e| {
+        e.background = Color::from_rgba8(250, 210, 20, 255).into();
+    });
+    let (stats2, cached_pixels2) = render_frame(&mut ctx);
+    assert_eq!(stats2, (0, 2));
+    let fresh_pixels2 = content_blur_tests_fresh_render(&mut ctx, w, h);
+    assert_eq!(cached_pixels2, fresh_pixels2);
+
+    // Frame 3: group A changes color; only group A redraws, group B stays cached!
+    group_a.update_effects(&mut ctx, |e| {
+        e.background = Color::from_rgba8(180, 40, 240, 255).into();
+    });
+    let (stats3, cached_pixels3) = render_frame(&mut ctx);
+    assert_eq!(stats3, (1, 1));
+    let fresh_pixels3 = content_blur_tests_fresh_render(&mut ctx, w, h);
+    assert_eq!(cached_pixels3, fresh_pixels3);
+
+    // Frame 4: a new blurred node is inserted before group_a, shifting group indices;
+    // group_a and group_b keep their node-keyed slots and hit cache!
+    let group_d = make_box(
+        &mut ctx,
+        55.0,
+        20.0,
+        Color::from_rgba8(255, 255, 255, 255),
+        3.0,
+    );
+    group_d.put_before(&mut ctx, group_a);
+    let (stats4, cached_pixels4) = render_frame(&mut ctx);
+    assert_eq!(stats4, (1, 2));
+    let fresh_pixels4 = content_blur_tests_fresh_render(&mut ctx, w, h);
+    assert_eq!(cached_pixels4, fresh_pixels4);
+
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+}
+
+fn content_blur_tests_fresh_render(ctx: &mut Context, w: u32, h: u32) -> Vec<[u8; 4]> {
+    super::content_blur_tests::render_page(ctx, w, h).expect("GPU available")
+}
+
+#[test]
+fn test_backdrop_blur_pipeline_reuses_cached_bind_groups_across_frames() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format,
+        width: 128,
+        height: 128,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let pipelines = Pipelines::new(&device, &config);
+    let mut scene = SceneTarget::new(
+        &device,
+        &pipelines.texture_bind_group_layout,
+        &pipelines.texture_sampler,
+        format,
+        128,
+        128,
+    );
+    let mut blur = BlurPipeline::new(
+        &device,
+        &pipelines.solid_bind_group_layout,
+        &pipelines.texture_sampler,
+        128,
+        128,
+    );
+    blur.ensure_pass0_bind_group(&device, &scene.view, true);
+    assert!(blur.solid_bind_group().is_some());
+
+    for (w, h) in [(128, 128), (128, 128), (200, 160), (200, 160)] {
+        let sr = scene.resize(
+            &device,
+            &pipelines.texture_bind_group_layout,
+            &pipelines.texture_sampler,
+            w,
+            h,
+        );
+        let br = blur.resize(
+            &device,
+            &pipelines.solid_bind_group_layout,
+            &pipelines.texture_sampler,
+            w,
+            h,
+        );
+        blur.ensure_pass0_bind_group(&device, &scene.view, sr || br);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        blur.execute(&mut encoder, w, h);
+        queue.submit([encoder.finish()]);
+    }
+
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+}
+
+struct OffscreenReferencePipe {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    w: u32,
+    h: u32,
+    pipelines: Pipelines,
+    atlas: Atlas,
+    text_batch: TextBatch,
+    quad_batch: QuadBatch,
+    content_blur: ContentBlur,
+    scene: SceneTarget,
+    blur: BlurPipeline,
+    scene_signature: Option<u64>,
+    canvas_textures: HashMap<Node, CanvasGpuResource>,
+    image_textures: HashMap<Node, ImageGpuResource>,
+    svg_textures: HashMap<Node, SvgGpuResource>,
+    svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
+    retained: RetainedScene,
+    damage: DamageTracker,
+    scratch_quads: Vec<QuadInstance>,
+    last_uploaded_quads: Vec<QuadInstance>,
+    scratch_batches: Vec<DrawBatch>,
+    scratch_batch_bounds: Vec<[f32; 4]>,
+    next_rev: u64,
+    resource_topology_rev: u64,
+    last_damage_pct: f32,
+    last_batches: usize,
+    last_quad_uploaded_bytes: usize,
+    svgs_uploaded: u32,
+    no_cache: bool,
+    target: wgpu::Texture,
+}
+
+impl OffscreenReferencePipe {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, w: u32, h: u32, no_cache: bool) -> Self {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: w,
+            height: h,
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: Default::default(),
+        };
+        let pipelines = Pipelines::new(&device, &config);
+        let atlas = Atlas::new(&device);
+        let text_batch = TextBatch::new(
+            &device,
+            &pipelines.text_bind_group_layout,
+            &atlas.view,
+            &atlas.sampler,
+        );
+        let quad_batch = QuadBatch::new(&device);
+        let content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
+        let scene = SceneTarget::new(
+            &device,
+            &pipelines.texture_bind_group_layout,
+            &pipelines.texture_sampler,
+            format,
+            w,
+            h,
+        );
+        let mut blur = BlurPipeline::new(
+            &device,
+            &pipelines.solid_bind_group_layout,
+            &pipelines.texture_sampler,
+            w,
+            h,
+        );
+        blur.ensure_pass0_bind_group(&device, &scene.view, true);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Reference Target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Self {
+            device,
+            queue,
+            w,
+            h,
+            pipelines,
+            atlas,
+            text_batch,
+            quad_batch,
+            content_blur,
+            scene,
+            blur,
+            scene_signature: None,
+            canvas_textures: HashMap::new(),
+            image_textures: HashMap::new(),
+            svg_textures: HashMap::new(),
+            svg_raster_cache: HashMap::new(),
+            retained: RetainedScene::default(),
+            damage: DamageTracker::default(),
+            scratch_quads: Vec::new(),
+            last_uploaded_quads: Vec::new(),
+            scratch_batches: Vec::new(),
+            scratch_batch_bounds: Vec::new(),
+            next_rev: 1,
+            resource_topology_rev: 1,
+            last_damage_pct: 100.0,
+            last_batches: 0,
+            last_quad_uploaded_bytes: 0,
+            svgs_uploaded: 0,
+            no_cache,
+            target,
+        }
+    }
+
+    fn sync_svgs(&mut self, ctx: &Context, dirty_res: &mut std::collections::HashSet<Node>) {
+        self.svg_textures
+            .retain(|node, _| ctx.svgs.borrow().contains_key(node));
+        if self.no_cache {
+            self.svg_raster_cache.clear();
+        } else {
+            self.svg_raster_cache
+                .retain(|_, s| Arc::strong_count(s) > 1);
+        }
+        let scale = ctx.scale_factor.max(0.1);
+        for (node, (svg_data, fit)) in ctx.svgs.borrow().iter() {
+            let Some(computed) = node.get_computed(ctx) else {
+                continue;
+            };
+            let tw = ((computed.w * scale).round() as u32).max(1);
+            let th = ((computed.h * scale).round() as u32).max(1);
+            let needs = self.svg_textures.get(node).is_none_or(|r| {
+                r.svg_id != svg_data.id || r.fit != *fit || r.width != tw || r.height != th
+            });
+            if !needs {
+                continue;
+            }
+            if !self.no_cache
+                && let Some(shared) = self
+                    .svg_raster_cache
+                    .get(&(svg_data.id, tw, th, *fit))
+                    .cloned()
+            {
+                self.svg_textures.insert(
+                    *node,
+                    SvgGpuResource {
+                        shared,
+                        svg_id: svg_data.id,
+                        width: tw,
+                        height: th,
+                        fit: *fit,
+                    },
+                );
+                dirty_res.insert(*node);
+                continue;
+            }
+            if let Some(pixmap) = svg_data.render_to_pixmap(tw, th, *fit) {
+                self.svgs_uploaded += 1;
+                self.next_rev = self.next_rev.wrapping_add(1);
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("SVG Rendered Texture"),
+                    size: wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                });
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    pixmap.data(),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4 * tw),
+                        rows_per_image: Some(th),
+                    },
+                    wgpu::Extent3d {
+                        width: tw,
+                        height: th,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                let view = texture.create_view(&Default::default());
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("SVG Bind Group"),
+                    layout: &self.pipelines.texture_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(
+                                &self.pipelines.texture_sampler,
+                            ),
+                        },
+                    ],
+                });
+                let shared = Arc::new(SvgSharedTexture {
+                    texture,
+                    _view: view,
+                    bind_group,
+                    revision: self.next_rev,
+                });
+                if !self.no_cache {
+                    self.svg_raster_cache
+                        .insert((svg_data.id, tw, th, *fit), Arc::clone(&shared));
+                }
+                self.svg_textures.insert(
+                    *node,
+                    SvgGpuResource {
+                        shared,
+                        svg_id: svg_data.id,
+                        width: tw,
+                        height: th,
+                        fit: *fit,
+                    },
+                );
+                dirty_res.insert(*node);
+            }
+        }
+    }
+
+    fn render(&mut self, ctx: &mut Context) -> (Vec<[u8; 4]>, (u32, u32, u32, bool)) {
+        let (px, stats) = self.render_inner(ctx, true);
+        (px.unwrap(), stats)
+    }
+
+    fn render_no_readback(&mut self, ctx: &mut Context) -> (u32, u32, u32, bool) {
+        self.render_inner(ctx, false).1
+    }
+
+    fn render_inner(
+        &mut self,
+        ctx: &mut Context,
+        readback_pixels: bool,
+    ) -> (Option<Vec<[u8; 4]>>, (u32, u32, u32, bool)) {
+        let (w, h) = (self.w, self.h);
+        ctx.compute_layout(w as f32, h as f32);
+        ctx.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+        });
+
+        let text_out = self.text_batch.prepare(
+            &self.device,
+            &self.queue,
+            &mut self.atlas,
+            &self.pipelines.text_bind_group_layout,
+            ctx,
+            self.no_cache,
+        );
+
+        let view = self.target.create_view(&Default::default());
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+
+        let prev_rev = self.next_rev;
+        let prev_canvas: HashMap<Node, u64> = self
+            .canvas_textures
+            .iter()
+            .map(|(&n, r)| (n, r.revision))
+            .collect();
+        let (canvases_painted, _) = sync_canvas_textures(
+            &self.device,
+            &self.queue,
+            &self.pipelines.texture_bind_group_layout,
+            &self.pipelines.texture_sampler,
+            &mut self.canvas_textures,
+            &mut self.next_rev,
+            self.no_cache,
+            true,
+            ctx,
+            &mut encoder,
+        );
+        let mut dirty_res = std::collections::HashSet::new();
+        for (&n, r) in &self.canvas_textures {
+            if prev_canvas.get(&n) != Some(&r.revision) {
+                dirty_res.insert(n);
+            }
+        }
+        self.sync_svgs(ctx, &mut dirty_res);
+        if self.next_rev != prev_rev {
+            self.resource_topology_rev = self.resource_topology_rev.wrapping_add(1);
+        }
+
+        let cmds: Vec<_> = ctx.render_list().collect();
+        let mut blur_redrawn = 0;
+        let mut blur_cached = 0;
+        let mut backdrop_cached = false;
+
+        let mut quads = std::mem::take(&mut self.scratch_quads);
+        let mut batches = std::mem::take(&mut self.scratch_batches);
+        let mut batch_bounds = std::mem::take(&mut self.scratch_batch_bounds);
+
+        let mut dirty_nodes = dirty_res;
+        collect_dirty_damage_nodes(ctx, &self.retained, &text_out, &cmds, &mut dirty_nodes);
+        if let Some(patch_res) = try_retain_and_patch_scene(
+            &mut self.retained,
+            ctx,
+            &cmds,
+            &text_out,
+            &self.text_batch.retained_ranges,
+            w,
+            h,
+            self.resource_topology_rev,
+            self.no_cache,
+            &self.canvas_textures,
+            &self.image_textures,
+            &self.svg_textures,
+            &mut quads,
+            &mut batches,
+            &mut batch_bounds,
+            &self.quad_batch,
+            &mut self.last_uploaded_quads,
+            &self.queue,
+        ) {
+            self.last_quad_uploaded_bytes = 0;
+            blur_cached = patch_res.blur_cached;
+            compute_batch_bounds(
+                &batches,
+                &quads,
+                &self.text_batch.scratch_instances,
+                w,
+                h,
+                &mut batch_bounds,
+            );
+            let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
+            let (dmg_pct, _) = execute_single_pass_with_damage(
+                &mut encoder,
+                &self.device,
+                &self.pipelines,
+                &mut self.scene,
+                &mut self.damage,
+                &view,
+                &batches,
+                &batch_bounds,
+                w,
+                h,
+                ctx.scale_factor.max(0.1),
+                self.atlas.generation,
+                self.no_cache,
+                ctx,
+                &cmds,
+                &dirty_nodes,
+                &group_rects,
+                &self.text_batch.bind_group,
+                &self.quad_batch.buffer,
+                &self.canvas_textures,
+                &self.image_textures,
+                &self.svg_textures,
+                &self.content_blur.slots,
+                None,
+            );
+            self.last_damage_pct = dmg_pct;
+            self.last_batches = batches.len();
+        } else {
+            let plan = content_blur::plan(ctx, &cmds, w, h);
+            let all_items: Vec<Item>;
+            let top: &[Item] = match &plan {
+                Some(plan) => &plan.top,
+                None => {
+                    all_items = (0..cmds.len()).map(Item::Cmd).collect();
+                    &all_items
+                }
+            };
+            let first_vibrancy = top.iter().position(|item| match *item {
+                Item::Cmd(i) => has_backdrop_blur(ctx, &cmds[i]),
+                Item::Group(_) => false,
+            });
+
+            quads.clear();
+            let mut group_batches = Vec::new();
+            if let Some(plan) = &plan {
+                self.content_blur.prepare(
+                    &self.device,
+                    &self.pipelines.texture_bind_group_layout,
+                    &self.pipelines.texture_sampler,
+                    w,
+                    h,
+                    &plan.groups,
+                );
+                evaluate_blur_group_caches(
+                    plan,
+                    &cmds,
+                    ctx,
+                    self.atlas.generation,
+                    self.no_cache,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &mut self.content_blur,
+                );
+                for (g, group) in plan.groups.iter().enumerate() {
+                    let mut b = Vec::new();
+                    if group.is_visible() && self.content_blur.is_group_dirty(g) {
+                        prepare_items(
+                            &group.items,
+                            group.unclip,
+                            &cmds,
+                            Some(plan),
+                            &self.content_blur,
+                            w,
+                            h,
+                            &self.text_batch.retained_ranges,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            ctx,
+                            &mut quads,
+                            &mut b,
+                        );
+                    }
+                    group_batches.push(b);
+                }
+            }
+
+            if let Some(split_idx) = first_vibrancy {
+                self.retained.valid = false;
+                self.damage.invalidate();
+                let mut pass1 = Vec::new();
+                let mut pass3 = Vec::new();
+                for (items, b) in [
+                    (&top[..split_idx], &mut pass1),
+                    (&top[split_idx..], &mut pass3),
+                ] {
+                    prepare_items(
+                        items,
+                        None,
+                        &cmds,
+                        plan.as_ref(),
+                        &self.content_blur,
+                        w,
+                        h,
+                        &self.text_batch.retained_ranges,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        ctx,
+                        &mut quads,
+                        b,
+                    );
+                }
+                self.last_quad_uploaded_bytes = upload_quads_diff(
+                    &mut self.quad_batch,
+                    &self.device,
+                    &self.queue,
+                    &quads,
+                    &mut self.last_uploaded_quads,
+                    self.no_cache,
+                );
+                if let Some(plan) = &plan {
+                    (blur_redrawn, blur_cached) = encode_blur_groups(
+                        &mut encoder,
+                        plan,
+                        &group_batches,
+                        w,
+                        h,
+                        &self.pipelines,
+                        &self.text_batch.bind_group,
+                        &self.quad_batch.buffer,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &mut self.content_blur,
+                        None,
+                    );
+                }
+
+                let bg_sig = batches_signature(
+                    (w as u64) << 32 | h as u64,
+                    &pass1,
+                    &quads,
+                    &self.text_batch.scratch_instances,
+                    self.atlas.generation,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &self.content_blur.slots,
+                );
+                if !self.no_cache && self.scene_signature == Some(bg_sig) {
+                    backdrop_cached = true;
+                } else {
+                    {
+                        let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &self.scene.view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                        execute_draw_batches(
+                            &mut sp,
+                            &pass1,
+                            w,
+                            h,
+                            None,
+                            &self.pipelines,
+                            &self.pipelines.dummy_solid_bind_group,
+                            &self.text_batch.bind_group,
+                            &self.quad_batch.buffer,
+                            &self.canvas_textures,
+                            &self.image_textures,
+                            &self.svg_textures,
+                            &self.content_blur.slots,
+                            None,
+                        );
+                    }
+                    self.blur.execute(&mut encoder, w, h);
+                    self.scene_signature = Some(bg_sig);
+                }
+
+                let blurred_bg = self
+                    .blur
+                    .solid_bind_group()
+                    .unwrap_or(&self.pipelines.dummy_solid_bind_group);
+                let mut fp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::DontCare(unsafe {
+                                wgpu::LoadOpDontCare::enabled()
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+                fp.set_scissor_rect(0, 0, w, h);
+                fp.set_pipeline(&self.pipelines.blit);
+                fp.set_bind_group(0, &self.scene.blit_bind_group, &[]);
+                fp.draw(0..3, 0..1);
+                execute_draw_batches(
+                    &mut fp,
+                    &pass3,
+                    w,
+                    h,
+                    None,
+                    &self.pipelines,
+                    blurred_bg,
+                    &self.text_batch.bind_group,
+                    &self.quad_batch.buffer,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &self.content_blur.slots,
+                    None,
+                );
+                self.last_damage_pct = 100.0;
+                self.last_batches = pass1.len() + pass3.len();
+            } else {
+                batches.clear();
+                prepare_items_retained(
+                    top,
+                    None,
+                    &cmds,
+                    plan.as_ref(),
+                    &self.content_blur,
+                    w,
+                    h,
+                    &self.text_batch.retained_ranges,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    ctx,
+                    &mut quads,
+                    &mut batches,
+                    (!self.no_cache).then_some(&mut self.retained),
+                );
+                self.last_quad_uploaded_bytes = upload_quads_diff(
+                    &mut self.quad_batch,
+                    &self.device,
+                    &self.queue,
+                    &quads,
+                    &mut self.last_uploaded_quads,
+                    self.no_cache,
+                );
+                if let Some(plan) = &plan {
+                    (blur_redrawn, blur_cached) = encode_blur_groups(
+                        &mut encoder,
+                        plan,
+                        &group_batches,
+                        w,
+                        h,
+                        &self.pipelines,
+                        &self.text_batch.bind_group,
+                        &self.quad_batch.buffer,
+                        &self.canvas_textures,
+                        &self.image_textures,
+                        &self.svg_textures,
+                        &mut self.content_blur,
+                        None,
+                    );
+                }
+                let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
+                if !self.no_cache {
+                    self.retained
+                        .finish_build(ctx, plan, w, h, self.resource_topology_rev);
+                } else {
+                    self.retained.valid = false;
+                }
+                compute_batch_bounds(
+                    &batches,
+                    &quads,
+                    &self.text_batch.scratch_instances,
+                    w,
+                    h,
+                    &mut batch_bounds,
+                );
+                let (dmg_pct, _) = execute_single_pass_with_damage(
+                    &mut encoder,
+                    &self.device,
+                    &self.pipelines,
+                    &mut self.scene,
+                    &mut self.damage,
+                    &view,
+                    &batches,
+                    &batch_bounds,
+                    w,
+                    h,
+                    ctx.scale_factor.max(0.1),
+                    self.atlas.generation,
+                    self.no_cache,
+                    ctx,
+                    &cmds,
+                    &dirty_nodes,
+                    &group_rects,
+                    &self.text_batch.bind_group,
+                    &self.quad_batch.buffer,
+                    &self.canvas_textures,
+                    &self.image_textures,
+                    &self.svg_textures,
+                    &self.content_blur.slots,
+                    None,
+                );
+                self.scene_signature = None;
+                self.last_damage_pct = dmg_pct;
+                self.last_batches = batches.len();
+            }
+        }
+
+        self.scratch_quads = quads;
+        self.scratch_batches = batches;
+        self.scratch_batch_bounds = batch_bounds;
+
+        ctx.dirty_effects.clear();
+        ctx.dirty_text.clear();
+
+        let stats = (canvases_painted, blur_redrawn, blur_cached, backdrop_cached);
+        if !readback_pixels {
+            self.queue.submit([encoder.finish()]);
+            self.device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .unwrap();
+            return (None, stats);
+        }
+
+        let bytes_per_row = (w * 4).div_ceil(256) * 256;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (bytes_per_row * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            self.target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let row = &data[(y * bytes_per_row) as usize..];
+            pixels.extend((0..w).map(|x| {
+                let i = (x * 4) as usize;
+                [row[i], row[i + 1], row[i + 2], row[i + 3]]
+            }));
+        }
+        drop(data);
+        readback.unmap();
+        (Some(pixels), stats)
+    }
+}
+
+/// A clip ends on the same pixel for text and for boxes: a box laid over
+/// text covers all that shows of it. On a scaled display, an edge snapped to
+/// a pixel comes out a hair beside it.
+#[test]
+fn test_text_and_boxes_are_clipped_to_the_same_pixels() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (120u32, 90u32);
+    let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, true);
+    let mut render = |scale: f32, edge: f32, with_text: bool, covered: bool| {
+        let mut ctx = Context::new();
+        ctx.scale_factor = scale;
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::from_rgba8(255, 255, 255, 255))
+            .apply_to_node(&mut ctx, root);
+        let clip = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(0.0).top(10.0 + edge))
+            .width(Size::px(100.0))
+            .height(Size::px(30.0))
+            .overflow(crate::style::Overflow::Hidden)
+            .apply_to_node(&mut ctx, clip);
+        root.append(&mut ctx, clip);
+        if with_text {
+            let label = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(0.0).top(-20.0))
+                .apply_to_node(&mut ctx, label);
+            label.set_text_with_userdata(
+                &mut ctx,
+                "HHHH",
+                crate::style::TextStyle {
+                    font_size: crate::style::Length::Px(80.0),
+                    color: Color::from_rgba8(0, 0, 0, 255),
+                    ..Default::default()
+                },
+            );
+            clip.append(&mut ctx, label);
+        }
+        if covered {
+            let cover = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(-2.0).top(-2.0))
+                .width(Size::px(104.0))
+                .height(Size::px(34.0))
+                .bg_color(Color::from_rgba8(255, 255, 255, 255))
+                .apply_to_node(&mut ctx, cover);
+            clip.append(&mut ctx, cover);
+        }
+        ctx.root_attach(root);
+        pipe.render(&mut ctx).0
+    };
+    for scale in [1.0, 1.2] {
+        for edge in (0..5).map(|i| i as f32 * 0.9) {
+            let mut render = |text, cover| render(scale, edge, text, cover);
+            assert!(render(true, false) != render(false, false), "no text");
+            assert!(
+                render(true, true) == render(false, true),
+                "text shows around its cover at {edge}, scale {scale}"
+            );
+        }
+    }
+}
+
+/// Fading a node repaints its subtree, also what lies outside its own ink:
+/// it may draw nothing itself, as a button that only holds an icon.
+#[test]
+fn test_parent_fade_repaints_children_outside_its_ink() {
+    let (Some((dev_c, q_c)), Some((dev_u, q_u))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (240u32, 180u32);
+    let mut cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+    // A 40px parent, with or without a background, whose child is drawn
+    // 60px to its right.
+    let scene = || {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::from_rgba8(255, 255, 255, 255))
+            .apply_to_node(&mut ctx, root);
+        let parents = [None, Some(Color::from_rgba8(40, 90, 200, 255))].map(|bg| {
+            let top = if bg.is_some() { 80.0 } else { 10.0 };
+            let mut style = Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(top))
+                .width(Size::px(40.0))
+                .height(Size::px(40.0))
+                .opacity(0.45);
+            if let Some(bg) = bg {
+                style = style.bg_color(bg);
+            }
+            let parent = ctx.create_node();
+            style.apply_to_node(&mut ctx, parent);
+            root.append(&mut ctx, parent);
+            let child = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(60.0).top(0.0))
+                .width(Size::px(20.0))
+                .height(Size::px(20.0))
+                .bg_color(Color::from_rgba8(0, 0, 0, 255))
+                .apply_to_node(&mut ctx, child);
+            parent.append(&mut ctx, child);
+            parent
+        });
+        ctx.root_attach(root);
+        (ctx, parents)
+    };
+    let (mut a, mut b) = (scene(), scene());
+    for step in 0..6 {
+        // The first frames warm the retained scene; then each parent fades.
+        if step >= 2 {
+            for (ctx, parents) in [&mut a, &mut b] {
+                parents[step % 2].update_effects(ctx, |e| e.opacity = 0.5 + step as f32 * 0.09);
+            }
+        }
+        let (px_c, _) = cached.render(&mut a.0);
+        let (px_u, _) = uncached.render(&mut b.0);
+        assert!(px_c == px_u, "stale pixels at step {step}");
+    }
+}
+
+/// Reference test (§6 of `RENDERING-ROADMAP.md`): drives an identical scene
+/// through move, fade, blur, text edit, scroll, resize, canvas repaint,
+/// foreground-over-frosted-glass update, and node removal with caches ON
+/// (`no_cache = false`) vs OFF (`MTK_NO_CACHE=1`), comparing every pixel.
+#[test]
+fn test_reference_scene_cached_matches_uncached_across_mutations() {
+    use crate::style::{Overflow, TextStyle};
+
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (240u32, 180u32);
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+    struct SceneHandles {
+        ctx: Context,
+        scroll_box: Node,
+        blurred_a: Node,
+        blurred_b: Node,
+        label_node: Node,
+        canvas_node: Node,
+        fg_pill: Node,
+    }
+
+    let setup_scene = || -> SceneHandles {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::from_rgba8(18, 20, 28, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let scroll_box = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(10.0))
+            .width(Size::px(140.0))
+            .height(Size::px(120.0))
+            .overflow(Overflow::Scroll)
+            .bg_color(Color::from_rgba8(30, 34, 48, 255))
+            .apply_to_node(&mut ctx, scroll_box);
+        root.append(&mut ctx, scroll_box);
+
+        let blurred_a = ctx.create_node();
+        Style::new()
+            .width(Size::px(110.0))
+            .height(Size::px(36.0))
+            .bg_color(Color::from_rgba8(220, 70, 90, 255))
+            .blur(3.5)
+            .apply_to_node(&mut ctx, blurred_a);
+        scroll_box.append(&mut ctx, blurred_a);
+
+        let label_node = ctx.create_node();
+        label_node.set_text_with_userdata(
+            &mut ctx,
+            "Chorus Line",
+            TextStyle {
+                font_size: crate::style::Length::Px(14.0),
+                color: Color::white,
+                ..Default::default()
+            },
+        );
+        Style::new()
+            .width(Size::px(120.0))
+            .height(Size::px(24.0))
+            .apply_to_node(&mut ctx, label_node);
+        scroll_box.append(&mut ctx, label_node);
+
+        let blurred_b = ctx.create_node();
+        Style::new()
+            .width(Size::px(110.0))
+            .height(Size::px(44.0))
+            .bg_color(Color::from_rgba8(60, 150, 240, 255))
+            .blur(5.0)
+            .apply_to_node(&mut ctx, blurred_b);
+        scroll_box.append(&mut ctx, blurred_b);
+
+        let canvas_view = pixel_canvas::<_, (), ()>(|buf: &mut PixelBuffer| {
+            buf.fill(0xFF40_C080);
+        })
+        .style(
+            Style::new()
+                .position(PositionStrategy::absolute().left(160.0).top(14.0))
+                .width(Size::px(64.0))
+                .height(Size::px(48.0)),
+        );
+        let canvas_el = canvas_view.build(&mut ctx);
+        let canvas_node = canvas_view.get_node(&canvas_el);
+        root.append(&mut ctx, canvas_node);
+
+        // Frosted-glass bar over the bottom half
+        let glass = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(8.0).top(100.0))
+            .width(Size::px(220.0))
+            .height(Size::px(68.0))
+            .bg_color(Color::from_rgba8(255, 255, 255, 35))
+            .backdrop_blur(0.8)
+            .apply_to_node(&mut ctx, glass);
+        root.append(&mut ctx, glass);
+
+        // Foreground pill above the frosted glass
+        let fg_pill = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(120.0))
+            .width(Size::px(50.0))
+            .height(Size::px(22.0))
+            .bg_color(Color::from_rgba8(250, 200, 60, 255))
+            .apply_to_node(&mut ctx, fg_pill);
+        root.append(&mut ctx, fg_pill);
+
+        SceneHandles {
+            ctx,
+            scroll_box,
+            blurred_a,
+            blurred_b,
+            label_node,
+            canvas_node,
+            fg_pill,
+        }
+    };
+
+    let mut s_cached = setup_scene();
+    let mut s_uncached = setup_scene();
+
+    type Mutator = Box<dyn Fn(&mut SceneHandles)>;
+    let steps: Vec<(&str, Mutator)> = vec![
+        ("initial", Box::new(|_| {})),
+        (
+            "foreground move over frosted glass",
+            Box::new(|s| {
+                s.fg_pill.update_effects(&mut s.ctx, |e| {
+                    e.transform.translate = [
+                        crate::style::Length::Px(40.0),
+                        crate::style::Length::Px(0.0),
+                    ];
+                });
+            }),
+        ),
+        (
+            "fade blurred group",
+            Box::new(|s| {
+                s.blurred_a.update_effects(&mut s.ctx, |e| {
+                    e.opacity = 0.45;
+                });
+            }),
+        ),
+        (
+            "change blur radius",
+            Box::new(|s| {
+                s.blurred_b.update_effects(&mut s.ctx, |e| {
+                    e.blur = 2.0;
+                });
+                let ink = s.blurred_b.get_effects(&s.ctx).unwrap();
+                s.blurred_b.set_effects(&mut s.ctx, ink);
+            }),
+        ),
+        (
+            "text edit",
+            Box::new(|s| {
+                s.label_node.set_text_with_userdata(
+                    &mut s.ctx,
+                    "Next Verse!",
+                    TextStyle {
+                        font_size: crate::style::Length::Px(15.0),
+                        color: Color::from_rgba8(140, 230, 255, 255),
+                        ..Default::default()
+                    },
+                );
+            }),
+        ),
+        (
+            "scroll container",
+            Box::new(|s| {
+                s.scroll_box.update_constraints(&mut s.ctx, |c| {
+                    c.scroll.y = 18.0;
+                });
+            }),
+        ),
+        (
+            "resize node",
+            Box::new(|s| {
+                s.blurred_a.update_constraints(&mut s.ctx, |c| {
+                    c.width = Size::px(90.0);
+                });
+            }),
+        ),
+        (
+            "canvas repaint",
+            Box::new(|s| {
+                let mut canvases = s.ctx.canvases.borrow_mut();
+                let cd = canvases.get_mut(&s.canvas_node).unwrap();
+                cd.painter = crate::ui::widgets::CanvasPainterKind::Pixel(Box::new(
+                    |buf: &mut PixelBuffer| {
+                        buf.fill(0xFFE0_5090);
+                    },
+                ));
+                cd.dirty = true;
+            }),
+        ),
+        (
+            "remove blurred node",
+            Box::new(|s| {
+                s.blurred_a.remove(&mut s.ctx);
+                s.ctx.destroy_node(s.blurred_a);
+            }),
+        ),
+    ];
+
+    for (name, mutate) in &steps {
+        mutate(&mut s_cached);
+        mutate(&mut s_uncached);
+
+        let (px_c, stats_c) = pipe_cached.render(&mut s_cached.ctx);
+        let (px_u, _stats_u) = pipe_uncached.render(&mut s_uncached.ctx);
+        assert_eq!(
+            px_c, px_u,
+            "cached vs MTK_NO_CACHE pixel mismatch at step `{name}`"
+        );
+
+        if *name == "foreground move over frosted glass" {
+            // Canvas skipped (0), 0 blur groups redrawn, 2 cached, backdrop cached (true)!
+            assert_eq!(
+                stats_c,
+                (0, 0, 2, true),
+                "expected full cache hit on `{name}`"
+            );
+        }
+    }
+
+    // Measure 20 foreground-animation frames: cached vs MTK_NO_CACHE=1.
+    let mut t_cached = std::time::Duration::ZERO;
+    let mut t_uncached = std::time::Duration::ZERO;
+    for f in 0..20 {
+        let dx = (f as f32) * 3.0;
+        for s in [&mut s_cached, &mut s_uncached] {
+            s.fg_pill.update_effects(&mut s.ctx, |e| {
+                e.transform.translate =
+                    [crate::style::Length::Px(dx), crate::style::Length::Px(0.0)];
+            });
+        }
+        let t0 = std::time::Instant::now();
+        let (px_c, _) = pipe_cached.render(&mut s_cached.ctx);
+        t_cached += t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let (px_u, _) = pipe_uncached.render(&mut s_uncached.ctx);
+        t_uncached += t1.elapsed();
+        assert_eq!(px_c, px_u);
+    }
+    eprintln!(
+        "[bench reference 20 frames] MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+        t_uncached.as_secs_f64() * 1000.0 / 20.0,
+        t_cached.as_secs_f64() * 1000.0 / 20.0,
+    );
+}
+
+#[test]
+fn test_content_blur_scrolling_hits_cache_on_moved_groups() {
+    use crate::style::TextStyle;
+
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (360u32, 420u32);
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+    let setup_lyrics = || -> (Context, Node, Vec<Node>) {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::from_rgba8(15, 18, 28, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let col = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(30.0).top(60.0))
+            .width(Size::px(300.0))
+            .height(Size::px(300.0))
+            .gap(4.0)
+            .apply_to_node(&mut ctx, col);
+        root.append(&mut ctx, col);
+
+        let mut lines = Vec::new();
+        for i in 0..12 {
+            let line = ctx.create_node();
+            line.set_text_with_userdata(
+                &mut ctx,
+                &format!("Out-of-focus lyric line {i}"),
+                TextStyle {
+                    font_size: crate::style::Length::Px(14.0),
+                    color: Color::from_rgba8(230, 236, 248, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .width(Size::px(240.0))
+                .height(Size::px(18.0))
+                .bg_color(Color::from_rgba8(40, 50, 80, 120))
+                .blur(2.5 + (i % 3) as f32)
+                .apply_to_node(&mut ctx, line);
+            col.append(&mut ctx, line);
+            lines.push(line);
+        }
+        (ctx, col, lines)
+    };
+
+    let (mut ctx_c, col_c, lines_c) = setup_lyrics();
+    let (mut ctx_u, col_u, lines_u) = setup_lyrics();
+
+    // Frame 0: initial blur populates all 12 slots.
+    let (px0_c, (_, redrawn0, cached0, _)) = pipe_cached.render(&mut ctx_c);
+    let (px0_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!((redrawn0, cached0), (12, 0));
+    assert_eq!(px0_c, px0_u);
+
+    // Integer translation: 0 redrawn, 12 cached, bit-exact pixel parity!
+    for col in [(col_c, &mut ctx_c), (col_u, &mut ctx_u)] {
+        col.0.update_effects(col.1, |e| {
+            e.transform.translate = [
+                crate::style::Length::Px(0.0),
+                crate::style::Length::Px(-14.0),
+            ];
+        });
+    }
+    let (px_int_c, (_, redrawn_int, cached_int, _)) = pipe_cached.render(&mut ctx_c);
+    let (px_int_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!((redrawn_int, cached_int), (0, 12));
+    assert_eq!(px_int_c, px_int_u);
+
+    // 20 frames of fractional spring-like scrolling: 0 redrawn, 12 cached every frame!
+    let mut t_cached = std::time::Duration::ZERO;
+    let mut t_uncached = std::time::Duration::ZERO;
+    for f in 1..=20 {
+        let shift = -30.0 + (f as f32) * 2.35;
+        for (col, ctx) in [(col_c, &mut ctx_c), (col_u, &mut ctx_u)] {
+            col.update_effects(ctx, |e| {
+                e.transform.translate = [
+                    crate::style::Length::Px(0.0),
+                    crate::style::Length::Px(shift),
+                ];
+            });
+        }
+        let t0 = std::time::Instant::now();
+        let (px_c, (_, redrawn, cached, _)) = pipe_cached.render(&mut ctx_c);
+        t_cached += t0.elapsed();
+        assert_eq!(
+            (redrawn, cached),
+            (0, 12),
+            "scroll frame {f} (shift={shift}) must hit cache on all 12 groups"
+        );
+
+        let t1 = std::time::Instant::now();
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        t_uncached += t1.elapsed();
+
+        // Sub-pixel shift of an already-blurred Gaussian stays visually indistinguishable.
+        let max_diff = px_c
+            .iter()
+            .zip(&px_u)
+            .flat_map(|(a, b)| (0..4).map(move |k| a[k].abs_diff(b[k])))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 12,
+            "sub-pixel scroll frame {f} differed by {max_diff}/255"
+        );
+    }
+    eprintln!(
+        "[bench 12 blurred lyric lines scrolling 20 frames] MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+        t_uncached.as_secs_f64() * 1000.0 / 20.0,
+        t_cached.as_secs_f64() * 1000.0 / 20.0,
+    );
+
+    // Non-translation changes (scale, sigma, text) invalidate only the affected group(s).
+    for (line, ctx) in [(lines_c[0], &mut ctx_c), (lines_u[0], &mut ctx_u)] {
+        line.update_effects(ctx, |e| {
+            e.transform.scale = [1.15, 1.15];
+        });
+    }
+    let (_, (_, redrawn_scale, cached_scale, _)) = pipe_cached.render(&mut ctx_c);
+    let _ = pipe_uncached.render(&mut ctx_u);
+    assert_eq!((redrawn_scale, cached_scale), (1, 11));
+}
+
+#[test]
+fn test_tier2_and_tier3_damage_matches_uncached_pixel_for_pixel() {
+    use crate::effects::{BackgroundClip, BoxShadow};
+    use crate::image::{ObjectFit, SvgData};
+    use crate::style::{Overflow, TextStyle};
+
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (320u32, 240u32);
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+    let heart_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>"#;
+
+    struct Handles {
+        ctx: Context,
+        csd_card: Node,
+        fade_group: Node,
+        fade_child: Node,
+        karaoke_word: Node,
+        svg_a: Node,
+        svg_b: Node,
+        big_overlay: Node,
+    }
+
+    let setup = || -> Handles {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        // Transparent CSD-like rounded card with outer drop shadow
+        let csd_card = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(12.0).top(12.0))
+            .width(Size::px(296.0))
+            .height(Size::px(216.0))
+            .corner_radius(14.0)
+            .bg_color(Color::from_rgba8(24, 26, 36, 255))
+            .box_shadow(
+                BoxShadow::new(Color::from_rgba8(0, 0, 0, 140))
+                    .offset(0.0, 4.0)
+                    .blur(8.0),
+            )
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, csd_card);
+        root.append(&mut ctx, csd_card);
+
+        // Clipped text that fits strictly inside clip (coalesced) and one that clips
+        let fit_text = ctx.create_node();
+        fit_text.set_text_with_userdata(
+            &mut ctx,
+            "Fits",
+            TextStyle {
+                font_size: crate::style::Length::Px(13.0),
+                color: Color::from_rgba8(230, 230, 240, 255),
+                ..Default::default()
+            },
+        );
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(16.0))
+            .width(Size::px(120.0))
+            .height(Size::px(24.0))
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, fit_text);
+        csd_card.append(&mut ctx, fit_text);
+
+        let clip_text = ctx.create_node();
+        clip_text.set_text_with_userdata(
+            &mut ctx,
+            "OverflowingTextClippedHere",
+            TextStyle {
+                font_size: crate::style::Length::Px(13.0),
+                color: Color::from_rgba8(200, 210, 230, 255),
+                ..Default::default()
+            },
+        );
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(44.0))
+            .width(Size::px(60.0))
+            .height(Size::px(20.0))
+            .overflow(Overflow::Hidden)
+            .apply_to_node(&mut ctx, clip_text);
+        csd_card.append(&mut ctx, clip_text);
+
+        // Duplicate SVGs sharing texture
+        let svg_a = ctx.create_node();
+        let svg_b = ctx.create_node();
+        let data =
+            SvgData::from_str_with_color(heart_svg, Color::from_rgba8(240, 90, 120, 255)).unwrap();
+        ctx.svgs
+            .borrow_mut()
+            .insert(svg_a, (data.clone(), ObjectFit::Contain));
+        ctx.svgs
+            .borrow_mut()
+            .insert(svg_b, (data, ObjectFit::Contain));
+        Style::new()
+            .position(PositionStrategy::absolute().left(200.0).top(16.0))
+            .width(Size::px(16.0))
+            .height(Size::px(16.0))
+            .apply_to_node(&mut ctx, svg_a);
+        Style::new()
+            .position(PositionStrategy::absolute().left(224.0).top(16.0))
+            .width(Size::px(16.0))
+            .height(Size::px(16.0))
+            .apply_to_node(&mut ctx, svg_b);
+        csd_card.append(&mut ctx, svg_a);
+        csd_card.append(&mut ctx, svg_b);
+
+        // Ancestor opacity fade group
+        let fade_group = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(80.0))
+            .width(Size::px(140.0))
+            .height(Size::px(40.0))
+            .bg_color(Color::from_rgba8(60, 90, 160, 255))
+            .apply_to_node(&mut ctx, fade_group);
+        let fade_child = ctx.create_node();
+        fade_child.set_text_with_userdata(
+            &mut ctx,
+            "Child",
+            TextStyle {
+                font_size: crate::style::Length::Px(14.0),
+                color: Color::from_rgba8(255, 255, 255, 255),
+                ..Default::default()
+            },
+        );
+        Style::new()
+            .width(Size::px(80.0))
+            .height(Size::px(24.0))
+            .bg_color(Color::from_rgba8(90, 140, 220, 255))
+            .apply_to_node(&mut ctx, fade_child);
+        fade_group.append(&mut ctx, fade_child);
+        csd_card.append(&mut ctx, fade_group);
+
+        // Karaoke BackgroundClip::Text word
+        let karaoke_word = ctx.create_node();
+        karaoke_word.set_text_with_userdata(
+            &mut ctx,
+            "Jesus",
+            TextStyle {
+                font_size: crate::style::Length::Px(20.0),
+                color: Color::from_rgba8(255, 255, 255, 255),
+                ..Default::default()
+            },
+        );
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(140.0))
+            .width(Size::px(80.0))
+            .height(Size::px(28.0))
+            .bg_clip(BackgroundClip::Text)
+            .bg_gradient(crate::LinearGradient::new(
+                90.0,
+                [
+                    crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                    crate::ColorStop::new(0.3, Color::from_rgba8(120, 120, 140, 255)),
+                ],
+            ))
+            .apply_to_node(&mut ctx, karaoke_word);
+        csd_card.append(&mut ctx, karaoke_word);
+
+        // Large overlay (>50% area) to trigger FullDirect fallback
+        let big_overlay = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(0.0).top(0.0))
+            .width(Size::px(260.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(40, 120, 100, 0))
+            .apply_to_node(&mut ctx, big_overlay);
+        root.append(&mut ctx, big_overlay);
+
+        Handles {
+            ctx,
+            csd_card,
+            fade_group,
+            fade_child,
+            karaoke_word,
+            svg_a,
+            svg_b,
+            big_overlay,
+        }
+    };
+
+    let mut sc = setup();
+    let mut su = setup();
+
+    // 1. WarmScene
+    let (px0_c, _) = pipe_cached.render(&mut sc.ctx);
+    let (px0_u, _) = pipe_uncached.render(&mut su.ctx);
+    assert_eq!(px0_c, px0_u, "WarmScene pixel mismatch");
+    assert!(pipe_cached.damage.scene_valid);
+    assert_eq!(
+        pipe_cached.svgs_uploaded, 1,
+        "2 identical SVGs must share 1 GPU upload"
+    );
+
+    // 2. Unchanged frame
+    let (px1_c, _) = pipe_cached.render(&mut sc.ctx);
+    let (px1_u, _) = pipe_uncached.render(&mut su.ctx);
+    assert_eq!(px1_c, px1_u, "Unchanged pixel mismatch");
+    assert_eq!(pipe_cached.last_damage_pct, 0.0);
+
+    // 3. Karaoke BackgroundClip::Text sweep -> Partial damage + Tier 2 text patch
+    for s in [&mut sc, &mut su] {
+        s.karaoke_word.update_effects(&mut s.ctx, |e| {
+            e.background = crate::Background::Linear(crate::LinearGradient::new(
+                90.0,
+                [
+                    crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                    crate::ColorStop::new(0.8, Color::from_rgba8(120, 120, 140, 255)),
+                ],
+            ));
+        });
+    }
+    let (px2_c, _) = pipe_cached.render(&mut sc.ctx);
+    let (px2_u, _) = pipe_uncached.render(&mut su.ctx);
+    assert_eq!(px2_c, px2_u, "Karaoke partial damage pixel mismatch");
+    assert!(pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 25.0);
+
+    // 4. Ancestor opacity fade -> propagates to fade_child
+    for s in [&mut sc, &mut su] {
+        s.fade_group.update_effects(&mut s.ctx, |e| {
+            e.opacity = 0.4;
+        });
+    }
+    let (px3_c, _) = pipe_cached.render(&mut sc.ctx);
+    let (px3_u, _) = pipe_uncached.render(&mut su.ctx);
+    assert_eq!(px3_c, px3_u, "Ancestor opacity fade pixel mismatch");
+    let _ = (sc.fade_child, sc.csd_card);
+
+    // 5. SVG color update on svg_a only
+    for s in [&mut sc, &mut su] {
+        let new_data =
+            SvgData::from_str_with_color(heart_svg, Color::from_rgba8(80, 220, 140, 255)).unwrap();
+        s.ctx
+            .svgs
+            .borrow_mut()
+            .insert(s.svg_a, (new_data, ObjectFit::Contain));
+    }
+    let (px4_c, _) = pipe_cached.render(&mut sc.ctx);
+    let (px4_u, _) = pipe_uncached.render(&mut su.ctx);
+    assert_eq!(px4_c, px4_u, "SVG update pixel mismatch");
+    let _ = sc.svg_b;
+
+    // 6. >50% damage -> FullDirect fallback
+    for s in [&mut sc, &mut su] {
+        s.big_overlay.update_effects(&mut s.ctx, |e| {
+            e.background = Color::from_rgba8(40, 120, 100, 180).into();
+        });
+    }
+    let (px5_c, _) = pipe_cached.render(&mut sc.ctx);
+    let (px5_u, _) = pipe_uncached.render(&mut su.ctx);
+    assert_eq!(px5_c, px5_u, "FullDirect >50% damage pixel mismatch");
+    assert_eq!(pipe_cached.last_damage_pct, 100.0);
+    assert!(!pipe_cached.damage.scene_valid);
+}
+
+#[test]
+fn test_orchestre_scale_benchmark() {
+    use crate::effects::BackgroundClip;
+    use crate::image::{ObjectFit, SvgData};
+    use crate::style::{Overflow, TextStyle};
+
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (1500u32, 975u32);
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+    let heart_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>"#;
+
+    let setup = || -> (Context, Node, Node) {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::from_rgba8(16, 16, 20, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        // 4 cards like Orchestre
+        for (x, y, cw, ch) in [
+            (21.0, 76.0, 845.0, 283.0),
+            (21.0, 374.0, 845.0, 581.0),
+            (880.0, 76.0, 600.0, 432.0),
+            (880.0, 523.0, 600.0, 432.0),
+        ] {
+            let card = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(x).top(y))
+                .width(Size::px(cw))
+                .height(Size::px(ch))
+                .corner_radius(12.0)
+                .bg_color(Color::from_rgba8(24, 24, 30, 255))
+                .overflow(Overflow::Hidden)
+                .apply_to_node(&mut ctx, card);
+            root.append(&mut ctx, card);
+        }
+
+        // 28 SVGs (many identical hearts)
+        let svg_data =
+            SvgData::from_str_with_color(heart_svg, Color::from_rgba8(220, 220, 230, 255)).unwrap();
+        for i in 0..28 {
+            let icon = ctx.create_node();
+            ctx.svgs
+                .borrow_mut()
+                .insert(icon, (svg_data.clone(), ObjectFit::Contain));
+            Style::new()
+                .position(
+                    PositionStrategy::absolute()
+                        .left(30.0 + (i % 14) as f32 * 24.0)
+                        .top(400.0 + (i / 14) as f32 * 40.0),
+                )
+                .width(Size::px(14.0))
+                .height(Size::px(14.0))
+                .apply_to_node(&mut ctx, icon);
+            root.append(&mut ctx, icon);
+        }
+
+        // 70 clipped text cells fitting in their boxes
+        for i in 0..70 {
+            let cell = ctx.create_node();
+            cell.set_text_with_userdata(
+                &mut ctx,
+                "Track Title",
+                TextStyle {
+                    font_size: crate::style::Length::Px(13.0),
+                    color: Color::from_rgba8(220, 220, 230, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(
+                    PositionStrategy::absolute()
+                        .left(49.0 + (i % 4) as f32 * 200.0)
+                        .top(420.0 + (i / 4) as f32 * 28.0),
+                )
+                .width(Size::px(180.0))
+                .height(Size::px(20.0))
+                .overflow(Overflow::Hidden)
+                .apply_to_node(&mut ctx, cell);
+            root.append(&mut ctx, cell);
+        }
+
+        // 2 blurred lyric lines
+        for i in 0..2 {
+            let l = ctx.create_node();
+            l.set_text_with_userdata(
+                &mut ctx,
+                "What's the basis?",
+                TextStyle {
+                    font_size: crate::style::Length::Px(22.0),
+                    color: Color::from_rgba8(180, 180, 190, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(
+                    PositionStrategy::absolute()
+                        .left(900.0)
+                        .top(120.0 + i as f32 * 60.0),
+                )
+                .width(Size::px(400.0))
+                .height(Size::px(36.0))
+                .blur(2.4)
+                .apply_to_node(&mut ctx, l);
+            root.append(&mut ctx, l);
+        }
+
+        // Animating progress bar + karaoke word
+        let progress = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(280.0).top(245.0))
+            .width(Size::px(120.0))
+            .height(Size::px(4.0))
+            .bg_color(Color::from_rgba8(245, 245, 250, 255))
+            .apply_to_node(&mut ctx, progress);
+        root.append(&mut ctx, progress);
+
+        let karaoke = ctx.create_node();
+        karaoke.set_text_with_userdata(
+            &mut ctx,
+            "going",
+            TextStyle {
+                font_size: crate::style::Length::Px(24.0),
+                color: Color::from_rgba8(255, 255, 255, 255),
+                ..Default::default()
+            },
+        );
+        Style::new()
+            .position(PositionStrategy::absolute().left(900.0).top(260.0))
+            .width(Size::px(120.0))
+            .height(Size::px(32.0))
+            .bg_clip(BackgroundClip::Text)
+            .bg_gradient(crate::LinearGradient::new(
+                90.0,
+                [
+                    crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                    crate::ColorStop::new(0.5, Color::from_rgba8(130, 130, 140, 255)),
+                ],
+            ))
+            .apply_to_node(&mut ctx, karaoke);
+        root.append(&mut ctx, karaoke);
+
+        (ctx, progress, karaoke)
+    };
+
+    let (mut ctx_c, prog_c, kar_c) = setup();
+    let (mut ctx_u, prog_u, kar_u) = setup();
+
+    // Warmup frame
+    let _ = pipe_cached.render(&mut ctx_c);
+    let _ = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(
+        pipe_cached.svgs_uploaded, 1,
+        "28 identical SVGs must share 1 upload"
+    );
+    let uploads_after_warmup = pipe_cached.svgs_uploaded;
+
+    let mut t_cached = std::time::Duration::ZERO;
+    let mut t_uncached = std::time::Duration::ZERO;
+    for f in 0..20 {
+        let stop = (f as f32) / 20.0;
+        for (prog, kar, ctx) in [(prog_c, kar_c, &mut ctx_c), (prog_u, kar_u, &mut ctx_u)] {
+            prog.update_effects(ctx, |e| {
+                e.transform.scale = [0.5 + stop * 0.5, 1.0];
+            });
+            kar.update_effects(ctx, |e| {
+                e.background = crate::Background::Linear(crate::LinearGradient::new(
+                    90.0,
+                    [
+                        crate::ColorStop::new(0.0, Color::from_rgba8(255, 255, 255, 255)),
+                        crate::ColorStop::new(stop, Color::from_rgba8(130, 130, 140, 255)),
+                    ],
+                ));
+            });
+        }
+        let t0 = std::time::Instant::now();
+        if f == 0 || f == 19 {
+            let (px_c, _) = pipe_cached.render(&mut ctx_c);
+            t_cached += t0.elapsed();
+            let t1 = std::time::Instant::now();
+            let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+            t_uncached += t1.elapsed();
+            assert_eq!(px_c, px_u, "Orchestre-scale frame {f} mismatch");
+        } else {
+            let _ = pipe_cached.render_no_readback(&mut ctx_c);
+            t_cached += t0.elapsed();
+            let t1 = std::time::Instant::now();
+            let _ = pipe_uncached.render_no_readback(&mut ctx_u);
+            t_uncached += t1.elapsed();
+        }
+    }
+    assert_eq!(pipe_cached.svgs_uploaded, uploads_after_warmup);
+    assert!(
+        pipe_cached.last_batches < 45,
+        "expected text scissor coalescing (<45 batches), got {}",
+        pipe_cached.last_batches
+    );
+    assert!(
+        pipe_cached.last_damage_pct < 5.0,
+        "expected localized damage (<5%), got {:.2}%",
+        pipe_cached.last_damage_pct
+    );
+    assert!(
+        pipe_cached.text_batch.last_uploaded_bytes < 2048,
+        "expected partial text upload (<2048B), got {}B",
+        pipe_cached.text_batch.last_uploaded_bytes
+    );
+    assert!(
+        pipe_cached.last_quad_uploaded_bytes <= 512,
+        "expected partial quad upload (<=512B), got {}B",
+        pipe_cached.last_quad_uploaded_bytes
+    );
+    eprintln!(
+        "[bench Orchestre-scale 1500x975 20 frames] batches={} damage={:.2}% svgs_uploaded={} text_upload={}B quad_upload={}B | MTK_NO_CACHE=1 avg {:.2}ms/frame vs cached avg {:.2}ms/frame",
+        pipe_cached.last_batches,
+        pipe_cached.last_damage_pct,
+        pipe_cached.svgs_uploaded,
+        pipe_cached.text_batch.last_uploaded_bytes,
+        pipe_cached.last_quad_uploaded_bytes,
+        t_uncached.as_secs_f64() * 1000.0 / 20.0,
+        t_cached.as_secs_f64() * 1000.0 / 20.0,
+    );
+}
+
+#[test]
+fn test_wgpu_canvas_without_view_formats_no_validation_error() {
+    use crate::ui::widgets::{PaintContext, WgpuPainter, wgpu_canvas};
+
+    #[derive(Clone)]
+    struct DummyWgpuPainter;
+    impl WgpuPainter for DummyWgpuPainter {
+        fn init(
+            &mut self,
+            _device: &wgpu::Device,
+            _queue: &wgpu::Queue,
+            format: wgpu::TextureFormat,
+        ) {
+            assert_eq!(format, wgpu::TextureFormat::Rgba8Unorm);
+        }
+        fn paint(&mut self, ctx: &mut PaintContext) {
+            let _pass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: ctx.target,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::RED),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                ..Default::default()
+            });
+        }
+    }
+
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let config = wgpu::SurfaceConfiguration {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        width: 64,
+        height: 64,
+        present_mode: wgpu::PresentMode::Fifo,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let pipelines = Pipelines::new(&device, &config);
+    let mut ctx = Context::new();
+    let view = wgpu_canvas::<_, (), ()>(DummyWgpuPainter)
+        .premultiplied(true)
+        .style(Style::new().width(Size::px(64.)).height(Size::px(64.)));
+    let el = view.build(&mut ctx);
+    let node = view.get_node(&el);
+    ctx.root_attach(node);
+    ctx.compute_layout(64.0, 64.0);
+
+    let mut canvas_textures = HashMap::new();
+    let mut next_rev = 1u64;
+    let mut encoder = device.create_command_encoder(&Default::default());
+    let (painted, _) = sync_canvas_textures(
+        &device,
+        &queue,
+        &pipelines.texture_bind_group_layout,
+        &pipelines.texture_sampler,
+        &mut canvas_textures,
+        &mut next_rev,
+        false,
+        false, // supports_view_formats = false (OpenGL ES / RenderDoc)
+        &ctx,
+        &mut encoder,
+    );
+    assert_eq!(painted, 1);
+    assert_eq!(canvas_premultiplied_mode(&ctx, node, &canvas_textures), 1.0);
+    queue.submit([encoder.finish()]);
+    let err = pollster::block_on(scope.pop());
+    assert!(err.is_none(), "unexpected validation error: {err:?}");
+}
+
+#[test]
+fn test_parent_bg_skips_text_upload_and_child_add_remove_stays_partial() {
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, 400, 400, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, 400, 400, true);
+
+    let setup = || {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(400.0))
+            .height(Size::px(400.0))
+            .bg_color(Color::from_rgba8(24, 24, 28, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let card = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(20.0))
+            .width(Size::px(160.0))
+            .height(Size::px(120.0))
+            .bg_color(Color::from_rgba8(40, 40, 48, 255))
+            .border(1.0, Color::from_rgba8(80, 80, 90, 255))
+            .apply_to_node(&mut ctx, card);
+        root.append(&mut ctx, card);
+
+        let mut texts = Vec::new();
+        for i in 0..3 {
+            let t = ctx.create_node();
+            t.set_text(&mut ctx, &format!("Line {i}"));
+            t.set_text_with_userdata(
+                &mut ctx,
+                &format!("Line {i}"),
+                crate::style::TextStyle {
+                    font_size: crate::style::Length::Px(14.0),
+                    color: Color::from_rgba8(240, 240, 245, 255),
+                    ..Default::default()
+                },
+            );
+            Style::new()
+                .position(
+                    PositionStrategy::absolute()
+                        .left(10.0)
+                        .top(10.0 + i as f32 * 26.0),
+                )
+                .width(Size::px(120.0))
+                .height(Size::px(20.0))
+                .apply_to_node(&mut ctx, t);
+            card.append(&mut ctx, t);
+            texts.push(t);
+        }
+
+        let list = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(170.0))
+            .width(Size::px(180.0))
+            .height(Size::px(180.0))
+            .bg_color(Color::from_rgba8(32, 32, 38, 255))
+            .overflow(crate::style::Overflow::Hidden)
+            .apply_to_node(&mut ctx, list);
+        root.append(&mut ctx, list);
+
+        let row_a = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(10.0))
+            .width(Size::px(100.0))
+            .height(Size::px(30.0))
+            .bg_color(Color::from_rgba8(90, 130, 200, 255))
+            .apply_to_node(&mut ctx, row_a);
+        list.append(&mut ctx, row_a);
+
+        (ctx, card, texts, list)
+    };
+
+    let (mut ctx_c, card_c, texts_c, list_c) = setup();
+    let (mut ctx_u, card_u, texts_u, list_u) = setup();
+
+    // Warmup
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u);
+
+    // 1. Changing parent card bg_color / border_color must NOT upload text.
+    for (card, ctx) in [(card_c, &mut ctx_c), (card_u, &mut ctx_u)] {
+        card.update_effects(ctx, |e| {
+            e.background = crate::Background::Color(Color::from_rgba8(55, 55, 65, 255));
+            e.border.color = Color::from_rgba8(120, 140, 180, 255);
+        });
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "parent bg change pixel mismatch");
+    assert_eq!(
+        pipe_cached.text_batch.last_uploaded_bytes, 0,
+        "parent bg/border change must not trigger text uploads"
+    );
+
+    // 2. Updating multiple adjacent text nodes coalesces uploads and matches pixel-for-pixel.
+    for (texts, ctx) in [(&texts_c, &mut ctx_c), (&texts_u, &mut ctx_u)] {
+        for (i, &t) in texts.iter().enumerate() {
+            t.set_text(ctx, &format!("Edit {i}"));
+        }
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "multi-text update pixel mismatch");
+    assert!(pipe_cached.text_batch.last_uploaded_bytes > 0);
+
+    // 3. Adding a clipped child inside list stays on Partial damage (<50%) and matches pixel-for-pixel.
+    let mut added_c = None;
+    for (i, (list, ctx)) in [(list_c, &mut ctx_c), (list_u, &mut ctx_u)]
+        .into_iter()
+        .enumerate()
+    {
+        let row_b = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(50.0))
+            .width(Size::px(100.0))
+            .height(Size::px(30.0))
+            .bg_color(Color::from_rgba8(200, 110, 90, 255))
+            .apply_to_node(ctx, row_b);
+        list.append(ctx, row_b);
+        if i == 0 {
+            added_c = Some(row_b);
+        }
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "child add pixel mismatch");
+    assert!(
+        pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+        "child add should use Partial damage, got {:.2}%",
+        pipe_cached.last_damage_pct
+    );
+
+    // 4. Removing the added child also stays on Partial damage and matches pixel-for-pixel.
+    added_c.unwrap().remove(&mut ctx_c);
+    let last_u = list_u.last_child(&ctx_u).unwrap();
+    last_u.remove(&mut ctx_u);
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "child remove pixel mismatch");
+    assert!(
+        pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+        "child remove should use Partial damage, got {:.2}%",
+        pipe_cached.last_damage_pct
+    );
+}
+
+#[test]
+fn test_scrollbar_scroll_and_style_change_match_uncached_pixel_for_pixel() {
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, 400, 400, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, 400, 400, true);
+
+    let setup = || {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(400.0))
+            .height(Size::px(400.0))
+            .bg_color(Color::from_rgba8(245, 245, 248, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let scroll_box = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(20.0))
+            .width(Size::px(200.0))
+            .height(Size::px(200.0))
+            .bg_color(Color::from_rgba8(255, 255, 255, 255))
+            .overflow(crate::style::Overflow::Scroll)
+            .apply_to_node(&mut ctx, scroll_box);
+        scroll_box.set_scrollbar_style(
+            &mut ctx,
+            crate::ScrollbarStyle {
+                width: 6.0,
+                margin: 4.0,
+                gap: 3.0,
+                thumb_color: Color::from_rgba8(140, 140, 150, 255),
+                track_color: Some(Color::from_rgba8(230, 230, 235, 255)),
+                visibility: crate::style::ScrollbarVisibility::Auto,
+                ..Default::default()
+            },
+        );
+        root.append(&mut ctx, scroll_box);
+
+        // Child content leaves a right gap before the scrollbar strip (matching Artist card).
+        for i in 0..8 {
+            let row = ctx.create_node();
+            Style::new()
+                .position(
+                    PositionStrategy::absolute()
+                        .left(10.0)
+                        .top(10.0 + i as f32 * 60.0),
+                )
+                .width(Size::px(150.0))
+                .height(Size::px(45.0))
+                .bg_color(Color::from_rgba8(
+                    40 + i as u8 * 20,
+                    100,
+                    200 - i as u8 * 15,
+                    255,
+                ))
+                .apply_to_node(&mut ctx, row);
+            scroll_box.append(&mut ctx, row);
+        }
+
+        (ctx, scroll_box)
+    };
+
+    let (mut ctx_c, sb_c) = setup();
+    let (mut ctx_u, sb_u) = setup();
+
+    // Warmup at top
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u);
+
+    // Scroll to middle, bottom, and back to top
+    for y in [100.0f32, 250.0, 0.0] {
+        sb_c.update_constraints(&mut ctx_c, |c| c.scroll.y = y);
+        sb_u.update_constraints(&mut ctx_u, |c| c.scroll.y = y);
+        let (px_c, _) = pipe_cached.render(&mut ctx_c);
+        let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+        assert_eq!(px_c, px_u, "scrollbar mismatch at scroll.y={y}");
+        assert!(
+            pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+            "scroll.y={y} should use Partial damage, got {:.2}%",
+            pipe_cached.last_damage_pct
+        );
+    }
+
+    // Scrollbar style change must also match uncached pixel-for-pixel
+    for (sb, ctx) in [(sb_c, &mut ctx_c), (sb_u, &mut ctx_u)] {
+        sb.update_scrollbar_style(ctx, |s| {
+            s.thumb_color = Color::from_rgba8(30, 120, 230, 255);
+        });
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "scrollbar style change pixel mismatch");
+    assert!(
+        pipe_cached.last_damage_pct > 0.0 && pipe_cached.last_damage_pct < 50.0,
+        "scrollbar style change should use Partial damage, got {:.2}%",
+        pipe_cached.last_damage_pct
+    );
+}
+
+#[test]
+fn test_zero_opacity_culls_hidden_draws_blur_canvas_text_and_scrollbars() {
+    use crate::image::{ObjectFit, SvgData};
+    use crate::ui::widgets::{PixelBuffer, PixelPainter, pixel_canvas};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone)]
+    struct CountingPainter(Arc<AtomicUsize>);
+    impl PixelPainter for CountingPainter {
+        fn paint(&mut self, buf: &mut PixelBuffer) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            buf.fill(0xff78_b414);
+            buf.request_frame();
+        }
+    }
+
+    let Some((dev_c, q_c)) = test_gpu() else {
+        return;
+    };
+    let Some((dev_u, q_u)) = test_gpu() else {
+        return;
+    };
+    let mut pipe_cached = OffscreenReferencePipe::new(dev_c, q_c, 400, 400, false);
+    let mut pipe_uncached = OffscreenReferencePipe::new(dev_u, q_u, 400, 400, true);
+
+    let heart_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14"><circle cx="7" cy="7" r="5" fill="currentColor"/></svg>"#;
+
+    let setup = |paints: Arc<AtomicUsize>| {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(400.0))
+            .height(Size::px(400.0))
+            .bg_color(Color::from_rgba8(245, 245, 248, 255))
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+
+        let visible_card = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(20.0))
+            .width(Size::px(120.0))
+            .height(Size::px(80.0))
+            .bg_color(Color::from_rgba8(30, 80, 160, 255))
+            .apply_to_node(&mut ctx, visible_card);
+        root.append(&mut ctx, visible_card);
+
+        let hidden_isle = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(160.0).top(20.0))
+            .width(Size::px(200.0))
+            .height(Size::px(260.0))
+            .bg_color(Color::from_rgba8(220, 40, 40, 255))
+            .overflow(crate::style::Overflow::Scroll)
+            .apply_to_node(&mut ctx, hidden_isle);
+        hidden_isle.set_scrollbar_style(
+            &mut ctx,
+            crate::ScrollbarStyle {
+                width: 8.0,
+                margin: 4.0,
+                thumb_color: Color::from_rgba8(100, 100, 110, 255),
+                track_color: Some(Color::from_rgba8(210, 210, 220, 255)),
+                visibility: crate::style::ScrollbarVisibility::Always,
+                ..Default::default()
+            },
+        );
+        root.append(&mut ctx, hidden_isle);
+
+        let blurred = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(10.0))
+            .width(Size::px(150.0))
+            .height(Size::px(40.0))
+            .bg_color(Color::from_rgba8(50, 50, 60, 255))
+            .blur(4.0)
+            .apply_to_node(&mut ctx, blurred);
+        hidden_isle.append(&mut ctx, blurred);
+
+        let hidden_text = ctx.create_node();
+        hidden_text.set_text(&mut ctx, "Hidden text");
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(60.0))
+            .width(Size::px(140.0))
+            .height(Size::px(24.0))
+            .apply_to_node(&mut ctx, hidden_text);
+        hidden_isle.append(&mut ctx, hidden_text);
+
+        let svg_node = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(95.0))
+            .width(Size::px(20.0))
+            .height(Size::px(20.0))
+            .apply_to_node(&mut ctx, svg_node);
+        ctx.svgs.borrow_mut().insert(
+            svg_node,
+            (
+                SvgData::from_str_with_color(heart_svg, Color::black).unwrap(),
+                ObjectFit::Contain,
+            ),
+        );
+        hidden_isle.append(&mut ctx, svg_node);
+
+        let canvas_view = pixel_canvas::<_, (), ()>(CountingPainter(paints)).style(
+            Style::new()
+                .position(PositionStrategy::absolute().left(10.0).top(130.0))
+                .width(Size::px(60.0))
+                .height(Size::px(60.0)),
+        );
+        let canvas_el = canvas_view.build(&mut ctx);
+        let canvas_node = canvas_view.get_node(&canvas_el);
+        hidden_isle.append(&mut ctx, canvas_node);
+
+        let tall = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(10.0).top(200.0))
+            .width(Size::px(120.0))
+            .height(Size::px(300.0))
+            .bg_color(Color::from_rgba8(60, 140, 200, 255))
+            .apply_to_node(&mut ctx, tall);
+        hidden_isle.append(&mut ctx, tall);
+
+        (ctx, hidden_isle, hidden_text)
+    };
+
+    let paints_c = Arc::new(AtomicUsize::new(0));
+    let paints_u = Arc::new(AtomicUsize::new(0));
+    let (mut ctx_c, isle_c, text_c) = setup(Arc::clone(&paints_c));
+    let (mut ctx_u, isle_u, text_u) = setup(Arc::clone(&paints_u));
+
+    // 1. Visible (opacity 1.0)
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "opacity 1.0 mismatch");
+
+    // 2. Half opacity (scrollbar & children fade smoothly)
+    for (isle, ctx) in [(isle_c, &mut ctx_c), (isle_u, &mut ctx_u)] {
+        isle.update_effects(ctx, |e| e.opacity = 0.5);
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "opacity 0.5 mismatch");
+
+    // 3. Hidden (opacity 0.0)
+    for (isle, ctx) in [(isle_c, &mut ctx_c), (isle_u, &mut ctx_u)] {
+        isle.update_effects(ctx, |e| e.opacity = 0.0);
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "opacity 0.0 mismatch");
+
+    // Mutate hidden text and scroll while hidden -> 0 canvas paints, 0 text upload, 0% damage
+    let paints_before = paints_c.load(Ordering::Relaxed);
+    for (isle, txt, ctx) in [(isle_c, text_c, &mut ctx_c), (isle_u, text_u, &mut ctx_u)] {
+        txt.set_text(ctx, "Mutated hidden");
+        isle.update_constraints(ctx, |c| c.scroll.y = 80.0);
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "hidden mutation mismatch");
+    assert_eq!(paints_c.load(Ordering::Relaxed), paints_before);
+    assert_eq!(pipe_cached.text_batch.last_uploaded_bytes, 0);
+    assert_eq!(pipe_cached.last_damage_pct, 0.0);
+
+    // 4. Restore visibility (opacity 1.0) -> reappears cleanly pixel-for-pixel
+    for (isle, ctx) in [(isle_c, &mut ctx_c), (isle_u, &mut ctx_u)] {
+        isle.update_effects(ctx, |e| e.opacity = 1.0);
+    }
+    let (px_c, _) = pipe_cached.render(&mut ctx_c);
+    let (px_u, _) = pipe_uncached.render(&mut ctx_u);
+    assert_eq!(px_c, px_u, "restored opacity 1.0 mismatch");
+}
