@@ -1,5 +1,6 @@
 use super::*;
-use crate::ui::widgets::text;
+use crate::ui::{Event, widgets::text};
+use winit::dpi::PhysicalSize;
 
 /// A window opens within its min and max sizes: one asked to be
 /// 600 × 600 with a 970 × 630 minimum opens at 970 × 630, not at a size
