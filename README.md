@@ -5,121 +5,223 @@
 
 </div>
 
-MTK is a declarative, retained-mode GUI toolkit for Rust. It pairs an Elm-inspired functional interface with a custom Flexbox layout engine, native WGPU hardware rendering, and Parley typography.
+MTK is a GUI toolkit for Rust. You describe the interface as a function of your state, and MTK keeps the real elements between frames and changes only what differs. It draws everything itself on the GPU.
 
 > [!WARNING]
 > _Still experimental and under active development. Not recommended for production use._
 
----
+<div align="center">
+  <a href="https://github.com/luxluth/orchestre">
+    <img src="https://raw.github.com/luxluth/mtk/master/assets/orchestre.png" alt="Orchestre, a music player: the current song, its lyrics, a list of tracks and a visualizer" width="800" />
+  </a>
 
-## Philosophy
+_[Orchestre](https://github.com/luxluth/orchestre), a music player built with MTK_
 
-- **Declarative Views, Retained Elements**: Write functional, declarative views (`view(&state) -> impl View<State>`). MTK retains layout nodes and updates only changed properties via `rebuild()`.
-- **Primitives Over Monoliths**: Focus on flexible, unopinionated primitives rather than a rigid widget set, making it easy to build custom workstation tools, editors, and domain components.
-- **Accessible Core**: The coordinator (`Context`), layout engine (`muse.h`), typography metrics, and GPU canvas passes are public so developers can build on top of MTK without fighting the framework.
-- **Source Introspection**: Every widget tracks its call site with `#[track_caller]` for live in-tree debugging and inspection.
+</div>
 
----
+## A first window
 
-## Use the master branch
+```rust,no_run
+use mtk::ui::View;
+use mtk::ui::widgets::{button, row, text};
+use mtk::windowing::{Window, WindowAttributes};
+use mtk::{AlignItems, JustifyContent, Size, Style, ViewStyleExt, clr};
+
+#[derive(Clone)]
+enum Msg {
+    Add(i32),
+}
+
+fn update(count: &mut i32, msg: Msg) {
+    match msg {
+        Msg::Add(n) => *count += n,
+    }
+}
+
+fn view(count: &i32) -> impl View<i32, Message = Msg> + use<> {
+    row((
+        button("-").on_click(Msg::Add(-1)),
+        text(format!("{count}")),
+        button("+").on_click(Msg::Add(1)),
+    ))
+    .style(
+        Style::new()
+            .bg_color(clr!(white))
+            .width(Size::Fill)
+            .height(Size::Fill)
+            .align_items(AlignItems::Center)
+            .justify_content(JustifyContent::Center)
+            .gap(12.0),
+    )
+}
+
+fn main() {
+    Window::with(0, update, view).present_with(
+        WindowAttributes::new()
+            .with_title("Counter")
+            .with_size((300, 120).into()),
+    );
+}
+```
+
+An event sends a message, `update` changes the state, and `view` runs again. MTK compares the new view with the previous one and updates the elements that changed.
+
+## Installation
+
+MTK moves faster than its releases on crates.io, so use the `master` branch:
 
 ```toml
-# Cargo.toml
+[dependencies]
 mtk-rs = { git = "https://github.com/luxluth/mtk.git", branch = "master" }
 ```
 
-## Core Technologies
+The package is called `mtk-rs`, and the library `mtk`. It needs Rust 1.96 or later.
 
-MTK brings together proven technologies from across the systems and graphics ecosystem:
+## Working with state
 
-- **Layout**: Rust Flexbox engine
-- **Graphics**: [WGPU](https://wgpu.rs/) — Cross-platform GPU rendering targeting Vulkan, Metal, and DirectX 12.
-- **Typography**: [Parley](https://github.com/linebender/parley), [Swash](https://github.com/dfrg/swash) — Multi-font styling, dynamic font fallback, OpenType ligatures, and inline span geometry.
-- **Windowing**: [winit](https://github.com/rust-windowing/winit) — Native window creation, DPI scaling, and event handling.
-- **Images**: [zune-image](https://github.com/etemesi254/zune-image), [resvg](https://github.com/linebender/resvg) — Asynchronous streaming loader (`mtk-image-loader`) with byte-bounded LRU caching.
-- **Inspector**: [Ratatui](https://github.com/ratatui/ratatui) — Built-in terminal UI layout inspector.
+### Reusing views with lenses
 
----
-
-## Quick Start Example
-
-Below is a complete, minimal example that creates a window displaying text:
-
-```rust,no_run
-use mtk::clr;
-use mtk::style::{Edges, Size, Style};
-use mtk::ui::ViewStyleExt;
-use mtk::ui::widgets::text;
-use mtk::windowing::{Window, WindowAttributes};
-
-fn main() {
-    let mut window = Window::with(
-        (),
-        |_state, _msg: ()| {},
-        |_state| {
-            text("Hello, MTK!").style(
-                Style::new()
-                    .bg_color(clr!(white))
-                    .padding(Edges::all(10.))
-                    .width(Size::percent(1.))
-                    .height(Size::percent(1.)),
-            )
-        },
-    );
-
-    let attrs = WindowAttributes::new()
-        .with_title("Hello MTK")
-        .with_size((400, 200).into());
-
-    window.present_with(attrs);
-}
-```
-
----
-
-## State Management and Lenses
-
-MTK uses unidirectional data flow with typed messages. To decompose large application states into reusable sub-views without cloning, MTK provides **Lenses** and the **Adapter Pattern**:
+A text input edits a `String` and knows nothing about your app. A lens says which field it edits, and `adapt` turns what it sends into one of your messages:
 
 ```rust,no_run
 use mtk::Lens;
-use mtk::ui::widgets::*;
-use mtk::ui::{adapt, ViewAdaptExt, View};
+use mtk::ui::widgets::{column, input_text, text_area};
+use mtk::ui::{View, adapt};
 
 #[derive(Lens)]
-struct AppState {
-    username: String,
+struct Profile {
+    name: String,
     bio: String,
 }
 
-enum AppMsg {
-    SetUsername(String),
-    SetBio(String),
+enum Msg {
+    Name(String),
+    Bio(String),
 }
 
-fn view(state: &AppState) -> impl View<AppState, Message = AppMsg> {
+fn view(_: &Profile) -> impl View<Profile, Message = Msg> + use<> {
     column((
-        text("Profile Editor"),
-        // Adapt via the standalone helper and derived lens:
-        adapt(input_text(), AppState::username, AppMsg::SetUsername),
-        // Or adapt via method chaining extension trait:
-        text_area().adapt(AppState::bio, AppMsg::SetBio),
+        adapt(input_text().placeholder("Name"), Profile::name, Msg::Name),
+        adapt(text_area(), Profile::bio, Msg::Bio),
     ))
 }
 ```
 
----
+### Updating one part with signals
+
+Some values change many times a second, such as the position in a song. Put them in a `Signal` and read them inside a `scope`: when the signal changes, only that scope runs again, not the whole `view`.
+
+```rust,no_run
+use mtk::ui::widgets::{column, text};
+use mtk::ui::{Signal, View, scope};
+
+struct Player {
+    title: String,
+    seconds: Signal<u32>,
+}
+
+fn view(player: &Player) -> impl View<Player, Message = ()> + use<> {
+    let seconds = player.seconds.clone(); // the handle, not the value
+    column((
+        text(player.title.clone()),
+        scope(move || {
+            let s = seconds.get();
+            text(format!("{}:{:02}", s / 60, s % 60))
+        }),
+    ))
+}
+```
+
+A signal can be written from any thread. `derived` computes a value from other signals, and `#[derive(Observable)]` writes the getters and setters for you.
+
+### Doing work outside of `update`
+
+`update` can return a `Command`: a task to run on another thread, whose result comes back as a message, or an action such as copying text, moving the focus or closing the window.
+
+```rust,no_run
+use mtk::Command;
+
+enum Msg {
+    Open,
+    Opened(String),
+}
+
+fn update(notes: &mut String, msg: Msg) -> Command<Msg> {
+    match msg {
+        Msg::Open => Command::perform_async(
+            async { std::fs::read_to_string("notes.txt").unwrap_or_default() },
+            Msg::Opened,
+        ),
+        Msg::Opened(content) => {
+            *notes = content;
+            Command::none()
+        }
+    }
+}
+```
+
+## What's included
+
+- **Widgets:** buttons, checkboxes, switches, radio groups, sliders, text inputs, dropdowns, modals, tooltips, progress bars, badges and more.
+- **Layout:** flexbox and CSS grid, with `px`, `%`, `rem`, viewport units and `calc()`.
+- **Text:** rich text with styled spans, font fallback, ligatures, complex scripts and input methods.
+- **Styling:** gradients, shadows, rounded corners, 2D transforms, content blur and frosted glass.
+- **Animation:** style transitions with curves or springs, enter and exit animations, page transitions, and elements that morph from one page to the next.
+- **Large content:** virtual lists that only build the visible rows, and images loaded in the background.
+- **Drawing it yourself:** canvases for your own pixels or your own `wgpu` pipelines.
+- **Input:** clicks, drags, scrolling, keyboard shortcuts, focus and pen.
+- **Windows:** your own title bar and window controls, with resizing and tiling.
+- **Accessibility:** screen reader support through AccessKit, behind the `accessibility` feature.
+
+MTK prefers small pieces that combine well over a large set of finished widgets. The same pieces are public: you can write your own `View`, or work directly with the layout tree and the `Context` behind it.
+
+### Not there yet
+
+- An app has a single window.
+- There is no screen reader support on Android.
+
+## Platforms
+
+MTK is developed on Linux and also runs on Android. The libraries it stands on support Windows and macOS too, but MTK gets little testing there.
 
 ## Examples
 
-To run the included widget gallery:
+The gallery shows most of the widgets:
 
 ```bash
-cargo run --example widget_gallery
+cargo run --release --example widget_gallery
 ```
 
----
+A few of the others, all in [`crates/mtk/examples`](https://github.com/luxluth/mtk/tree/master/crates/mtk/examples):
 
-## Acknowledgments
+| Example | What it shows |
+|---|---|
+| `todo_app` | a small complete app |
+| `lenses` | splitting state between views |
+| `multi_page_app` | pages and the transitions between them |
+| `motion_demo`, `morph_demo` | animation |
+| `virtual_list_demo` | long lists |
+| `canvas_wgpu_demo` | your own shader in a view |
+| `csd_demo` | your own window frame |
 
-MTK is inspired by [Xilem](https://github.com/linebender/xilem) and borrows architectural concepts for reactive, declarative GUI representation and state adaptation in Rust.
+## Documentation and tools
+
+- **API documentation:** `cargo doc -p mtk-rs --no-deps --open`
+- **Layout inspector:** turn on the `debugger` feature and call `window.enable_terminal_debugger()` to browse the element tree in your terminal, with the line of code each element comes from.
+- **Frame times:** run your app with `MTK_FRAME_STATS=1` to print slow frames and where their time went.
+
+## Built on
+
+- [wgpu](https://wgpu.rs/) for graphics
+- [taffy](https://github.com/DioxusLabs/taffy) for the flexbox and grid algorithms
+- [Parley](https://github.com/linebender/parley) and [Swash](https://github.com/dfrg/swash) for text
+- [winit](https://github.com/rust-windowing/winit) for windows and input
+- [resvg](https://github.com/linebender/resvg) and [zune-image](https://github.com/etemesi254/zune-image) for images
+- [AccessKit](https://github.com/AccessKit/accesskit) for accessibility
+- [Ratatui](https://github.com/ratatui/ratatui) for the inspector
+
+MTK is inspired by [Xilem](https://github.com/linebender/xilem), and borrows from its way of describing views and adapting state.
+
+## License
+
+[MPL-2.0](https://github.com/luxluth/mtk/blob/master/LICENSE)
