@@ -55,11 +55,25 @@ pub fn build_tree_update(ctx: &mut Context, is_full: bool) -> TreeUpdate {
 
         let mut ak_node = if let Some(info) = ctx.accessibility_nodes.get(&curr) {
             let mut n = AkNode::new(info.role);
-            if let Some(label) = &info.label {
-                n.set_label(label.as_str());
+            // A text that was only given a role or a description names itself.
+            let own_text = match (&info.label, &info.value) {
+                (None, None) => curr.get_text(ctx),
+                _ => None,
+            };
+            let label = match info.role {
+                Role::Label => info.label.as_deref(),
+                _ => info.label.as_deref().or(own_text),
+            };
+            if let Some(label) = label {
+                n.set_label(label);
             }
-            if let Some(val) = &info.value {
-                n.set_value(val.as_str());
+            // A label is read from its value (see below).
+            let value = match info.role {
+                Role::Label => info.value.as_deref().or(label).or(own_text),
+                _ => info.value.as_deref(),
+            };
+            if let Some(value) = value {
+                n.set_value(value);
             }
             if let Some(desc) = &info.description {
                 n.set_description(desc.as_str());
@@ -94,8 +108,9 @@ pub fn build_tree_update(ctx: &mut Context, is_full: bool) -> TreeUpdate {
             }
             n
         } else if let Some(text) = curr.get_text(ctx) {
+            // AccessKit names a label by its value, and ignores its label.
             let mut n = AkNode::new(Role::Label);
-            n.set_label(text);
+            n.set_value(text);
             n
         } else if curr == root {
             AkNode::new(Role::Window)

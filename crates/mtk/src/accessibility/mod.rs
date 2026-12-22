@@ -10,7 +10,7 @@ mod tests;
 
 pub use info::AccessibleInfo;
 pub use tree::{build_tree_update, from_accesskit_id, to_accesskit_id};
-pub use view_ext::{AccessibleView, AccessibleViewExt};
+pub use view_ext::{AccessibleElement, AccessibleView, AccessibleViewExt};
 
 pub use accesskit::{
     Action, ActionData, ActionRequest, Node as AkNode, NodeId as AkNodeId, Role, Toggled, TreeId,

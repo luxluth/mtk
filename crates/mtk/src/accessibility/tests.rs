@@ -156,3 +156,140 @@ fn test_view_accessible_modifier() {
     my_view.teardown(&mut ctx, &mut element);
     assert!(node.get_accessible(&ctx).is_none());
 }
+
+/// Screen readers take a label's text from its value, not from its label.
+#[test]
+fn test_texts_are_read_from_their_value() {
+    use crate::ui::widgets::{column, text};
+
+    let mut ctx = Context::new();
+    let view = column((
+        text::<_, ()>("Volume"),
+        text::<_, ()>("80 %").accessible(AccessibleInfo::new(Role::Label).with_label("80 percent")),
+    ));
+    let element = View::<()>::build(&view, &mut ctx);
+    ctx.root_attach(View::<()>::get_node(&view, &element));
+    let update = build_tree_update(&mut ctx, true);
+    let read: Vec<_> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.role() == Role::Label)
+        .map(|(_, node)| node.value())
+        .collect();
+    assert_eq!(read, [Some("Volume"), Some("80 percent")]);
+}
+
+fn info_of<S, V: View<S>>(view: &V, element: &V::Element, ctx: &Context) -> AccessibleInfo {
+    let info = view.get_node(element).get_accessible(ctx);
+    info.expect("no accessible info").clone()
+}
+
+#[test]
+fn test_shortcuts_keep_what_the_widget_says() {
+    let mut ctx = Context::new();
+    let view = |label: &str, name: &str, disabled| {
+        button(label)
+            .on_click(())
+            .disabled(disabled)
+            .accessible_label(name)
+            .accessible_description("why")
+    };
+    let first = view("Reset", "Reset counter", false);
+    let mut element = View::<()>::build(&first, &mut ctx);
+    let info = info_of(&first, &element, &ctx);
+    assert_eq!(info.role, Role::Button);
+    assert_eq!(info.label.as_deref(), Some("Reset counter"));
+    assert_eq!(info.description.as_deref(), Some("why"));
+    assert!(info.actions.contains(&Action::Click));
+
+    // The button sets its own again; then only the shortcut changes.
+    let second = view("Clear", "Reset counter", true);
+    View::<()>::rebuild(&second, &first, &mut ctx, &mut element);
+    let info = info_of(&second, &element, &ctx);
+    assert_eq!(info.label.as_deref(), Some("Reset counter"));
+    assert!(info.disabled);
+    let third = view("Clear", "Clear counter", true);
+    View::<()>::rebuild(&third, &second, &mut ctx, &mut element);
+    let info = info_of(&third, &element, &ctx);
+    assert_eq!(info.label.as_deref(), Some("Clear counter"));
+    assert_eq!(info.role, Role::Button);
+
+    // Without the label, the button's own is back.
+    let fourth = button("Clear")
+        .on_click(())
+        .disabled(true)
+        .accessible_description("why");
+    View::<()>::rebuild(&fourth, &third, &mut ctx, &mut element);
+    let info = info_of(&fourth, &element, &ctx);
+    assert_eq!(info.label.as_deref(), Some("Clear"));
+}
+
+#[test]
+fn test_shortcuts_survive_an_input_that_updates_itself() {
+    use crate::ui::{Event, widgets::input_text};
+
+    let mut ctx = Context::new();
+    let view = || input_text().accessible_label("Name");
+    let first = view();
+    let mut element = View::<String>::build(&first, &mut ctx);
+    let second = view();
+    View::<String>::rebuild(&second, &first, &mut ctx, &mut element);
+    // The input sets its own metadata again while it handles events.
+    let node = View::<String>::get_node(&second, &element);
+    ctx.set_accessible(node, AccessibleInfo::new(Role::TextInput).with_value("abc"));
+    View::<String>::handle_event(
+        &second,
+        &mut element,
+        &String::new(),
+        Event::Tick { dt: 0.0 },
+        &mut ctx,
+    );
+    let info = info_of(&second, &element, &ctx);
+    assert_eq!(info.role, Role::TextInput);
+    assert_eq!(info.label.as_deref(), Some("Name"));
+    assert!(info.value.is_some());
+}
+
+#[test]
+fn test_shortcuts_on_views_that_say_nothing() {
+    use crate::ui::widgets::{column, text};
+
+    let mut ctx = Context::new();
+    let view = column((
+        column((text::<_, ()>("in"),)).accessible_label("Player"),
+        text::<_, ()>("80 %").accessible_label("80 percent"),
+        text::<_, ()>("Volume").accessible_description("of the music"),
+        text::<_, ()>("Mute").accessible_role(Role::Button),
+    ));
+    let element = View::<()>::build(&view, &mut ctx);
+    ctx.root_attach(View::<()>::get_node(&view, &element));
+    let update = build_tree_update(&mut ctx, true);
+    let read: Vec<_> = update.nodes[1..]
+        .iter()
+        .map(|(_, node)| (node.role(), node.label(), node.value()))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (Role::Group, Some("Player"), None),
+            (Role::Label, None, Some("in")),
+            (Role::Label, Some("80 percent"), Some("80 percent")),
+            (Role::Label, None, Some("Volume")),
+            (Role::Button, Some("Mute"), None),
+        ]
+    );
+}
+
+#[test]
+fn test_accessible_still_replaces_everything() {
+    let mut ctx = Context::new();
+    let view = button("Reset")
+        .on_click(())
+        .accessible(AccessibleInfo::new(Role::Link))
+        .accessible_label("Home");
+    let element = View::<()>::build(&view, &mut ctx);
+    assert_eq!(
+        info_of(&view, &element, &ctx),
+        AccessibleInfo::new(Role::Link).with_label("Home")
+    );
+}
