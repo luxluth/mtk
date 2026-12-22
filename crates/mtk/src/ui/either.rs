@@ -296,7 +296,8 @@ where
 /// Replaces `element`, built from `prev`, with one built from `new`, the
 /// other side, in the old node's place: before `next_sibling` (the old
 /// node's next sibling by default) in `parent` (its parent by default, or
-/// the root when it was the root).
+/// the root when it was the root). A side without a node leaves nothing to
+/// place the new one by: only `parent` and `next_sibling` can.
 ///
 /// Out of line on purpose: its locals hold whole elements (the new one, the
 /// old one), as large as the tree below. Inline in `rebuild`, a debug build
@@ -315,9 +316,6 @@ fn switch_side<State, Msg, A, B>(
     B: View<State, Message = Msg>,
 {
     let old_node = View::<State>::get_node(prev, element);
-    if !old_node.is_valid() {
-        return;
-    }
     let is_root = parent.is_none() && ctx.layout.root == Some(old_node.0);
     let parent = parent.or_else(|| old_node.parent(ctx));
     let next_sibling = next_sibling.or_else(|| old_node.next_sibling(ctx));

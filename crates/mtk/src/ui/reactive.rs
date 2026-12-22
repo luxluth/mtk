@@ -893,16 +893,7 @@ pub(crate) fn recompose_in_place<State, V: View<State>>(
     if let Some(parent) = parent {
         new_view.rebuild_with_parent(prev_view, ctx, inner_element, parent, next_sibling);
     } else {
-        // The root is this scope's node, or nothing while the scope has none.
-        let is_root = ctx
-            .layout
-            .root
-            .is_none_or(|root| root == old_node.0 || !ctx.layout.is_valid(root));
-        new_view.rebuild(prev_view, ctx, inner_element);
-        let new_node = new_view.get_node(inner_element);
-        if is_root && new_node != old_node {
-            ctx.root_attach(new_node);
-        }
+        crate::ui::rebuild_root(&new_view, prev_view, ctx, inner_element);
     }
     *prev_view = new_view;
 }
@@ -1789,6 +1780,211 @@ mod tests {
         assert_eq!(flyout.z_index, lifted.z_index);
         assert!(flyout.unclipped);
         assert_eq!(ctx.overlay_layer.state.root_node, Some(children[1]));
+    }
+
+    /// Rebuilds `view(false)` into `view(true)` and back, from above, and
+    /// returns the texts under `inside` each time.
+    fn toggled<V: View<()>>(
+        view: impl Fn(bool) -> V,
+        inside: impl Fn(&Context, Node) -> Node,
+    ) -> [Vec<String>; 3] {
+        let mut ctx = Context::new();
+        let (off, on) = (view(false), view(true));
+        let (mut el, root) = mount(&off, &mut ctx);
+        let before = texts(&ctx, inside(&ctx, root));
+        on.rebuild(&off, &mut ctx, &mut el);
+        let shown = texts(&ctx, inside(&ctx, root));
+        off.rebuild(&on, &mut ctx, &mut el);
+        [before, shown, texts(&ctx, inside(&ctx, root))]
+    }
+
+    #[test]
+    fn test_rebuild_mounts_content_that_starts_without_a_node_in_sequences() {
+        use crate::accessibility::AccessibleViewExt;
+        let expected = [vec!["a", "z"], vec!["a", "mid", "z"], vec!["a", "z"]];
+        let mid = |on: bool| on.then(|| label("mid"));
+        let root = |_: &Context, n: Node| n;
+
+        let in_vec = toggled(
+            |on| {
+                column(vec![
+                    label("a").boxed(),
+                    mid(on).boxed(),
+                    label("z").boxed(),
+                ])
+            },
+            root,
+        );
+        assert_eq!(in_vec, expected);
+        let accessible = toggled(
+            |on| column((label("a"), mid(on).accessible_label("m"), label("z"))),
+            root,
+        );
+        assert_eq!(accessible, expected);
+        let in_tooltip = toggled(
+            |on| {
+                let mid = crate::ui::widgets::tooltip(mid(on), "tip");
+                column((label("a"), mid, label("z")))
+            },
+            root,
+        );
+        assert_eq!(in_tooltip, expected);
+    }
+
+    #[test]
+    fn test_rebuild_switches_either_away_from_a_side_without_a_node() {
+        let either = |on: bool| {
+            if on {
+                Either::Right(label("right"))
+            } else {
+                Either::Left(None::<crate::ui::widgets::Text<()>>)
+            }
+        };
+        let expected = [vec!["a", "z"], vec!["a", "right", "z"], vec!["a", "z"]];
+        let in_tuple = toggled(|on| column((label("a"), either(on), label("z"))), |_, n| n);
+        assert_eq!(in_tuple, expected);
+        let in_vec = toggled(
+            |on| {
+                column(vec![
+                    label("a").boxed(),
+                    either(on).boxed(),
+                    label("z").boxed(),
+                ])
+            },
+            |_, n| n,
+        );
+        assert_eq!(in_vec, expected);
+        let alone = toggled(|on| column(either(on)), |_, n| n);
+        assert_eq!(alone, [vec![], vec!["right"], vec![]]);
+    }
+
+    #[test]
+    fn test_rebuild_mounts_content_that_starts_without_a_node_in_containers() {
+        use crate::ui::widgets::{csd_frame, safe_area, scroll_view};
+        let expected = [vec![], vec!["mid"], vec![]];
+        let mid = |on: bool| on.then(|| label("mid"));
+        let root = |_: &Context, n: Node| n;
+        let child = |i: usize| move |ctx: &Context, n: Node| n.children(ctx)[i];
+
+        assert_eq!(toggled(|on| scroll_view(mid(on)), root), expected);
+        assert_eq!(toggled(|on| safe_area(mid(on)), root), expected);
+        assert_eq!(toggled(|on| csd_frame(mid(on)), child(0)), expected);
+        assert_eq!(
+            toggled(|on| crate::ui::router::<_, _, ()>(0, mid(on)), root),
+            expected
+        );
+        let anchor = |on| crate::ui::overlay::<_, _, ()>(mid(on), label("fly")).is_open(true);
+        assert_eq!(
+            toggled(anchor, root),
+            [vec!["fly"], vec!["mid", "fly"], vec!["fly"]]
+        );
+        let flyout = |on| crate::ui::overlay::<_, _, ()>(label("a"), mid(on)).is_open(true);
+        assert_eq!(
+            toggled(flyout, root),
+            [vec!["a"], vec!["a", "mid"], vec!["a"]]
+        );
+        let base = |on| crate::ui::layer(mid(on), true, label("top"));
+        assert_eq!(
+            toggled(base, root),
+            [vec!["<box>"], vec!["mid", "<box>"], vec!["<box>"]]
+        );
+        let content = |on| crate::ui::layer(label("base"), true, mid(on));
+        let wrapper = |ctx: &Context, n: Node| n.children(ctx)[1].children(ctx)[1];
+        assert_eq!(toggled(content, wrapper), expected);
+    }
+
+    #[test]
+    fn test_rebuild_attaches_content_that_starts_without_a_node_at_the_root() {
+        let mut ctx = Context::new();
+        let view = |on: bool| on.then(|| label("mid"));
+        let (mut el, _) = mount(&view(false), &mut ctx);
+        for _ in 0..2 {
+            crate::ui::rebuild_root::<(), _>(&view(true), &view(false), &mut ctx, &mut el);
+            let node = View::<()>::get_node(&view(true), &el);
+            assert_eq!(node.get_text(&ctx), Some("mid"));
+            assert_eq!(ctx.layout.root, Some(node.0));
+            crate::ui::rebuild_root::<(), _>(&view(false), &view(true), &mut ctx, &mut el);
+        }
+    }
+
+    #[test]
+    fn test_rebuild_mounts_virtual_list_rows_that_start_without_a_node() {
+        let mut ctx = Context::new();
+        let list = |on: bool| {
+            crate::ui::widgets::virtual_list(vec![0, 1, 2], 20.0, move |i: usize, _: &i32| {
+                (on || i == 2).then(|| label(&i.to_string()))
+            })
+        };
+        let (off, on) = (list(false), list(true));
+        let (mut el, root) = mount(&off, &mut ctx);
+        View::<()>::rebuild(&on, &off, &mut ctx, &mut el);
+        let content = root.children(&ctx)[0];
+        assert_eq!(texts(&ctx, content), ["<box>", "0", "1", "2", "<box>"]);
+    }
+
+    #[test]
+    fn test_wrappers_follow_a_node_mounted_or_replaced_by_a_rebuild() {
+        use crate::FocusableExt;
+        use crate::accessibility::AccessibleViewExt;
+        use crate::ui::{MorphViewExt, ViewStyleExt};
+        let mut ctx = Context::new();
+        let wrapped = |on: Option<bool>| {
+            let side = on.map(|left| {
+                if left {
+                    Either::Left(label("left"))
+                } else {
+                    Either::Right(column((label("right"),)))
+                }
+            });
+            column(vec![
+                side.focusable()
+                    .accessible_label("name")
+                    .morph("hero")
+                    .style(Style::new().width(Size::px(123.0))),
+            ])
+        };
+        let mut prev = wrapped(None);
+        let (mut el, root) = mount(&prev, &mut ctx);
+        assert!(ctx.focusable_nodes.is_empty());
+
+        for on in [Some(true), Some(false), Some(true)] {
+            let next = wrapped(on);
+            next.rebuild(&prev, &mut ctx, &mut el);
+            prev = next;
+            let nodes = root.children(&ctx);
+            assert_eq!(nodes.len(), 1);
+            let width = nodes[0].get_constraints(&ctx).unwrap().width;
+            assert_eq!(width, Size::px(123.0));
+            assert!(nodes[0].get_accessible(&ctx).is_some());
+            assert_eq!(ctx.focusable_nodes, nodes);
+            assert_eq!(ctx.morph_nodes_by_id[&"hero".into()], nodes);
+        }
+    }
+
+    #[test]
+    fn test_router_and_overlay_follow_a_node_replaced_by_a_rebuild() {
+        let mut ctx = Context::new();
+        let side = |left: bool| {
+            if left {
+                Either::Left(label("left"))
+            } else {
+                Either::Right(column((label("right"),)))
+            }
+        };
+        let router = |left| crate::ui::router::<_, _, ()>(0, side(left));
+        let (mut el, root) = mount(&router(true), &mut ctx);
+        View::<()>::rebuild(&router(false), &router(true), &mut ctx, &mut el);
+        assert_eq!(root.children(&ctx), [el.current_node]);
+
+        let overlay = |left| crate::ui::overlay::<_, _, ()>(label("a"), side(left)).is_open(true);
+        let (mut el, root) = mount(&overlay(true), &mut ctx);
+        let lifted = root.children(&ctx)[1].get_constraints(&ctx).unwrap();
+        View::<()>::rebuild(&overlay(false), &overlay(true), &mut ctx, &mut el);
+        let flyout = root.children(&ctx)[1];
+        let placed = flyout.get_constraints(&ctx).unwrap();
+        assert_eq!(placed.z_index, lifted.z_index);
+        assert!(placed.unclipped);
+        assert_eq!(ctx.overlay_layer.state.root_node, Some(flyout));
     }
 
     #[test]

@@ -303,10 +303,25 @@ where
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
-        self.base_view
-            .rebuild(&prev.base_view, ctx, &mut element.base_el);
-        self.layer_view
-            .rebuild(&prev.layer_view, ctx, &mut element.layer_el);
+        let old_base = prev.base_view.get_node(&element.base_el);
+        self.base_view.rebuild_with_parent(
+            &prev.base_view,
+            ctx,
+            &mut element.base_el,
+            element.root_node,
+            element.is_mounted.then_some(element.overlay_node),
+        );
+        let base = self.base_view.get_node(&element.base_el);
+        if base != old_base && ctx.base_layer.state.root_node == Some(old_base) {
+            ctx.base_layer.state.root_node = Some(base);
+        }
+        self.layer_view.rebuild_with_parent(
+            &prev.layer_view,
+            ctx,
+            &mut element.layer_el,
+            element.content_wrapper_node,
+            None,
+        );
 
         // Sync visibility to Core Context layer stack
         let layer_node = self.layer_view.get_node(&element.layer_el);

@@ -737,8 +737,13 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
             active_style.apply_to_node(ctx, element.frame_node);
         }
 
-        self.inner
-            .rebuild(&prev.inner, ctx, &mut element.inner_element);
+        self.inner.rebuild_with_parent(
+            &prev.inner,
+            ctx,
+            &mut element.inner_element,
+            element.frame_node,
+            None,
+        );
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {

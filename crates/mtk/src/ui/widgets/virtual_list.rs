@@ -443,26 +443,41 @@ impl<T, F, V> VirtualList<T, F, V> {
             let keep_end = end_idx.min(old_end);
             let mut survivors = Vec::with_capacity(keep_end - keep_start);
             let mut old_elements = std::mem::take(&mut element.visible_elements);
-            for (idx, prev_view, mut elem) in old_elements.drain(..) {
+            // Backwards, so that each row knows the first node after it.
+            let mut next_sibling = element.bottom_spacer;
+            for (idx, prev_view, mut elem) in old_elements.drain(..).rev() {
                 if idx < start_idx || idx >= end_idx {
                     prev_view.get_node(&elem).remove(ctx);
                     prev_view.teardown(ctx, &mut elem);
                 } else if force_rebuild {
                     let new_view = self.render_fn.call(idx, self.items.as_ref());
-                    new_view.rebuild(&prev_view, ctx, &mut elem);
+                    new_view.rebuild_with_parent(
+                        &prev_view,
+                        ctx,
+                        &mut elem,
+                        element.content_node,
+                        Some(next_sibling),
+                    );
+                    let node = new_view.get_node(&elem);
+                    if node.is_valid() {
+                        next_sibling = node;
+                    }
                     survivors.push((idx, new_view, elem));
                 } else {
                     survivors.push((idx, prev_view, elem));
                 }
             }
+            survivors.reverse();
 
             let mut anchor = element.top_spacer;
             for idx in start_idx..keep_start {
                 let new_view = self.render_fn.call(idx, self.items.as_ref());
                 let elem = new_view.build(ctx);
                 let node = new_view.get_node(&elem);
-                node.put_after(ctx, anchor);
-                anchor = node;
+                if node.is_valid() {
+                    node.put_after(ctx, anchor);
+                    anchor = node;
+                }
                 element.visible_elements.push((idx, new_view, elem));
             }
             element.visible_elements.extend(survivors);
@@ -500,7 +515,13 @@ impl<T, F, V> VirtualList<T, F, V> {
             for idx in start_idx..end_idx {
                 if let Some((prev_view, mut elem)) = preserved.remove(&idx) {
                     let new_view = self.render_fn.call(idx, self.items.as_ref());
-                    new_view.rebuild(&prev_view, ctx, &mut elem);
+                    new_view.rebuild_with_parent(
+                        &prev_view,
+                        ctx,
+                        &mut elem,
+                        element.content_node,
+                        None,
+                    );
                     let node = new_view.get_node(&elem);
                     element.content_node.append(ctx, node);
                     element.visible_elements.push((idx, new_view, elem));

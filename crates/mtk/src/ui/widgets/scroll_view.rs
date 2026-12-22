@@ -298,8 +298,13 @@ where
                 }
             }
         }
-        self.inner
-            .rebuild(&prev.inner, ctx, &mut element.inner_element);
+        self.inner.rebuild_with_parent(
+            &prev.inner,
+            ctx,
+            &mut element.inner_element,
+            element.container_node,
+            None,
+        );
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {

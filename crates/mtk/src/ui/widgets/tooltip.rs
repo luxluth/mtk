@@ -333,55 +333,40 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+        let old_node = prev.inner.get_node(&element.inner_el);
         self.inner.rebuild(&prev.inner, ctx, &mut element.inner_el);
+        self.follow_node(
+            ctx,
+            element,
+            old_node,
+            self.inner.get_node(&element.inner_el),
+        );
+        self.sync_tooltip(prev, ctx, element);
+    }
 
-        if ctx.active_layer != crate::layer::ActiveLayerId::Base && element.is_attached {
-            element.tooltip_node.remove(ctx);
-            element.is_attached = false;
-            element.is_hovered = false;
-            element.hover_start = None;
-            element.anim_phase = TooltipAnimPhase::Hidden;
-            element.anim_progress = AnimatedValue::new(0.0);
-        }
-
-        let style_changed = self.custom_style != prev.custom_style
-            || self.override_style != prev.override_style
-            || self.placement != prev.placement
-            || self.offset != prev.offset;
-
-        if self.text != prev.text || style_changed {
-            let mut final_style = self.resolve_style();
-            element.base_effects = final_style.base_effects.clone();
-
-            let parent_node = self.inner.get_node(&element.inner_el);
-            let (parent_w, parent_h) = parent_node
-                .get_computed(ctx)
-                .map(|c| (c.w, c.h))
-                .unwrap_or((0.0, 0.0));
-
-            if final_style.base_constraints.positioning == PositionStrategy::Inflow {
-                let (tooltip_w, tooltip_h) =
-                    get_tooltip_dimensions(element, &self.text, &final_style, ctx);
-                final_style.base_constraints.positioning = compute_absolute_position(
-                    self.placement,
-                    self.offset,
-                    parent_w,
-                    parent_h,
-                    tooltip_w,
-                    tooltip_h,
-                );
-            }
-
-            final_style.apply_to_node(ctx, element.tooltip_node);
-            element.tooltip_node.set_text_with_userdata(
-                ctx,
-                &self.text,
-                final_style.base_text_style,
-            );
-
-            let t = element.anim_progress.get().clamp(0.0, 1.0);
-            element.apply_animated_effects(ctx, self.animation, t);
-        }
+    fn rebuild_with_parent(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut Self::Element,
+        parent: Node,
+        next_sibling: Option<Node>,
+    ) {
+        let old_node = prev.inner.get_node(&element.inner_el);
+        self.inner.rebuild_with_parent(
+            &prev.inner,
+            ctx,
+            &mut element.inner_el,
+            parent,
+            next_sibling,
+        );
+        self.follow_node(
+            ctx,
+            element,
+            old_node,
+            self.inner.get_node(&element.inner_el),
+        );
+        self.sync_tooltip(prev, ctx, element);
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
@@ -494,8 +479,26 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
         let old_node = self.inner.get_node(&element.inner_el);
         self.inner
             .recompose(&mut element.inner_el, ctx, parent, next_sibling);
-        // A tooltip shown on a node that was replaced is destroyed with it.
-        if element.is_attached && self.inner.get_node(&element.inner_el) != old_node {
+        self.follow_node(
+            ctx,
+            element,
+            old_node,
+            self.inner.get_node(&element.inner_el),
+        );
+    }
+}
+
+impl<V> Tooltip<V> {
+    /// Starts over with a new tooltip if `node` replaced `old_node`: one shown on
+    /// the old node was destroyed with it.
+    fn follow_node<E>(
+        &self,
+        ctx: &mut Context,
+        element: &mut TooltipElement<E>,
+        old_node: Node,
+        node: Node,
+    ) {
+        if element.is_attached && node != old_node {
             ctx.destroy_node(element.tooltip_node);
             (element.tooltip_node, element.base_effects) = self.create_tooltip_node(ctx);
             element.is_attached = false;
@@ -505,9 +508,65 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
             element.anim_progress = AnimatedValue::new(0.0);
         }
     }
-}
 
-impl<V> Tooltip<V> {
+    /// Brings the tooltip itself up to date after a rebuild of the inner view.
+    fn sync_tooltip<State>(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut TooltipElement<V::Element>,
+    ) where
+        V: View<State>,
+    {
+        if ctx.active_layer != crate::layer::ActiveLayerId::Base && element.is_attached {
+            element.tooltip_node.remove(ctx);
+            element.is_attached = false;
+            element.is_hovered = false;
+            element.hover_start = None;
+            element.anim_phase = TooltipAnimPhase::Hidden;
+            element.anim_progress = AnimatedValue::new(0.0);
+        }
+
+        let style_changed = self.custom_style != prev.custom_style
+            || self.override_style != prev.override_style
+            || self.placement != prev.placement
+            || self.offset != prev.offset;
+
+        if self.text != prev.text || style_changed {
+            let mut final_style = self.resolve_style();
+            element.base_effects = final_style.base_effects.clone();
+
+            let parent_node = View::<State>::get_node(&self.inner, &element.inner_el);
+            let (parent_w, parent_h) = parent_node
+                .get_computed(ctx)
+                .map(|c| (c.w, c.h))
+                .unwrap_or((0.0, 0.0));
+
+            if final_style.base_constraints.positioning == PositionStrategy::Inflow {
+                let (tooltip_w, tooltip_h) =
+                    get_tooltip_dimensions(element, &self.text, &final_style, ctx);
+                final_style.base_constraints.positioning = compute_absolute_position(
+                    self.placement,
+                    self.offset,
+                    parent_w,
+                    parent_h,
+                    tooltip_w,
+                    tooltip_h,
+                );
+            }
+
+            final_style.apply_to_node(ctx, element.tooltip_node);
+            element.tooltip_node.set_text_with_userdata(
+                ctx,
+                &self.text,
+                final_style.base_text_style,
+            );
+
+            let t = element.anim_progress.get().clamp(0.0, 1.0);
+            element.apply_animated_effects(ctx, self.animation, t);
+        }
+    }
+
     /// Creates the detached tooltip node, with its effects at rest.
     fn create_tooltip_node(&self, ctx: &mut Context) -> (Node, Effects) {
         let tooltip_node = ctx.create_node();

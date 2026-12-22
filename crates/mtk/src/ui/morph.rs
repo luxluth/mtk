@@ -16,7 +16,7 @@ use crate::debugger::SourceLocation;
 use crate::effects::{BoxShadow, Effects};
 use crate::style::{AlignItems, JustifyContent, Overflow, PositionStrategy, Rect, Size};
 use crate::ui::event::EventResult;
-use crate::ui::{Event, View, ViewSequence};
+use crate::ui::{Event, View, ViewSequence, place_node};
 use crate::{Context, Node};
 
 /// A unique identifier for a morphable element shared across pages.
@@ -896,11 +896,7 @@ impl<V> MorphScope<V> {
         V: View<State, Message = Msg>,
     {
         if let Some((parent, next_sibling)) = parent_info {
-            if let Some(sibling) = next_sibling {
-                element.container_node.put_before(ctx, sibling);
-            } else if !parent.children(ctx).contains(&element.container_node) {
-                parent.append(ctx, element.container_node);
-            }
+            place_node(ctx, element.container_node, parent, next_sibling);
         }
 
         // Flights run on through rebuilds: their nodes go back in place for
@@ -924,6 +920,16 @@ impl<V> MorphScope<V> {
             element.container_node.append(ctx, new_inner);
         }
 
+        self.pair_and_land(ctx, element);
+    }
+
+    /// Starts a flight for each id that has a new node in the scope, once the
+    /// view below is up to date, and hands the flying nodes back to their
+    /// shuttles.
+    fn pair_and_land<State>(&self, ctx: &mut Context, element: &mut MorphScopeElement<V, State>)
+    where
+        V: View<State>,
+    {
         let candidate_pairs: Vec<(MorphId, Vec<Node>)> = ctx
             .morph_nodes_by_id
             .iter()
@@ -1149,12 +1155,20 @@ impl<State, V: View<State>> View<State> for MorphScope<V> {
         _parent: Option<Node>,
         _next_sibling: Option<Node>,
     ) {
+        // As in a rebuild: the scopes inside run with the flying nodes in place.
+        lift_morphs(ctx, &mut element.active_morphs);
+        let evaluations = ctx.reactive.evaluations();
         self.view.recompose(
             &mut element.inner_el,
             ctx,
             Some(element.container_node),
             None,
         );
+        if ctx.reactive.evaluations() == evaluations {
+            land_morphs(ctx, &mut element.active_morphs);
+        } else {
+            self.pair_and_land(ctx, element);
+        }
     }
 }
 
@@ -1425,6 +1439,58 @@ mod tests {
 
         assert!(el.active_morphs.is_empty());
         View::<()>::teardown(&v2, &mut ctx, &mut el);
+    }
+
+    /// A scope that swaps the shared elements by itself, with no rebuild from
+    /// above, starts the flight, and later runs of scopes do not disturb it.
+    #[test]
+    fn test_morph_scope_flies_when_a_scope_inside_swaps_the_elements() {
+        use crate::ui::presence::presence;
+        use crate::ui::widgets::column;
+        use crate::{scope, signal};
+
+        let (expanded, other) = (signal(false), signal(0));
+        let (e, o) = (expanded.clone(), other.clone());
+        let view = morph_scope(column((
+            scope(move || {
+                let on = e.get();
+                column((
+                    presence(!on, text::<_, ()>("Compact").morph("card")).duration_ms(300.0),
+                    presence(on, text::<_, ()>("Expanded").morph("card")).duration_ms(300.0),
+                ))
+            }),
+            scope(move || text::<_, ()>(o.get().to_string())),
+        )));
+
+        let mut ctx = Context::new();
+        let mut el = View::<()>::build(&view, &mut ctx);
+        ctx.root_attach(View::<()>::get_node(&view, &el));
+        ctx.compute_layout(800.0, 600.0);
+        let compact = el.known_nodes[&MorphId::new("card")];
+
+        expanded.set(true);
+        View::<()>::recompose(&view, &mut el, &mut ctx, None, None);
+        assert_eq!(el.active_morphs.len(), 1);
+        let target = el.active_morphs[0].target_node;
+        assert_eq!(el.active_morphs[0].source_node, compact);
+        assert_ne!(target, compact);
+        ctx.compute_layout(800.0, 600.0);
+        View::<()>::handle_event(&view, &mut el, &(), Event::Tick { dt: 0.016 }, &mut ctx);
+        let shuttle = el.active_morphs[0].shuttle_node.unwrap();
+
+        other.set(1);
+        View::<()>::recompose(&view, &mut el, &mut ctx, None, None);
+        ctx.compute_layout(800.0, 600.0);
+        assert_eq!(el.active_morphs.len(), 1);
+        assert_eq!(el.active_morphs[0].target_node, target);
+        assert_eq!(el.active_morphs[0].shuttle_node, Some(shuttle));
+        assert_eq!(target.parent(&ctx), el.active_morphs[0].shuttle_target_box);
+
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        View::<()>::handle_event(&view, &mut el, &(), Event::Tick { dt: 0.4 }, &mut ctx);
+        assert!(el.active_morphs.is_empty());
+        assert!(ctx.layout.is_valid(target.0));
+        View::<()>::teardown(&view, &mut ctx, &mut el);
     }
 
     /// An app rebuilds for unrelated reasons during a flight: the flight runs

@@ -250,7 +250,14 @@ pub trait View<State> {
     /// Diffs and updates persistent element nodes when application state or properties change.
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element);
 
-    /// Diffs and updates persistent element nodes, providing access to the parent container node for insertion.
+    /// Diffs and updates persistent element nodes, as [`rebuild`](Self::rebuild),
+    /// and says where this view sits: in `parent`, before `next_sibling` or last.
+    ///
+    /// A view that had no node (`None`, a hidden presence) needs this to be
+    /// mounted. The default ignores it, which is right only for views that always
+    /// have a node. **A wrapper without a node of its own must forward it, and a
+    /// container must call it on its children with its own node**; with plain
+    /// `rebuild`, content that starts empty would never appear.
     fn rebuild_with_parent(
         &self,
         prev: &Self,
@@ -342,6 +349,44 @@ pub trait ViewSequence<State> {
     /// this sequence. As with [`View::recompose`], a sequence must forward this
     /// to every mounted child.
     fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {}
+}
+
+/// Puts `node` in `parent`, before `next_sibling`, unless it is there already:
+/// moving a node lays its parent out again. Without `next_sibling`, a node
+/// already in `parent` stays where it is.
+pub(crate) fn place_node(ctx: &mut Context, node: Node, parent: Node, next_sibling: Option<Node>) {
+    let in_parent = node.parent(ctx) == Some(parent);
+    match next_sibling {
+        Some(sibling) if in_parent && node.next_sibling(ctx) == Some(sibling) => {}
+        Some(sibling) => {
+            node.put_before(ctx, sibling);
+        }
+        None if in_parent => {}
+        None => {
+            parent.append(ctx, node);
+        }
+    }
+}
+
+/// Rebuilds the view at the root of the window, and attaches its node as the
+/// root if it is a new one.
+pub(crate) fn rebuild_root<State, V: View<State>>(
+    new_view: &V,
+    prev_view: &V,
+    ctx: &mut Context,
+    element: &mut V::Element,
+) {
+    let old_node = prev_view.get_node(element);
+    // The root is this view's node, or nothing while the view has none.
+    let is_root = ctx
+        .layout
+        .root
+        .is_none_or(|root| root == old_node.0 || !ctx.layout.is_valid(root));
+    new_view.rebuild(prev_view, ctx, element);
+    let new_node = new_view.get_node(element);
+    if is_root && new_node != old_node {
+        ctx.root_attach(new_node);
+    }
 }
 
 /// Combines a later child's message (`next`) with an earlier child's
@@ -487,8 +532,20 @@ where
     fn rebuild(&self, prev: &Self, ctx: &mut Context, elements: &mut Self::Elements, parent: Node) {
         let min_len = self.len().min(prev.len());
 
+        // The first node after each item. An item's rebuild changes only its
+        // own node, so those after it are still the ones found here.
+        let mut following = vec![None; min_len];
+        let mut next = None;
+        for i in (0..prev.len()).rev() {
+            if i < min_len {
+                following[i] = next;
+            }
+            next = Some(prev[i].get_node(&elements[i]))
+                .filter(Node::is_valid)
+                .or(next);
+        }
         for i in 0..min_len {
-            self[i].rebuild(&prev[i], ctx, &mut elements[i]);
+            self[i].rebuild_with_parent(&prev[i], ctx, &mut elements[i], parent, following[i]);
         }
 
         for view in &self[min_len..] {

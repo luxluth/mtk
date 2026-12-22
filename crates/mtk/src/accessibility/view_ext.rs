@@ -56,6 +56,19 @@ impl<State, V> AccessibleView<State, V> {
     }
 }
 
+impl<State, V: View<State>> AccessibleView<State, V> {
+    /// Sets the metadata again if it changed, or if the node is a new one.
+    fn sync_info(&self, ctx: &mut Context, element: &V::Element, old_node: Node, changed: bool) {
+        let node = self.inner.get_node(element);
+        if node != old_node {
+            old_node.remove_accessible(ctx);
+        }
+        if changed || node != old_node {
+            node.set_accessible(ctx, self.info.clone());
+        }
+    }
+}
+
 impl<State, V: View<State>> View<State> for AccessibleView<State, V> {
     type Element = V::Element;
     type Message = V::Message;
@@ -68,11 +81,23 @@ impl<State, V: View<State>> View<State> for AccessibleView<State, V> {
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+        let old_node = prev.inner.get_node(element);
         self.inner.rebuild(&prev.inner, ctx, element);
-        let node = self.inner.get_node(element);
-        if self.info != prev.info {
-            node.set_accessible(ctx, self.info.clone());
-        }
+        self.sync_info(ctx, element, old_node, self.info != prev.info);
+    }
+
+    fn rebuild_with_parent(
+        &self,
+        prev: &Self,
+        ctx: &mut Context,
+        element: &mut Self::Element,
+        parent: Node,
+        next_sibling: Option<Node>,
+    ) {
+        let old_node = prev.inner.get_node(element);
+        self.inner
+            .rebuild_with_parent(&prev.inner, ctx, element, parent, next_sibling);
+        self.sync_info(ctx, element, old_node, self.info != prev.info);
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
@@ -113,12 +138,6 @@ impl<State, V: View<State>> View<State> for AccessibleView<State, V> {
     ) {
         let old_node = self.inner.get_node(element);
         self.inner.recompose(element, ctx, parent, next_sibling);
-        let node = self.inner.get_node(element);
-        if node != old_node {
-            old_node.remove_accessible(ctx);
-            if node.is_valid() {
-                node.set_accessible(ctx, self.info.clone());
-            }
-        }
+        self.sync_info(ctx, element, old_node, false);
     }
 }

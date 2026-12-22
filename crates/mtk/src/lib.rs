@@ -565,7 +565,7 @@ impl Context {
 
     /// Registers `node` as focusable for keyboard tab traversal.
     pub fn register_focusable(&mut self, node: Node) {
-        if !self.focusable_nodes.contains(&node) {
+        if node.is_valid() && !self.focusable_nodes.contains(&node) {
             self.focusable_nodes.push(node);
         }
     }
@@ -1173,6 +1173,10 @@ impl Context {
     }
 
     pub(crate) fn push_style_layer(&mut self, node: Node, style: Style) -> usize {
+        // A view without a node: its style is pushed once it has one.
+        if !node.is_valid() {
+            return 0;
+        }
         let layers = self.style_layers.entry(node).or_default();
         let index = layers.len();
         layers.push(style);
@@ -1205,6 +1209,9 @@ impl Context {
 
     /// Attaches or updates semantic accessibility metadata for `node`.
     pub fn set_accessible(&mut self, node: Node, info: AccessibleInfo) {
+        if !node.is_valid() {
+            return;
+        }
         self.dirty_accessibility.insert(node);
         self.accessibility_nodes.insert(node, info);
     }
@@ -1216,6 +1223,9 @@ impl Context {
 
     /// Removes semantic accessibility metadata for `node`, if any.
     pub fn remove_accessible(&mut self, node: Node) -> Option<AccessibleInfo> {
+        if !node.is_valid() {
+            return None;
+        }
         self.dirty_accessibility.insert(node);
         self.accessibility_nodes.remove(&node)
     }
@@ -1463,6 +1473,9 @@ impl Context {
 
     /// Registers a node with a morph identifier for shared element transitions.
     pub fn register_morph_node(&mut self, node: Node, id: MorphId, transition: MorphTransition) {
+        if !node.is_valid() {
+            return;
+        }
         let info = MorphInfo {
             node,
             id: id.clone(),

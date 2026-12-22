@@ -95,6 +95,20 @@ pub struct RouterElement<Key, V: View<State>, State> {
     _marker: PhantomData<State>,
 }
 
+impl<Key, V: View<State>, State> RouterElement<Key, V, State> {
+    /// Makes `node` the current page's node, if it replaced the one it had.
+    fn follow_node(&mut self, ctx: &Context, node: Node) {
+        if node != self.current_node {
+            // A running transition moves the new node from its next tick on,
+            // and gives it these back when it ends.
+            let constraints = node.get_constraints(ctx).unwrap_or_default();
+            self.current_node = node;
+            self.current_orig_positioning = constraints.positioning;
+            self.current_orig_z_index = constraints.z_index;
+        }
+    }
+}
+
 fn apply_transition_step(
     ctx: &mut Context,
     transition: &PageTransition,
@@ -179,7 +193,14 @@ where
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         if self.key == element.active_key {
-            self.view.rebuild(&prev.view, ctx, &mut element.current_el);
+            self.view.rebuild_with_parent(
+                &prev.view,
+                ctx,
+                &mut element.current_el,
+                element.container_node,
+                None,
+            );
+            element.follow_node(ctx, self.view.get_node(&element.current_el));
         } else {
             // Settle any active morphs from a previous rapid transition
             settle_morphs(ctx, &mut element.active_morphs);
@@ -405,15 +426,7 @@ where
             Some(element.container_node),
             None,
         );
-        let node = self.view.get_node(&element.current_el);
-        if node != element.current_node {
-            // A running transition moves the new node from its next tick on,
-            // and gives it these back when it ends.
-            let constraints = node.get_constraints(ctx).unwrap_or_default();
-            element.current_node = node;
-            element.current_orig_positioning = constraints.positioning;
-            element.current_orig_z_index = constraints.z_index;
-        }
+        element.follow_node(ctx, self.view.get_node(&element.current_el));
     }
 }
 

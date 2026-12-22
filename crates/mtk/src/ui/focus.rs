@@ -23,6 +23,14 @@ pub struct Focusable<V> {
     pub(crate) inner: V,
 }
 
+/// Makes `node` focusable in place of `old_node`, which it replaced.
+fn follow_node(ctx: &mut Context, old_node: Node, node: Node) {
+    if node != old_node {
+        ctx.unregister_focusable(old_node);
+        ctx.register_focusable(node);
+    }
+}
+
 impl<State, V: View<State>> View<State> for Focusable<V> {
     type Element = V::Element;
     type Message = V::Message;
@@ -35,7 +43,9 @@ impl<State, V: View<State>> View<State> for Focusable<V> {
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
+        let old_node = prev.inner.get_node(element);
         self.inner.rebuild(&prev.inner, ctx, element);
+        follow_node(ctx, old_node, self.inner.get_node(element));
     }
 
     fn rebuild_with_parent(
@@ -46,8 +56,10 @@ impl<State, V: View<State>> View<State> for Focusable<V> {
         parent: Node,
         next_sibling: Option<Node>,
     ) {
+        let old_node = prev.inner.get_node(element);
         self.inner
             .rebuild_with_parent(&prev.inner, ctx, element, parent, next_sibling);
+        follow_node(ctx, old_node, self.inner.get_node(element));
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {
@@ -108,13 +120,7 @@ impl<State, V: View<State>> View<State> for Focusable<V> {
     ) {
         let old_node = self.inner.get_node(element);
         self.inner.recompose(element, ctx, parent, next_sibling);
-        let node = self.inner.get_node(element);
-        if node != old_node {
-            ctx.unregister_focusable(old_node);
-            if node.is_valid() {
-                ctx.register_focusable(node);
-            }
-        }
+        follow_node(ctx, old_node, self.inner.get_node(element));
     }
 }
 

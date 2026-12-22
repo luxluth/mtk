@@ -116,7 +116,8 @@ impl<State, Child: View<State>> View<State> for SafeArea<Child> {
             });
         }
 
-        self.child.rebuild(&prev.child, ctx, &mut element.1);
+        self.child
+            .rebuild_with_parent(&prev.child, ctx, &mut element.1, element.0, None);
     }
 
     fn teardown(&self, ctx: &mut Context, element: &mut Self::Element) {

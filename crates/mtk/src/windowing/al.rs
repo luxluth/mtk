@@ -1502,7 +1502,7 @@ where
             // Pass 3 - rebuild from root when state changed, or recompose dirty reactive scopes
             if needs_root_rebuild {
                 let new_view = app_view_fn(&self.state);
-                new_view.rebuild(view, &mut self.context, element);
+                crate::ui::rebuild_root(&new_view, view, &mut self.context, element);
                 if let Some(v) = &mut self.view {
                     **v = new_view;
                 }
@@ -1554,7 +1554,7 @@ where
 
             if needs_root_rebuild {
                 let new_view = app_view_fn(&self.state);
-                new_view.rebuild(view, &mut self.context, element);
+                crate::ui::rebuild_root(&new_view, view, &mut self.context, element);
                 if let Some(v) = &mut self.view {
                     **v = new_view;
                 }
@@ -1776,7 +1776,7 @@ where
             &mut self.app_view_fn,
         ) {
             let new_view = app_view_fn(&self.state);
-            new_view.rebuild(view, &mut self.context, element);
+            crate::ui::rebuild_root(&new_view, view, &mut self.context, element);
             if let Some(v) = &mut self.view {
                 **v = new_view;
             }
@@ -2003,7 +2003,7 @@ where
                     &mut self.app_view_fn,
                 ) {
                     let new_view = app_view_fn(&self.state);
-                    new_view.rebuild(view, &mut self.context, element);
+                    crate::ui::rebuild_root(&new_view, view, &mut self.context, element);
                     if let Some(v) = &mut self.view {
                         **v = new_view;
                     }
@@ -2294,7 +2294,12 @@ where
                                 &mut self.app_view_fn,
                             ) {
                                 let new_view = app_view_fn(&self.state);
-                                new_view.rebuild(view, &mut self.context, element);
+                                crate::ui::rebuild_root(
+                                    &new_view,
+                                    view,
+                                    &mut self.context,
+                                    element,
+                                );
                                 if let Some(v) = &mut self.view {
                                     **v = new_view;
                                 }

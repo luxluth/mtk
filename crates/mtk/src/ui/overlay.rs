@@ -12,7 +12,7 @@ use crate::debugger::SourceLocation;
 use crate::style::{Overflow, PositionStrategy, Rect, Size, Style};
 use crate::ui::event::EventResult;
 use crate::ui::transition::Motion;
-use crate::ui::{Event, View};
+use crate::ui::{Event, View, place_node};
 use crate::{Context, Node};
 
 /// Target anchor alignment for floating overlay placement.
@@ -469,6 +469,17 @@ fn update_overlay_geometry<AnchorEl, FlyoutEl, AnchorV, FlyoutV, Msg, F>(
     }
 }
 
+impl<AnchorEl, FlyoutEl> OverlayElement<AnchorEl, FlyoutEl> {
+    /// The node of the flyout, open or closing: the anchor goes before it.
+    fn flyout_node(&self) -> Option<Node> {
+        self.flyout_element
+            .as_ref()
+            .or(self.outgoing_flyout.as_ref())
+            .map(|(node, _)| *node)
+            .filter(Node::is_valid)
+    }
+}
+
 impl<AnchorV, FlyoutV, Msg, F> Overlay<AnchorV, FlyoutV, Msg, F> {
     /// Rebuilds the anchor and the flyout, then moves the flyout towards `open`.
     ///
@@ -484,13 +495,33 @@ impl<AnchorV, FlyoutV, Msg, F> Overlay<AnchorV, FlyoutV, Msg, F> {
         AnchorV: View<State, Message = Msg>,
         FlyoutV: View<State, Message = Msg>,
     {
-        self.anchor_view
-            .rebuild(&prev.anchor_view, ctx, &mut element.anchor_element);
+        let flyout_node = element.flyout_node();
+        self.anchor_view.rebuild_with_parent(
+            &prev.anchor_view,
+            ctx,
+            &mut element.anchor_element,
+            element.container_node,
+            flyout_node,
+        );
+        element.anchor_node = self.anchor_view.get_node(&element.anchor_element);
 
         match (open, element.is_open) {
             (true, true) => {
-                if let Some((fl_node, ref mut fl_el)) = element.flyout_element {
-                    self.flyout_view.rebuild(&prev.flyout_view, ctx, fl_el);
+                if let Some((ref mut fl_node, ref mut fl_el)) = element.flyout_element {
+                    self.flyout_view.rebuild_with_parent(
+                        &prev.flyout_view,
+                        ctx,
+                        fl_el,
+                        element.container_node,
+                        None,
+                    );
+                    let node = self.flyout_view.get_node(fl_el);
+                    if node != *fl_node {
+                        *fl_node = node;
+                        if self.register_layer {
+                            ctx.show_overlay(node);
+                        }
+                    }
                     let z = element.flyout_z;
                     fl_node.update_constraints(ctx, |c| {
                         c.unclipped = true;
@@ -646,11 +677,7 @@ where
         parent: Node,
         next_sibling: Option<Node>,
     ) {
-        if let Some(sibling) = next_sibling {
-            element.container_node.put_before(ctx, sibling);
-        } else {
-            parent.append(ctx, element.container_node);
-        }
+        place_node(ctx, element.container_node, parent, next_sibling);
         self.rebuild(prev, ctx, element);
     }
 
@@ -797,12 +824,7 @@ where
         _parent: Option<Node>,
         _next_sibling: Option<Node>,
     ) {
-        let flyout_node = element
-            .flyout_element
-            .as_ref()
-            .or(element.outgoing_flyout.as_ref())
-            .map(|(node, _)| *node)
-            .filter(|node| node.is_valid());
+        let flyout_node = element.flyout_node();
         self.anchor_view.recompose(
             &mut element.anchor_element,
             ctx,
