@@ -89,6 +89,16 @@ impl<State, K, V: View<State>> View<State> for Keyed<K, V> {
     ) {
         self.view.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.view.recompose(element, ctx, parent, next_sibling);
+    }
 }
 
 /// A dynamic sequence of keyed views reconciled by stable key identity across frames.
@@ -343,6 +353,16 @@ where
         for (item, (_key, el)) in self.items.iter().zip(elements.iter_mut()) {
             let comp = item.view.get_node(el).get_computed(ctx).unwrap_or_default();
             item.view.on_layout(el, comp, ctx);
+        }
+    }
+
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+        let mut next_sibling = None;
+        for (item, (_key, el)) in self.items.iter().zip(elements.iter_mut()).rev() {
+            item.view.recompose(el, ctx, Some(parent), next_sibling);
+            next_sibling = Some(item.view.get_node(el))
+                .filter(Node::is_valid)
+                .or(next_sibling);
         }
     }
 }

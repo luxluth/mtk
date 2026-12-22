@@ -64,6 +64,14 @@ pub trait ErasedView<State, Msg> {
         ctx: &mut Context,
     );
 
+    fn recompose_erased(
+        &self,
+        element: &mut BoxedElement,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    );
+
     fn as_any(&self) -> &dyn Any;
 
     fn view_type_id(&self) -> TypeId;
@@ -176,6 +184,19 @@ where
     ) {
         if let Some(concrete_el) = element.inner.downcast_mut::<V::Element>() {
             self.on_layout(concrete_el, computed, ctx);
+        }
+    }
+
+    fn recompose_erased(
+        &self,
+        element: &mut BoxedElement,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        if let Some(concrete_el) = element.inner.downcast_mut::<V::Element>() {
+            self.recompose(concrete_el, ctx, parent, next_sibling);
+            element.node = self.get_node(concrete_el);
         }
     }
 
@@ -310,6 +331,17 @@ impl<State: 'static, Msg: 'static> View<State> for BoxedView<State, Msg> {
         ctx: &mut Context,
     ) {
         self.inner.on_layout_erased(element, computed, ctx);
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .recompose_erased(element, ctx, parent, next_sibling);
     }
 }
 

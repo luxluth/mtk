@@ -277,6 +277,20 @@ where
             _ => {}
         }
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        match (self, element) {
+            (Either::Left(a), Either::Left(el)) => a.recompose(el, ctx, parent, next_sibling),
+            (Either::Right(b), Either::Right(el)) => b.recompose(el, ctx, parent, next_sibling),
+            _ => {}
+        }
+    }
 }
 
 /// Replaces `element`, built from `prev`, with one built from `new`, the
@@ -395,6 +409,14 @@ where
                 let comp = b.get_node(el).get_computed(ctx).unwrap_or_default();
                 b.on_layout(el, comp, ctx);
             }
+            _ => {}
+        }
+    }
+
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+        match (self, elements) {
+            (Either::Left(a), Either::Left(el)) => a.recompose(el, ctx, Some(parent), None),
+            (Either::Right(b), Either::Right(el)) => b.recompose(el, ctx, Some(parent), None),
             _ => {}
         }
     }

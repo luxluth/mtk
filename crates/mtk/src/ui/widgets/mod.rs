@@ -303,6 +303,16 @@ where
     ) {
         self.children.on_layout(&mut element.1, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        self.children.recompose(&mut element.1, ctx, element.0);
+    }
 }
 
 #[cfg(test)]

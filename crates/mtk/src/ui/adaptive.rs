@@ -204,6 +204,20 @@ where
         }
     }
 
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        if let (Some(inner_view), Some(inner_element)) =
+            (element.inner_view.as_ref(), element.inner_element.as_mut())
+        {
+            inner_view.recompose(inner_element, ctx, Some(element.container_node), None);
+        }
+    }
+
     fn handle_event(
         &self,
         element: &mut Self::Element,

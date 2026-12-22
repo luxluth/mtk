@@ -21,7 +21,7 @@ pub use ::winit::cursor::CursorIcon;
 use ::winit::keyboard::ModifiersState;
 use ::winit::window::Window;
 pub use ::winit::window::{ResizeDirection, Theme, TiledEdges};
-pub use mtk_macro::Lens;
+pub use mtk_macro::{Lens, Observable};
 
 pub use crate::accessibility::{AccessibleInfo, AccessibleView, AccessibleViewExt};
 pub use crate::colors::{
@@ -49,16 +49,17 @@ pub use crate::ui::widgets::{
 };
 pub use crate::ui::{
     ActionButton, ActionButtons, ActionButtonsElement, Adaptive, AdaptiveElement, BoxedElement,
-    BoxedView, BoxedViewExt, CsdFrame, CsdFrameElement, CsdFrameExt, DragContext, DragPhase,
-    Either, Focusable, FocusableExt, KeyEvent, KeyEventContext, Keyed, KeyedViewSequence, Motion,
-    MotionOffset, MouseActionKind, MouseEventContext, MouseHandler, OsDraggable,
-    OsDraggableElement, OsDraggableExt, Overlay, OverlayElement, OverlayPlacement, PageTransition,
-    Presence, PresenceViewExt, ResizeElement, ResizeHandler, Router, ScrollContext, ScrollHandler,
-    ScrollSource, ThumbScrollContext, ThumbScrollHandler, Transition, TransitionOrder,
+    BoxedView, BoxedViewExt, CsdFrame, CsdFrameElement, CsdFrameExt, Derived, DerivedId,
+    DragContext, DragPhase, Either, Focusable, FocusableExt, KeyEvent, KeyEventContext, Keyed,
+    KeyedViewSequence, Motion, MotionOffset, MouseActionKind, MouseEventContext, MouseHandler,
+    OsDraggable, OsDraggableElement, OsDraggableExt, Overlay, OverlayElement, OverlayPlacement,
+    PageTransition, Presence, PresenceViewExt, ResizeElement, ResizeHandler, Router, Scope,
+    ScopeElement, ScopeId, ScrollContext, ScrollHandler, ScrollSource, Signal, SignalId, Stateful,
+    StatefulElement, ThumbScrollContext, ThumbScrollHandler, Transition, TransitionOrder,
     ViewEitherExt, ViewEventExt, ViewOverlayExt, ViewStyleExt, WheelContext, WheelHandler,
-    WindowControls, WindowControlsElement, action_buttons, adaptive, boxed,
-    compute_overlay_position, csd_frame, either, keyed, keyed_sequence, os_draggable, overlay,
-    presence, router, window_controls,
+    WindowControls, WindowControlsElement, action_buttons, adaptive, batch, boxed,
+    compute_overlay_position, csd_frame, derived, either, keyed, keyed_sequence, os_draggable,
+    overlay, presence, router, scope, signal, stateful, untracked, window_controls,
 };
 pub use accesskit::{Action, ActionData, ActionRequest, Role, TreeUpdate};
 use std::cell::RefCell;
@@ -184,6 +185,7 @@ pub struct Context {
     /// reset for each event: no scroll view scrolls with it then.
     pub(crate) wheel_claimed_by: Option<Node>,
     pub theme: Option<Theme>,
+    pub(crate) reactive: Arc<crate::ui::reactive::ReactiveRuntime>,
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
     pub window_tiled_edges: TiledEdges,
@@ -284,6 +286,7 @@ impl Context {
             press_claimed_by: None,
             wheel_claimed_by: None,
             theme: None,
+            reactive: Arc::new(crate::ui::reactive::ReactiveRuntime::new()),
             close_requested: false,
             window_tiled_override: None,
             window_tiled_edges: TiledEdges::empty(),

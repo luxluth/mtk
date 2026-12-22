@@ -413,6 +413,19 @@ where
             self.view.on_layout(el, computed, ctx);
         }
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        if let Some((ref mut node, ref mut el)) = element.child {
+            self.view.recompose(el, ctx, parent, next_sibling);
+            *node = self.view.get_node(el);
+        }
+    }
 }
 
 impl<V, State, Msg> ViewSequence<State> for Presence<V, Msg>
@@ -463,6 +476,10 @@ where
                 .unwrap_or_default(),
             ctx,
         );
+    }
+
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+        View::<State>::recompose(self, elements, ctx, Some(parent), None);
     }
 }
 

@@ -126,6 +126,17 @@ impl<State, V: View<State>> View<State> for OsDraggable<State, V> {
             .on_layout(&mut element.inner_element, computed, ctx);
     }
 
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .recompose(&mut element.inner_element, ctx, parent, next_sibling);
+    }
+
     fn handle_event(
         &self,
         element: &mut Self::Element,

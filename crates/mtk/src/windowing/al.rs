@@ -473,6 +473,7 @@ where
         ) {
             let is_tick = matches!(mtk_event, Event::Tick { .. });
             let mut state_changed = false;
+            let mut needs_root_rebuild = false;
 
             // Focus blur on mouse press:
             // "We always blur except you click on the same focused element"
@@ -992,6 +993,9 @@ where
                 );
                 for msg in focus_msgs {
                     let cmd = update_fn(&mut self.state, msg);
+                    if !cmd.skip_rebuild {
+                        needs_root_rebuild = true;
+                    }
                     Self::execute_command_inner(
                         &mut self.context,
                         &self.msg_tx,
@@ -1049,6 +1053,9 @@ where
                         );
                         for msg in tab_msgs {
                             let cmd = update_fn(&mut self.state, msg);
+                            if !cmd.skip_rebuild {
+                                needs_root_rebuild = true;
+                            }
                             Self::execute_command_inner(
                                 &mut self.context,
                                 &self.msg_tx,
@@ -1449,6 +1456,9 @@ where
                     dispatch_pass(view, element, &self.state, scroll_ev, &mut self.context);
                 for msg in scroll_msgs {
                     let cmd = update_fn(&mut self.state, msg);
+                    if !cmd.skip_rebuild {
+                        needs_root_rebuild = true;
+                    }
                     Self::execute_command_inner(
                         &mut self.context,
                         &self.msg_tx,
@@ -1462,6 +1472,9 @@ where
             // Pass 2 - apply the messages that bubbled up to the root
             for msg in pending_msgs {
                 let cmd = update_fn(&mut self.state, msg);
+                if !cmd.skip_rebuild {
+                    needs_root_rebuild = true;
+                }
                 Self::execute_command_inner(
                     &mut self.context,
                     &self.msg_tx,
@@ -1474,6 +1487,9 @@ where
             // Drain any pending or follow-up messages
             while let Ok(msg) = self.msg_rx.try_recv() {
                 let cmd = update_fn(&mut self.state, msg);
+                if !cmd.skip_rebuild {
+                    needs_root_rebuild = true;
+                }
                 Self::execute_command_inner(
                     &mut self.context,
                     &self.msg_tx,
@@ -1483,13 +1499,22 @@ where
                 state_changed = true;
             }
 
-            // Pass 3 - we rebuild only when state has been updated
-            if state_changed {
+            // Pass 3 - rebuild from root when state changed, or recompose dirty reactive scopes
+            if needs_root_rebuild {
                 let new_view = app_view_fn(&self.state);
                 new_view.rebuild(view, &mut self.context, element);
                 if let Some(v) = &mut self.view {
                     **v = new_view;
                 }
+                if self.context.reactive.take_has_dirty()
+                    && let (Some(view), Some(element)) =
+                        (self.view.as_deref(), self.element.as_deref_mut())
+                {
+                    view.recompose(element, &mut self.context, None, None);
+                }
+            } else if self.context.reactive.take_has_dirty() {
+                view.recompose(element, &mut self.context, None, None);
+                state_changed = true;
             }
 
             if let Some(window) = &self.window
@@ -1512,28 +1537,41 @@ where
             &mut self.app_view_fn,
             &mut self.update_fn,
         ) {
-            let mut state_changed = false;
+            let mut needs_root_rebuild = false;
+            let mut recomposed = false;
             while let Ok(msg) = self.msg_rx.try_recv() {
                 let cmd = update_fn(&mut self.state, msg);
+                if !cmd.skip_rebuild {
+                    needs_root_rebuild = true;
+                }
                 Self::execute_command_inner(
                     &mut self.context,
                     &self.msg_tx,
                     &self.event_proxy,
                     cmd,
                 );
-                state_changed = true;
             }
 
-            if state_changed {
+            if needs_root_rebuild {
                 let new_view = app_view_fn(&self.state);
                 new_view.rebuild(view, &mut self.context, element);
                 if let Some(v) = &mut self.view {
                     **v = new_view;
                 }
-
-                if let Some(window) = &self.window {
-                    window.request_redraw();
+                if self.context.reactive.take_has_dirty()
+                    && let (Some(view), Some(element)) =
+                        (self.view.as_deref(), self.element.as_deref_mut())
+                {
+                    view.recompose(element, &mut self.context, None, None);
                 }
+                recomposed = true;
+            } else if self.context.reactive.take_has_dirty() {
+                view.recompose(element, &mut self.context, None, None);
+                recomposed = true;
+            }
+
+            if recomposed && let Some(window) = &self.window {
+                window.request_redraw();
             }
         }
     }
@@ -1701,6 +1739,17 @@ where
         self.window = Some(window.clone());
         self.context.window = Some(window.clone());
 
+        let waker_window = window.clone();
+        let waker_proxy = self.event_proxy.clone();
+        self.context.reactive.set_waker(move || {
+            waker_window.request_redraw();
+            if let Ok(guard) = waker_proxy.lock()
+                && let Some(proxy) = guard.as_ref()
+            {
+                proxy.wake_up();
+            }
+        });
+
         let renderer = pollster::block_on(Renderer::new(
             event_loop.owned_display_handle(),
             window.clone(),
@@ -1741,6 +1790,7 @@ where
     }
 
     fn destroy_surfaces(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        self.context.reactive.clear_waker();
         self.renderer = None;
         self.window = None;
         self.context.window = None;
@@ -3329,5 +3379,131 @@ mod tests {
         }
         // All 50 updates were batched into a single view rebuild.
         assert_eq!(view_builds.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_window_recompose_only_skips_root_view_rebuild_and_recomposes_dirty_scope() {
+        use crate::style::{Size, Style};
+        use crate::ui::{Signal, ViewEventExt, ViewStyleExt, scope, signal};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct State {
+            tick: Signal<i32>,
+        }
+
+        let root_builds = Arc::new(AtomicUsize::new(0));
+        let root_builds_view = Arc::clone(&root_builds);
+        let scope_builds = Arc::new(AtomicUsize::new(0));
+        let scope_builds_view = Arc::clone(&scope_builds);
+
+        let mut window = Window::with(
+            State { tick: signal(0) },
+            |state, msg: i32| {
+                state.tick.set(msg);
+                Command::recompose_only()
+            },
+            move |state| {
+                root_builds_view.fetch_add(1, Ordering::Relaxed);
+                let sig = state.tick.clone();
+                let sb = Arc::clone(&scope_builds_view);
+                scope(move || {
+                    sb.fetch_add(1, Ordering::Relaxed);
+                    text(format!("tick:{}", sig.get()))
+                        .style(Style::new().width(Size::px(100.)).height(Size::px(24.)))
+                        .on_click(|_, _| Some(42))
+                })
+            },
+        );
+
+        assert_eq!(root_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(scope_builds.load(Ordering::Relaxed), 1);
+
+        let node = window
+            .view
+            .as_ref()
+            .zip(window.element.as_ref())
+            .map(|(v, e)| v.get_node(e))
+            .unwrap();
+        window.dispatch_and_rebuild(Event::MouseInput {
+            button: winit::event::MouseButton::Left,
+            pressed: true,
+            x: 0.0,
+            y: 0.0,
+            hit_nodes: vec![node],
+        });
+        window.dispatch_and_rebuild(Event::MouseInput {
+            button: winit::event::MouseButton::Left,
+            pressed: false,
+            x: 0.0,
+            y: 0.0,
+            hit_nodes: vec![node],
+        });
+
+        // Root view builder must NOT run again; only the dirty scope recomposes.
+        assert_eq!(root_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(scope_builds.load(Ordering::Relaxed), 2);
+        assert_eq!(node.get_text(&window.context), Some("tick:42"));
+    }
+
+    #[test]
+    fn test_window_direct_signal_mutation_in_event_recomposes_without_root_rebuild() {
+        use crate::style::{Size, Style};
+        use crate::ui::{ViewEventExt, ViewStyleExt, scope, signal};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sig = signal(10);
+        let sig_view = sig.clone();
+        let root_builds = Arc::new(AtomicUsize::new(0));
+        let root_builds_view = Arc::clone(&root_builds);
+        let scope_builds = Arc::new(AtomicUsize::new(0));
+        let scope_builds_view = Arc::clone(&scope_builds);
+
+        let mut window = Window::with(
+            (),
+            |_, _: ()| (),
+            move |_| {
+                root_builds_view.fetch_add(1, Ordering::Relaxed);
+                let s_read = sig_view.clone();
+                let s_write = sig_view.clone();
+                let sb = Arc::clone(&scope_builds_view);
+                scope(move || {
+                    sb.fetch_add(1, Ordering::Relaxed);
+                    let s_click = s_write.clone();
+                    text(format!("val:{}", s_read.get()))
+                        .style(Style::new().width(Size::px(100.)).height(Size::px(24.)))
+                        .on_click(move |_, _| {
+                            s_click.set(99);
+                            None
+                        })
+                })
+            },
+        );
+
+        let node = window
+            .view
+            .as_ref()
+            .zip(window.element.as_ref())
+            .map(|(v, e)| v.get_node(e))
+            .unwrap();
+        window.dispatch_and_rebuild(Event::MouseInput {
+            button: winit::event::MouseButton::Left,
+            pressed: true,
+            x: 0.0,
+            y: 0.0,
+            hit_nodes: vec![node],
+        });
+        window.dispatch_and_rebuild(Event::MouseInput {
+            button: winit::event::MouseButton::Left,
+            pressed: false,
+            x: 0.0,
+            y: 0.0,
+            hit_nodes: vec![node],
+        });
+
+        assert_eq!(root_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(scope_builds.load(Ordering::Relaxed), 2);
+        assert_eq!(node.get_text(&window.context), Some("val:99"));
     }
 }

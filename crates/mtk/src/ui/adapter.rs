@@ -108,6 +108,16 @@ where
     ) {
         self.view.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<crate::Node>,
+        next_sibling: Option<crate::Node>,
+    ) {
+        self.view.recompose(element, ctx, parent, next_sibling);
+    }
 }
 
 /// Extension trait for [`View`] that enables fluid `.adapt(...)` method chaining.

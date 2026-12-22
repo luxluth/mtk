@@ -338,6 +338,25 @@ impl<State, V: View<State>> View<State> for Morphable<MorphId, V> {
     ) {
         self.view.on_layout(&mut element.inner_el, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.view
+            .recompose(&mut element.inner_el, ctx, parent, next_sibling);
+        let updated_node = self.view.get_node(&element.inner_el);
+        if updated_node != element.node {
+            ctx.unregister_morph_node(element.node);
+            element.node = updated_node;
+            if updated_node.is_valid() {
+                ctx.register_morph_node(updated_node, self.id.clone(), self.transition.clone());
+            }
+        }
+    }
 }
 
 /// Extension trait enabling `.morph(id)` method chaining on any view.
@@ -1122,6 +1141,21 @@ impl<State, V: View<State>> View<State> for MorphScope<V> {
             .unwrap_or_default();
         self.view.on_layout(&mut element.inner_el, child, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        self.view.recompose(
+            &mut element.inner_el,
+            ctx,
+            Some(element.container_node),
+            None,
+        );
+    }
 }
 
 impl<V, State, Msg> ViewSequence<State> for MorphScope<V>
@@ -1153,6 +1187,18 @@ where
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
         View::<State>::handle_event(self, elements, state, event, ctx)
+    }
+
+    fn on_layout(&self, elements: &mut Self::Elements, ctx: &mut Context) {
+        let computed = elements
+            .container_node
+            .get_computed(ctx)
+            .unwrap_or_default();
+        View::<State>::on_layout(self, elements, computed, ctx);
+    }
+
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+        View::<State>::recompose(self, elements, ctx, Some(parent), None);
     }
 }
 

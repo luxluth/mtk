@@ -588,6 +588,50 @@ where
                 .on_layout(&mut element.layer_el, layer_comp, ctx);
         }
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        let old_base = self.base_view.get_node(&element.base_el);
+        let next_sibling = element.is_mounted.then_some(element.overlay_node);
+        self.base_view.recompose(
+            &mut element.base_el,
+            ctx,
+            Some(element.root_node),
+            next_sibling,
+        );
+        let base = self.base_view.get_node(&element.base_el);
+        if base != old_base && ctx.base_layer.state.root_node == Some(old_base) {
+            ctx.base_layer.state.root_node = Some(base);
+        }
+
+        // Even while hidden: the layer's elements stay built, and a scope left
+        // dirty would not notify again.
+        let old_layer = self.layer_view.get_node(&element.layer_el);
+        self.layer_view.recompose(
+            &mut element.layer_el,
+            ctx,
+            Some(element.content_wrapper_node),
+            None,
+        );
+        let layer = self.layer_view.get_node(&element.layer_el);
+        if layer != old_layer {
+            match self.layer_id {
+                ActiveLayerId::Modal => ctx.modal_layer.state.root_node = Some(layer),
+                ActiveLayerId::Intermediate(id) => {
+                    if let Some(l) = ctx.intermediate_layers.iter_mut().find(|l| l.id == id) {
+                        l.state.root_node = Some(layer);
+                    }
+                }
+                ActiveLayerId::Overlay => ctx.overlay_layer.state.root_node = Some(layer),
+                ActiveLayerId::Base => {}
+            }
+        }
+    }
 }
 
 /// Extension trait on all [`View`] types to easily attach layers, sheets, and modal surfaces.

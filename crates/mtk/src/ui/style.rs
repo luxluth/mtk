@@ -918,6 +918,26 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
     ) {
         self.inner.on_layout(&mut element.0, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        let evaluations = ctx.reactive.evaluations();
+        self.inner
+            .recompose(&mut element.0, ctx, parent, next_sibling);
+        let node = self.inner.get_node(&element.0);
+        // A scope inside may have replaced the node, or set its own properties
+        // on it again: the style goes back on top, as after a rebuild.
+        if ctx.reactive.evaluations() == evaluations || !node.is_valid() {
+            return;
+        }
+        element.1.is_focused = Some(node) == ctx.focused_node();
+        element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
+    }
 }
 
 impl<V> StyledView<V> {
@@ -1371,6 +1391,31 @@ impl<State, V: View<State>> View<State> for KeyframedView<V> {
         ctx: &mut Context,
     ) {
         self.inner.on_layout(&mut element.0, computed, ctx);
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        let evaluations = ctx.reactive.evaluations();
+        self.inner
+            .recompose(&mut element.0, ctx, parent, next_sibling);
+        let node = self.inner.get_node(&element.0);
+        // A scope inside may have replaced the node, or set its own properties
+        // on it again: the style goes back on top, as after a rebuild.
+        if ctx.reactive.evaluations() == evaluations || !node.is_valid() {
+            return;
+        }
+        let elapsed = now_ms() - element.1.start_time;
+        let (style, is_active) = self.keyframes.evaluate(elapsed);
+        element.1.is_active = is_active;
+        commit_style_layer(ctx, &mut element.1.layer, node, style);
+        if is_active {
+            ctx.request_frame();
+        }
     }
 }
 

@@ -789,6 +789,46 @@ where
             self.flyout_view.on_layout(fl_el, fl_comp, ctx);
         }
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        let flyout_node = element
+            .flyout_element
+            .as_ref()
+            .or(element.outgoing_flyout.as_ref())
+            .map(|(node, _)| *node)
+            .filter(|node| node.is_valid());
+        self.anchor_view.recompose(
+            &mut element.anchor_element,
+            ctx,
+            Some(element.container_node),
+            flyout_node,
+        );
+        element.anchor_node = self.anchor_view.get_node(&element.anchor_element);
+
+        let evaluations = ctx.reactive.evaluations();
+        if let Some((ref mut fl_node, ref mut fl_el)) = element.flyout_element {
+            self.flyout_view
+                .recompose(fl_el, ctx, Some(element.container_node), None);
+            let node = self.flyout_view.get_node(fl_el);
+            if node != *fl_node {
+                *fl_node = node;
+                if self.register_layer {
+                    ctx.show_overlay(node);
+                }
+            }
+            // The flyout may be a new node, or have had its style applied again:
+            // place it, and lift it above the page.
+            if ctx.reactive.evaluations() != evaluations {
+                update_overlay_geometry(self, ctx, element);
+            }
+        }
+    }
 }
 
 /// Extension trait enabling fluid `.overlay(...)` and `.context_menu(...)` on any [`View`].
@@ -1113,6 +1153,16 @@ where
         ctx: &mut Context,
     ) {
         View::<State>::on_layout(&self.overlay, &mut element.inner, computed, ctx);
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        View::<State>::recompose(&self.overlay, &mut element.inner, ctx, parent, next_sibling);
     }
 }
 

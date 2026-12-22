@@ -98,6 +98,24 @@ impl<State, V: View<State>> View<State> for Focusable<V> {
     ) {
         self.inner.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        let old_node = self.inner.get_node(element);
+        self.inner.recompose(element, ctx, parent, next_sibling);
+        let node = self.inner.get_node(element);
+        if node != old_node {
+            ctx.unregister_focusable(old_node);
+            if node.is_valid() {
+                ctx.register_focusable(node);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

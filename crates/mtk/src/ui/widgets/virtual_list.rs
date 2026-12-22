@@ -365,6 +365,23 @@ where
             view.on_layout(elem, comp, ctx);
         }
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        let mut next_sibling = element.bottom_spacer;
+        for (_idx, view, elem) in element.visible_elements.iter_mut().rev() {
+            view.recompose(elem, ctx, Some(element.content_node), Some(next_sibling));
+            let node = view.get_node(elem);
+            if node.is_valid() {
+                next_sibling = node;
+            }
+        }
+    }
 }
 
 impl<T, F, V> VirtualList<T, F, V> {

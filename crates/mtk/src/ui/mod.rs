@@ -19,6 +19,7 @@ pub mod memoize;
 pub mod morph;
 pub mod overlay;
 pub mod presence;
+pub mod reactive;
 pub mod router;
 pub mod style;
 pub mod transition;
@@ -51,6 +52,10 @@ pub use overlay::{
     compute_overlay_position, overlay, submenu,
 };
 pub use presence::{Presence, PresenceViewExt, presence};
+pub use reactive::{
+    Derived, DerivedId, Scope, ScopeElement, ScopeId, Signal, SignalId, Stateful, StatefulElement,
+    batch, derived, scope, signal, stateful, untracked,
+};
 pub use router::{Router, router};
 pub use style::ViewStyleExt;
 pub use transition::{Motion, MotionOffset, PageTransition, Transition, TransitionOrder};
@@ -275,6 +280,32 @@ pub trait View<State> {
     #[allow(unused_variables)]
     /// Called immediately after layout calculation with the final resolved geometry.
     fn on_layout(&self, element: &mut Self::Element, computed: Computed, ctx: &mut Context) {}
+
+    #[allow(unused_variables)]
+    /// Recomposes any dirty reactive [`Scope`] or [`Stateful`] boundaries inside
+    /// this view's subtree.
+    ///
+    /// The default does nothing, which is right only for views without children.
+    /// **A view that holds other views must forward this call to each mounted
+    /// one**, as it does for [`on_layout`](Self::on_layout). Otherwise the scopes
+    /// below it stop updating until they are rebuilt from above.
+    ///
+    /// A child may have a different root node afterwards. A view that stores its
+    /// child's node, or sets properties on it, must refresh that here.
+    ///
+    /// `parent` and `next_sibling` say where this view sits, as in
+    /// [`rebuild_with_parent`](Self::rebuild_with_parent), for a view that had no
+    /// node to be mounted. A view with a node of its own passes that node as its
+    /// child's parent; any other passes on what it got. `parent` is `None` only
+    /// for the root view.
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+    }
 }
 
 /// Defines container composition for sequential views, such as tuples `(ViewA, ViewB)` or `Vec<V>`.
@@ -305,6 +336,12 @@ pub trait ViewSequence<State> {
     #[allow(unused_variables)]
     /// Called immediately after layout calculation with the final resolved geometry.
     fn on_layout(&self, elements: &mut Self::Elements, ctx: &mut Context) {}
+
+    #[allow(unused_variables)]
+    /// Recomposes any dirty reactive [`Scope`] or [`Stateful`] boundaries inside
+    /// this sequence. As with [`View::recompose`], a sequence must forward this
+    /// to every mounted child.
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {}
 }
 
 /// Combines a later child's message (`next`) with an earlier child's
@@ -400,6 +437,16 @@ macro_rules! impl_view_tuple {
                     self.$idx.on_layout(&mut elements.$idx, comp, ctx);
                 )*
             }
+
+            fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+                let nodes = [
+                    $(self.$idx.get_node(&elements.$idx),)*
+                ];
+                $(
+                    let next_sibling = nodes[($idx + 1)..].iter().copied().find(|n| n.is_valid());
+                    self.$idx.recompose(&mut elements.$idx, ctx, Some(parent), next_sibling);
+                )*
+            }
         }
     };
 }
@@ -492,6 +539,16 @@ where
             let node = view.get_node(el);
             let comp = node.get_computed(ctx).unwrap_or_default();
             view.on_layout(el, comp, ctx);
+        }
+    }
+
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+        let mut next_sibling = None;
+        for (view, el) in self.iter().zip(elements.iter_mut()).rev() {
+            view.recompose(el, ctx, Some(parent), next_sibling);
+            next_sibling = Some(view.get_node(el))
+                .filter(Node::is_valid)
+                .or(next_sibling);
         }
     }
 }
@@ -593,6 +650,18 @@ where
             view.on_layout(el, computed, ctx);
         }
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        if let (Some(view), Some(el)) = (self.as_ref(), element) {
+            view.recompose(el, ctx, parent, next_sibling);
+        }
+    }
 }
 
 // Implement ViewSequence for Option<V> to support conditional rendering
@@ -659,6 +728,12 @@ where
             let node = view.get_node(el);
             let comp = node.get_computed(ctx).unwrap_or_default();
             view.on_layout(el, comp, ctx);
+        }
+    }
+
+    fn recompose(&self, elements: &mut Self::Elements, ctx: &mut Context, parent: Node) {
+        if let (Some(view), Some(el)) = (self.as_ref(), elements) {
+            view.recompose(el, ctx, Some(parent), None);
         }
     }
 }

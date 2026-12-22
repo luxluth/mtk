@@ -390,6 +390,17 @@ where
         self.inner
             .on_layout(&mut element.inner_element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .recompose(&mut element.inner_element, ctx, parent, next_sibling);
+    }
 }
 
 /// Contextual mouse event payload delivered to mouse click and button interaction listeners.
@@ -705,6 +716,17 @@ where
     ) {
         self.inner
             .on_layout(&mut element.inner_element, computed, ctx);
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .recompose(&mut element.inner_element, ctx, parent, next_sibling);
     }
 }
 
@@ -1183,6 +1205,16 @@ where
     ) {
         self.inner.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(element, ctx, parent, next_sibling);
+    }
 }
 
 /// Describes the input origin that initiated or sustained a scroll action.
@@ -1396,6 +1428,16 @@ where
     ) {
         self.inner.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(element, ctx, parent, next_sibling);
+    }
 }
 
 /// The raw wheel or touchpad scroll delivered to [`ViewEventExt::on_wheel`]
@@ -1522,6 +1564,16 @@ where
     ) {
         self.inner.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(element, ctx, parent, next_sibling);
+    }
 }
 
 /// A wrapper view that attaches a frame tick listener to an inner view.
@@ -1599,6 +1651,16 @@ where
     ) {
         self.inner.on_layout(element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(element, ctx, parent, next_sibling);
+    }
 }
 
 /// A wrapper view that attaches an OS theme change listener to an inner view.
@@ -1675,6 +1737,16 @@ where
         ctx: &mut Context,
     ) {
         self.inner.on_layout(element, computed, ctx);
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(element, ctx, parent, next_sibling);
     }
 }
 
@@ -1903,6 +1975,17 @@ where
         self.inner
             .on_layout(&mut element.inner_element, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .recompose(&mut element.inner_element, ctx, parent, next_sibling);
+    }
 }
 
 /// Contextual payload passed to keyboard event listeners.
@@ -2105,6 +2188,16 @@ where
         ctx: &mut Context,
     ) {
         self.inner.on_layout(element, computed, ctx);
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(element, ctx, parent, next_sibling);
     }
 }
 
@@ -3359,6 +3452,17 @@ where
             element.pending_computed = Some(computed);
             ctx.request_frame();
         }
+    }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        self.inner
+            .recompose(&mut element.inner_element, ctx, parent, next_sibling);
     }
 }
 

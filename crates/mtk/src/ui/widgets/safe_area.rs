@@ -153,4 +153,15 @@ impl<State, Child: View<State>> View<State> for SafeArea<Child> {
             .unwrap_or_default();
         self.child.on_layout(&mut element.1, child, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        self.child
+            .recompose(&mut element.1, ctx, Some(element.0), None);
+    }
 }

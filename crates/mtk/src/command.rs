@@ -13,6 +13,7 @@ type AsyncAction<Msg> = Box<dyn FnOnce(WindowHandle<Msg>) + Send>;
 pub struct Command<Msg: 'static + Send> {
     pub(crate) sync_actions: Vec<SyncAction<Msg>>,
     pub(crate) async_actions: Vec<AsyncAction<Msg>>,
+    pub(crate) skip_rebuild: bool,
 }
 
 impl<Msg: 'static + Send> Command<Msg> {
@@ -21,7 +22,30 @@ impl<Msg: 'static + Send> Command<Msg> {
         Self {
             sync_actions: Vec::new(),
             async_actions: Vec::new(),
+            skip_rebuild: false,
         }
+    }
+
+    /// Marks this update as having mutated only reactive [`Signal`](crate::ui::Signal)s,
+    /// allowing the window to skip calling the root view builder and only recompose dirty scopes.
+    ///
+    /// Changes `update` made to plain state are kept but not shown until the next
+    /// root rebuild. The root is still rebuilt if another message handled in the
+    /// same pass asks for it.
+    pub fn recompose_only() -> Self {
+        Self {
+            sync_actions: Vec::new(),
+            async_actions: Vec::new(),
+            skip_rebuild: true,
+        }
+    }
+
+    /// Marks this command so that the root view builder is skipped and only dirty reactive scopes recompose.
+    ///
+    /// See [`recompose_only`](Self::recompose_only).
+    pub fn with_recompose_only(mut self) -> Self {
+        self.skip_rebuild = true;
+        self
     }
 
     /// Performs a synchronous side-effect with full, direct access to [`Context`].
@@ -34,6 +58,7 @@ impl<Msg: 'static + Send> Command<Msg> {
         Self {
             sync_actions: vec![Box::new(action)],
             async_actions: Vec::new(),
+            skip_rebuild: false,
         }
     }
 
@@ -54,16 +79,26 @@ impl<Msg: 'static + Send> Command<Msg> {
                     let _ = handle.send(msg);
                 });
             })],
+            skip_rebuild: false,
         }
     }
 
     /// Batches multiple commands together into a single composite command.
+    ///
+    /// The root rebuild is skipped only if every command asks for it, so
+    /// [`Command::none`] in the batch brings it back. To skip it regardless, call
+    /// [`with_recompose_only`](Self::with_recompose_only) on the result.
     pub fn batch(commands: impl IntoIterator<Item = Command<Msg>>) -> Self {
         let mut combined = Self::none();
+        let mut saw_any = false;
+        let mut all_skip_rebuild = true;
         for cmd in commands {
+            saw_any = true;
+            all_skip_rebuild &= cmd.skip_rebuild;
             combined.sync_actions.extend(cmd.sync_actions);
             combined.async_actions.extend(cmd.async_actions);
         }
+        combined.skip_rebuild = saw_any && all_skip_rebuild;
         combined
     }
 
@@ -221,5 +256,11 @@ mod tests {
 
         let from_vec: Command<i32> = vec![Command::none(), Command::none()].into_command();
         assert!(from_vec.is_empty());
+
+        let recompose = Command::<i32>::recompose_only();
+        assert!(recompose.skip_rebuild);
+        assert!(Command::batch([Command::<i32>::recompose_only()]).skip_rebuild);
+        assert!(!Command::batch([Command::<i32>::recompose_only(), Command::none()]).skip_rebuild);
+        assert!(!Command::<i32>::batch([]).skip_rebuild);
     }
 }

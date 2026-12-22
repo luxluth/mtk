@@ -337,6 +337,21 @@ where
             .unwrap_or_default();
         self.inner.on_layout(&mut element.inner_element, child, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        self.inner.recompose(
+            &mut element.inner_element,
+            ctx,
+            Some(element.container_node),
+            None,
+        );
+    }
 }
 
 #[cfg(test)]

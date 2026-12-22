@@ -391,6 +391,30 @@ where
         let comp = element.current_node.get_computed(ctx).unwrap_or_default();
         self.view.on_layout(&mut element.current_el, comp, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        _parent: Option<Node>,
+        _next_sibling: Option<Node>,
+    ) {
+        self.view.recompose(
+            &mut element.current_el,
+            ctx,
+            Some(element.container_node),
+            None,
+        );
+        let node = self.view.get_node(&element.current_el);
+        if node != element.current_node {
+            // A running transition moves the new node from its next tick on,
+            // and gives it these back when it ends.
+            let constraints = node.get_constraints(ctx).unwrap_or_default();
+            element.current_node = node;
+            element.current_orig_positioning = constraints.positioning;
+            element.current_orig_z_index = constraints.z_index;
+        }
+    }
 }
 
 #[cfg(test)]

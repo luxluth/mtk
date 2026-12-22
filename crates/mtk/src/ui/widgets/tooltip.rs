@@ -317,29 +317,7 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
 
     fn build(&self, ctx: &mut Context) -> Self::Element {
         let inner_el = self.inner.build(ctx);
-        let tooltip_node = ctx.create_node();
-        if let Some(loc) = self.source_loc {
-            ctx.set_node_source(tooltip_node, loc);
-        }
-
-        tooltip_node.set_text(ctx, &self.text);
-
-        let mut final_style = self.resolve_style();
-        let base_effects = final_style.base_effects.clone();
-
-        if final_style.base_constraints.positioning == PositionStrategy::Inflow {
-            let (tooltip_w, tooltip_h) = measure_tooltip_dimensions(&self.text, &final_style, ctx);
-            final_style.base_constraints.positioning = compute_absolute_position(
-                self.placement,
-                self.offset,
-                0.0,
-                0.0,
-                tooltip_w,
-                tooltip_h,
-            );
-        }
-
-        final_style.apply_to_node(ctx, tooltip_node);
+        let (tooltip_node, base_effects) = self.create_tooltip_node(ctx);
 
         TooltipElement {
             inner_el,
@@ -505,9 +483,60 @@ impl<State, V: View<State>> View<State> for Tooltip<V> {
     ) {
         self.inner.on_layout(&mut element.inner_el, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<Node>,
+        next_sibling: Option<Node>,
+    ) {
+        let old_node = self.inner.get_node(&element.inner_el);
+        self.inner
+            .recompose(&mut element.inner_el, ctx, parent, next_sibling);
+        // A tooltip shown on a node that was replaced is destroyed with it.
+        if element.is_attached && self.inner.get_node(&element.inner_el) != old_node {
+            ctx.destroy_node(element.tooltip_node);
+            (element.tooltip_node, element.base_effects) = self.create_tooltip_node(ctx);
+            element.is_attached = false;
+            element.is_hovered = false;
+            element.hover_start = None;
+            element.anim_phase = TooltipAnimPhase::Hidden;
+            element.anim_progress = AnimatedValue::new(0.0);
+        }
+    }
 }
 
 impl<V> Tooltip<V> {
+    /// Creates the detached tooltip node, with its effects at rest.
+    fn create_tooltip_node(&self, ctx: &mut Context) -> (Node, Effects) {
+        let tooltip_node = ctx.create_node();
+        if let Some(loc) = self.source_loc {
+            ctx.set_node_source(tooltip_node, loc);
+        }
+
+        tooltip_node.set_text(ctx, &self.text);
+
+        let mut final_style = self.resolve_style();
+        let base_effects = final_style.base_effects.clone();
+
+        if final_style.base_constraints.positioning == PositionStrategy::Inflow {
+            let (tooltip_w, tooltip_h) = measure_tooltip_dimensions(&self.text, &final_style, ctx);
+            final_style.base_constraints.positioning = compute_absolute_position(
+                self.placement,
+                self.offset,
+                0.0,
+                0.0,
+                tooltip_w,
+                tooltip_h,
+            );
+        }
+
+        final_style.apply_to_node(ctx, tooltip_node);
+
+        (tooltip_node, base_effects)
+    }
+
     fn update_position<E>(
         &self,
         element: &mut TooltipElement<E>,

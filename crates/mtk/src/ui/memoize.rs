@@ -111,4 +111,16 @@ where
     ) {
         element.1.on_layout(&mut element.2, computed, ctx);
     }
+
+    fn recompose(
+        &self,
+        element: &mut Self::Element,
+        ctx: &mut Context,
+        parent: Option<crate::Node>,
+        next_sibling: Option<crate::Node>,
+    ) {
+        element
+            .1
+            .recompose(&mut element.2, ctx, parent, next_sibling);
+    }
 }
