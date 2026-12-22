@@ -67,6 +67,11 @@ where
         let mut render_timings = RenderTimings::default();
         if let Some(renderer) = &mut self.renderer {
             if !self.force_redraw && !renderer.has_visual_changes(&self.context) {
+                // What only a screen reader can tell may have changed.
+                #[cfg(feature = "accessibility")]
+                if !self.context.dirty_accessibility.is_empty() {
+                    self.update_accessibility();
+                }
                 return false;
             }
             self.force_redraw = false;
@@ -82,9 +87,7 @@ where
         }
 
         #[cfg(feature = "accessibility")]
-        if let Some(adapter) = &mut self.a11y_adapter {
-            adapter.update_if_active(|is_full| self.context.build_accesskit_tree_update(is_full));
-        }
+        self.update_accessibility();
 
         if self.frame_stats.enabled() {
             self.frame_stats.record(
@@ -100,6 +103,14 @@ where
             );
         }
         true
+    }
+
+    /// Sends the tree to the screen reader, if there is one.
+    #[cfg(feature = "accessibility")]
+    pub(super) fn update_accessibility(&mut self) {
+        if let Some(adapter) = &mut self.a11y_adapter {
+            adapter.update_if_active(|is_full| self.context.build_accesskit_tree_update(is_full));
+        }
     }
 
     /// Tells the views where they were laid out (`adaptive`, `on_resize`, …),

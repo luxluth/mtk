@@ -218,11 +218,7 @@ where
                         data: req.data,
                     };
                     self.dispatch_and_rebuild(mtk_event);
-                    if let Some(adapter) = &mut self.a11y_adapter {
-                        adapter.update_if_active(|is_full| {
-                            self.context.build_accesskit_tree_update(is_full)
-                        });
-                    }
+                    self.update_accessibility();
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
