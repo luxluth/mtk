@@ -1,18 +1,19 @@
-//! Answers the event loop: the window's creation, its input, and its frames.
+//! Answers the event loop: the window's creation, its input, and its closing.
 
 use super::{Window, WindowDimension};
 use crate::{
     Node,
+    debugger::DebugEvent,
     ui::{Event, View},
-    windowing::{frame_stats, renderer::Renderer},
+    windowing::renderer::Renderer,
 };
 use std::{sync::Arc, time::Instant};
 use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::{
-        ButtonSource, DeviceEvent, ElementState, MouseScrollDelta, PointerSource, TabletToolKind,
-        WindowEvent,
+        ButtonSource, DeviceEvent, ElementState, MouseScrollDelta, PointerSource, TabletToolData,
+        TabletToolKind, WindowEvent,
     },
     event_loop::ActiveEventLoop,
     window::{
@@ -31,6 +32,57 @@ where
         self.view
             .get_node(&self.element)
             .set_dirty(&mut self.context);
+    }
+
+    /// Closes the window.
+    fn close(&self, event_loop: &dyn ActiveEventLoop) {
+        self.tell_debugger(DebugEvent::Closed);
+        event_loop.exit();
+    }
+
+    fn tell_debugger(&self, event: DebugEvent) {
+        if let Some(tx) = &self.debug_tx {
+            let _ = tx.send(event);
+        }
+    }
+
+    /// The nodes the pointer acts on, topmost first: those under it, and the
+    /// one that captured it wherever it is.
+    fn pointer_targets(&mut self) -> Vec<Node> {
+        let (x, y) = self.cursor_pos;
+        let mut nodes = self.context.pick(x, y).to_vec();
+        if let Some(cap) = &self.context.captured_pointer
+            && !nodes.contains(&cap.node)
+        {
+            nodes.insert(0, cap.node);
+        }
+        nodes
+    }
+
+    /// Sends a pen's input. `pressed` is its button's new state, or `None`
+    /// for a move, during which the pen is pressed if it feels a pressure.
+    fn dispatch_stylus(
+        &mut self,
+        kind: TabletToolKind,
+        data: &TabletToolData,
+        pressed: Option<bool>,
+        hit_nodes: &[Node],
+    ) {
+        let default_pressure = if pressed == Some(true) { 1.0 } else { 0.0 };
+        let pressure = data
+            .force
+            .as_ref()
+            .map_or(default_pressure, |f| f.normalized(None) as f32);
+        let (x, y) = self.cursor_pos;
+        self.dispatch_and_rebuild(Event::StylusInput {
+            x,
+            y,
+            pressure,
+            tilt: data.clone().tilt().map(|t| (t.x as f32, t.y as f32)),
+            is_eraser: kind == TabletToolKind::Eraser,
+            pressed: pressed.unwrap_or(pressure > 0.0),
+            hit_nodes: hit_nodes.to_vec(),
+        });
     }
 
     fn process_clipboard_requests(&mut self, event_loop: &dyn ActiveEventLoop) {
@@ -70,10 +122,7 @@ where
         #[cfg(feature = "accessibility")]
         self.process_a11y_events();
         if self.context.close_requested {
-            if let Some(tx) = &self.debug_tx {
-                let _ = tx.send(crate::debugger::DebugEvent::Closed);
-            }
-            event_loop.exit();
+            self.close(event_loop);
         }
     }
 
@@ -137,18 +186,8 @@ where
         self.context.theme = window.theme();
 
         #[cfg(target_os = "android")]
-        {
-            use winit::platform::android::WindowExtAndroid;
-            let content = window.content_rect();
-            let phys = window.surface_size();
-            if content.right > 0 && content.bottom > 0 {
-                self.context.safe_area = crate::style::Edges {
-                    top: content.top as f32 / scale_factor,
-                    bottom: (phys.height as i32 - content.bottom).max(0) as f32 / scale_factor,
-                    left: content.left as f32 / scale_factor,
-                    right: (phys.width as i32 - content.right).max(0) as f32 / scale_factor,
-                };
-            }
+        if let Some(insets) = known_content_insets(&*window, scale_factor) {
+            self.context.safe_area = insets;
         }
 
         let phys_size = window.surface_size();
@@ -216,30 +255,16 @@ where
         self.process_clipboard_requests(event_loop);
 
         if self.context.close_requested {
-            if let Some(tx) = &self.debug_tx {
-                let _ = tx.send(crate::debugger::DebugEvent::Closed);
-            }
-            event_loop.exit();
+            self.close(event_loop);
             return;
         }
 
         #[cfg(target_os = "android")]
-        if let Some(window) = &self.window {
-            use winit::platform::android::WindowExtAndroid;
-            let content = window.content_rect();
-            let size = window.surface_size();
-            let s = window.scale_factor() as f32;
-            if content.right > 0 && content.bottom > 0 {
-                let new_safe_area = crate::style::Edges {
-                    top: content.top as f32 / s,
-                    bottom: (size.height as i32 - content.bottom).max(0) as f32 / s,
-                    left: content.left as f32 / s,
-                    right: (size.width as i32 - content.right).max(0) as f32 / s,
-                };
-                if self.context.safe_area != new_safe_area {
-                    window.request_redraw();
-                }
-            }
+        if let Some(window) = &self.window
+            && let Some(insets) = known_content_insets(&**window, window.scale_factor() as f32)
+            && self.context.safe_area != insets
+        {
+            window.request_redraw();
         }
 
         if self.debug_tx.is_some()
@@ -288,10 +313,7 @@ where
             WindowEvent::CloseRequested => {
                 // TODO: add a before_close hook that may
                 // decide if we close the window or not
-                if let Some(tx) = &self.debug_tx {
-                    let _ = tx.send(crate::debugger::DebugEvent::Closed);
-                }
-                event_loop.exit();
+                self.close(event_loop);
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 self.context.modifiers = modifiers.state();
@@ -320,16 +342,8 @@ where
                 if is_focused {
                     #[cfg(target_os = "android")]
                     {
-                        use winit::platform::android::WindowExtAndroid;
-                        let content = window.content_rect();
-                        let size = window.surface_size();
                         let s = window.scale_factor() as f32;
-                        self.context.safe_area = crate::style::Edges {
-                            top: content.top as f32 / s,
-                            bottom: (size.height as i32 - content.bottom).max(0) as f32 / s,
-                            left: content.left as f32 / s,
-                            right: (size.width as i32 - content.right).max(0) as f32 / s,
-                        };
+                        self.context.safe_area = content_insets(&*window, window.surface_size(), s);
                     }
                     self.mark_root_dirty();
                     window.request_redraw();
@@ -365,14 +379,7 @@ where
 
                 #[cfg(target_os = "android")]
                 {
-                    use winit::platform::android::WindowExtAndroid;
-                    let content = window.content_rect();
-                    self.context.safe_area = crate::style::Edges {
-                        top: content.top as f32 / scale_factor,
-                        bottom: (size.height as i32 - content.bottom).max(0) as f32 / scale_factor,
-                        left: content.left as f32 / scale_factor,
-                        right: (size.width as i32 - content.right).max(0) as f32 / scale_factor,
-                    };
+                    self.context.safe_area = content_insets(&*window, size, scale_factor);
                 }
 
                 if let Some(renderer) = &mut self.renderer {
@@ -409,15 +416,7 @@ where
 
                 #[cfg(target_os = "android")]
                 {
-                    use winit::platform::android::WindowExtAndroid;
-                    let content = window.content_rect();
-                    let size = window.surface_size();
-                    self.context.safe_area = crate::style::Edges {
-                        top: content.top as f32 / s,
-                        bottom: (size.height as i32 - content.bottom).max(0) as f32 / s,
-                        left: content.left as f32 / s,
-                        right: (size.width as i32 - content.right).max(0) as f32 / s,
-                    };
+                    self.context.safe_area = content_insets(&*window, window.surface_size(), s);
                 }
 
                 self.mark_root_dirty();
@@ -442,42 +441,17 @@ where
                     return;
                 }
 
-                let mut hit_nodes = self.context.pick(x, y).to_vec();
-                if let Some(cap) = &self.context.captured_pointer
-                    && !hit_nodes.contains(&cap.node)
-                {
-                    hit_nodes.insert(0, cap.node);
-                }
+                let hit_nodes = self.pointer_targets();
 
                 self.pointer_hits.clone_from(&hit_nodes);
                 let hit_top = hit_nodes.first().copied();
                 if self.hovered_node != hit_top {
                     self.hovered_node = hit_top;
-                    if let Some(tx) = &self.debug_tx {
-                        let _ = tx.send(crate::debugger::DebugEvent::HoveredNode(
-                            hit_top.map(|n| n.id()),
-                        ));
-                    }
+                    self.tell_debugger(DebugEvent::HoveredNode(hit_top.map(|n| n.id())));
                 }
 
                 if let PointerSource::TabletTool { kind, data } = &source {
-                    let pressure = data
-                        .force
-                        .as_ref()
-                        .map_or(0.0, |f| f.normalized(None) as f32);
-                    let tilt = data.clone().tilt().map(|t| (t.x as f32, t.y as f32));
-                    let is_eraser = *kind == TabletToolKind::Eraser;
-                    let pressed = pressure > 0.0;
-                    let stylus_event = Event::StylusInput {
-                        x,
-                        y,
-                        pressure,
-                        tilt,
-                        is_eraser,
-                        pressed,
-                        hit_nodes: hit_nodes.clone(),
-                    };
-                    self.dispatch_and_rebuild(stylus_event);
+                    self.dispatch_stylus(*kind, data, None, &hit_nodes);
                 }
 
                 let mtk_event = Event::CursorMoved {
@@ -501,35 +475,10 @@ where
                 let y = (position.y / scale_factor) as f32;
                 self.cursor_pos = (x, y);
 
-                let mut hit_nodes = self
-                    .context
-                    .pick(self.cursor_pos.0, self.cursor_pos.1)
-                    .to_vec();
-                if let Some(cap) = &self.context.captured_pointer
-                    && !hit_nodes.contains(&cap.node)
-                {
-                    hit_nodes.insert(0, cap.node);
-                }
+                let hit_nodes = self.pointer_targets();
 
                 if let ButtonSource::TabletTool { kind, data, .. } = &button {
-                    let pressure = data
-                        .force
-                        .as_ref()
-                        .map_or(if pressed { 1.0 } else { 0.0 }, |f| {
-                            f.normalized(None) as f32
-                        });
-                    let tilt = data.clone().tilt().map(|t| (t.x as f32, t.y as f32));
-                    let is_eraser = *kind == TabletToolKind::Eraser;
-                    let stylus_event = Event::StylusInput {
-                        x,
-                        y,
-                        pressure,
-                        tilt,
-                        is_eraser,
-                        pressed,
-                        hit_nodes: hit_nodes.clone(),
-                    };
-                    self.dispatch_and_rebuild(stylus_event);
+                    self.dispatch_stylus(*kind, data, Some(pressed), &hit_nodes);
                 }
 
                 self.pointer_hits.clone_from(&hit_nodes);
@@ -554,9 +503,7 @@ where
             WindowEvent::PointerLeft { .. } => {
                 self.hovered_node = None;
                 self.pointer_hits.clear();
-                if let Some(tx) = &self.debug_tx {
-                    let _ = tx.send(crate::debugger::DebugEvent::HoveredNode(None));
-                }
+                self.tell_debugger(DebugEvent::HoveredNode(None));
             }
             WindowEvent::MouseWheel {
                 delta,
@@ -603,172 +550,9 @@ where
                 }
             }
             WindowEvent::RedrawRequested => {
-                let frame_start = Instant::now();
-                // Process incoming commands from TUI debugger
-                if let Some(rx_cmd) = &self.debug_rx_cmd {
-                    while let Ok(cmd) = rx_cmd.try_recv() {
-                        match cmd {
-                            crate::debugger::DebugCommand::HighlightNode(maybe_id) => {
-                                self.context.highlight_node = maybe_id.map(|id| {
-                                    Node(crate::layout::NodeId {
-                                        index: id as u32,
-                                        generation: 0,
-                                    })
-                                });
-                            }
-                            crate::debugger::DebugCommand::RequestSnapshot => {
-                                let scale_factor = window.scale_factor() as f32;
-                                let size = window.surface_size();
-                                let logical_w = size.width as f32 / scale_factor;
-                                let logical_h = size.height as f32 / scale_factor;
-                                self.context.compute_layout(logical_w, logical_h);
-                                if let Some(tx) = &self.debug_tx {
-                                    let snapshot = self.context.build_debug_snapshot(
-                                        logical_w,
-                                        logical_h,
-                                        self.hovered_node,
-                                    );
-                                    let _ = tx.send(crate::debugger::DebugEvent::LayoutUpdated(
-                                        Box::new(snapshot),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let now = Instant::now();
-                let dt = now.duration_since(self.last_frame_time).as_secs_f32();
-                self.last_frame_time = now;
-                self.context.dt = dt;
-                let t_tick = Instant::now();
-                self.dispatch_and_rebuild(Event::Tick { dt });
-                let tick_time = t_tick.elapsed();
-
-                let scale_factor = window.scale_factor() as f32;
-                self.context.scale_factor = scale_factor;
-
-                let phys_size = window.surface_size();
-                let logical_w = phys_size.width as f32 / scale_factor;
-                let logical_h = phys_size.height as f32 / scale_factor;
-
-                #[cfg(target_os = "android")]
-                {
-                    use winit::platform::android::WindowExtAndroid;
-                    let content = window.content_rect();
-                    let size = window.surface_size();
-                    let s = scale_factor;
-                    if content.right > 0 && content.bottom > 0 {
-                        let new_safe_area = crate::style::Edges {
-                            top: content.top as f32 / s,
-                            bottom: (size.height as i32 - content.bottom).max(0) as f32 / s,
-                            left: content.left as f32 / s,
-                            right: (size.width as i32 - content.right).max(0) as f32 / s,
-                        };
-                        if self.context.safe_area != new_safe_area {
-                            self.context.safe_area = new_safe_area;
-                            self.rebuild_from_root();
-                        }
-                    }
-                }
-
-                let t_layout = Instant::now();
-                self.context.compute_layout(logical_w, logical_h);
-                let layout_time = t_layout.elapsed();
-
-                // Post-layout hook: notify views of their resolved geometry (adaptive, on_resize, etc.).
-                // A second stabilization pass runs if any adaptive view mutated the layout tree.
-                let root_comp = self
-                    .context
-                    .layout
-                    .root
-                    .and_then(|r| self.context.layout.get_computed(r))
-                    .copied()
-                    .unwrap_or_default();
-
-                let t_post = Instant::now();
-                let mut iterations = 0;
-                while iterations < 3 {
-                    self.view
-                        .on_layout(&mut self.element, root_comp, &mut self.context);
-                    if self.context.has_dirties() {
-                        self.context.compute_layout(logical_w, logical_h);
-                        iterations += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let post_layout_time = t_post.elapsed();
-
-                if let Some(tx) = &self.debug_tx {
-                    let snapshot =
-                        self.context
-                            .build_debug_snapshot(logical_w, logical_h, self.hovered_node);
-                    let _ = tx.send(crate::debugger::DebugEvent::LayoutUpdated(Box::new(
-                        snapshot,
-                    )));
-                }
-
-                let viewport = crate::style::Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: logical_w,
-                    h: logical_h,
-                };
-                let t_render_list = Instant::now();
-                self.context.build_render_list(viewport);
-                let render_list_time = t_render_list.elapsed();
-
-                let mut render_time = std::time::Duration::ZERO;
-                let mut render_timings = frame_stats::RenderTimings::default();
-                if let Some(renderer) = &mut self.renderer {
-                    if !self.force_redraw && !renderer.has_visual_changes(&self.context) {
-                        return;
-                    }
-                    self.force_redraw = false;
-                    let t_render = Instant::now();
-                    let focused_caret = renderer.render(&self.context);
-                    render_time = t_render.elapsed();
-                    render_timings = renderer.timings;
-                    self.context.dirty_effects.clear();
-                    self.context.dirty_text.clear();
-                    if let Some(window) = &self.window
-                        && let Some(caret) = focused_caret
-                    {
-                        let position = PhysicalPosition::new(
-                            (caret[0] * scale_factor) as u32,
-                            (caret[1] * scale_factor) as u32,
-                        );
-                        let size = PhysicalSize::new(
-                            (caret[2] * scale_factor) as u32,
-                            (caret[3] * scale_factor) as u32,
-                        );
-                        let _ = window.request_ime_update(ImeRequest::Update(
-                            ImeRequestData::default()
-                                .with_cursor_area(position.into(), size.into()),
-                        ));
-                    }
-                }
-
-                #[cfg(feature = "accessibility")]
-                if let Some(adapter) = &mut self.a11y_adapter {
-                    adapter.update_if_active(|is_full| {
-                        self.context.build_accesskit_tree_update(is_full)
-                    });
-                }
-
-                if self.frame_stats.enabled() {
-                    self.frame_stats.record(
-                        frame_start,
-                        &[
-                            ("tick", tick_time),
-                            ("layout", layout_time),
-                            ("post-layout", post_layout_time),
-                            ("render-list", render_list_time),
-                        ],
-                        &render_timings,
-                        render_time,
-                    );
+                let drawn = self.draw_frame(&*window);
+                if !drawn {
+                    return;
                 }
             }
             _ => {}
@@ -781,10 +565,37 @@ where
         self.process_clipboard_requests(event_loop);
 
         if self.context.close_requested {
-            if let Some(tx) = &self.debug_tx {
-                let _ = tx.send(crate::debugger::DebugEvent::Closed);
-            }
-            event_loop.exit();
+            self.close(event_loop);
         }
     }
+}
+
+/// How far the system's bars and cutouts reach into a window of `size`, in
+/// logical pixels.
+#[cfg(target_os = "android")]
+fn content_insets(
+    window: &dyn WinitWindow,
+    size: PhysicalSize<u32>,
+    scale: f32,
+) -> crate::style::Edges {
+    use winit::platform::android::WindowExtAndroid;
+    let content = window.content_rect();
+    crate::style::Edges {
+        top: content.top as f32 / scale,
+        bottom: (size.height as i32 - content.bottom).max(0) as f32 / scale,
+        left: content.left as f32 / scale,
+        right: (size.width as i32 - content.right).max(0) as f32 / scale,
+    }
+}
+
+/// [`content_insets`], or `None` until the system says where the content goes.
+#[cfg(target_os = "android")]
+pub(super) fn known_content_insets(
+    window: &dyn WinitWindow,
+    scale: f32,
+) -> Option<crate::style::Edges> {
+    use winit::platform::android::WindowExtAndroid;
+    let content = window.content_rect();
+    (content.right > 0 && content.bottom > 0)
+        .then(|| content_insets(window, window.surface_size(), scale))
 }

@@ -1,6 +1,7 @@
 mod attributes;
 mod dispatch;
 mod events;
+mod frame;
 
 pub use attributes::{WindowAttributes, WindowDimension};
 
