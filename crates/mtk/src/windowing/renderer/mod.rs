@@ -1405,6 +1405,18 @@ impl Renderer {
     }
 }
 
+/// The pixels a clip lets through, as `[x0, y0, x1, y1]`: those whose centre is
+/// in it, as the box shader decides. Text and textures, clipped by a scissor,
+/// then end on the same pixel as the boxes under and over them.
+fn clip_pixels(clip: crate::style::Rect) -> [f32; 4] {
+    [
+        (clip.x - 0.5).ceil(),
+        (clip.y - 0.5).ceil(),
+        (clip.x + clip.w + 0.5).floor(),
+        (clip.y + clip.h + 0.5).floor(),
+    ]
+}
+
 fn compute_scissor_rect(
     clip: crate::style::Rect,
     screen_width: u32,
@@ -1413,10 +1425,11 @@ fn compute_scissor_rect(
     let max_w = screen_width as f32;
     let max_h = screen_height as f32;
 
-    let x0 = clip.x.clamp(0.0, max_w).floor() as u32;
-    let y0 = clip.y.clamp(0.0, max_h).floor() as u32;
-    let x1 = (clip.x + clip.w).clamp(0.0, max_w).ceil() as u32;
-    let y1 = (clip.y + clip.h).clamp(0.0, max_h).ceil() as u32;
+    let [x0, y0, x1, y1] = clip_pixels(clip);
+    let x0 = x0.clamp(0.0, max_w) as u32;
+    let y0 = y0.clamp(0.0, max_h) as u32;
+    let x1 = x1.clamp(0.0, max_w) as u32;
+    let y1 = y1.clamp(0.0, max_h) as u32;
 
     let cw = x1.saturating_sub(x0);
     let ch = y1.saturating_sub(y0);
@@ -2290,16 +2303,17 @@ fn prepare_commands<'a, I>(
                 if count > 0 {
                     let effective_clip = match (text_clip, range.glyph_bounds) {
                         (Some(clip), Some([gx0, gy0, gx1, gy1])) => {
+                            let [cx0, cy0, cx1, cy1] = clip_pixels(clip);
                             if gx1 <= clip.x
                                 || gy1 <= clip.y
                                 || gx0 >= clip.x + clip.w
                                 || gy0 >= clip.y + clip.h
                             {
                                 None
-                            } else if gx0 >= clip.x.floor()
-                                && gy0 >= clip.y.floor()
-                                && gx1 <= (clip.x + clip.w).ceil()
-                                && gy1 <= (clip.y + clip.h).ceil()
+                            } else if gx0 >= cx0
+                                && gy0 >= cy0
+                                && gx1 <= cx1
+                                && gy1 <= cy1
                                 && gx0 >= 0.0
                                 && gy0 >= 0.0
                                 && gx1 <= screen_w_f32
@@ -8054,6 +8068,74 @@ mod dirty_caching_tests {
             drop(data);
             readback.unmap();
             (Some(pixels), stats)
+        }
+    }
+
+    /// A clip ends on the same pixel for text and for boxes: a box laid over
+    /// text covers all that shows of it. On a scaled display, an edge snapped to
+    /// a pixel comes out a hair beside it.
+    #[test]
+    fn test_text_and_boxes_are_clipped_to_the_same_pixels() {
+        let Some((device, queue)) = test_gpu() else {
+            return;
+        };
+        let (w, h) = (120u32, 90u32);
+        let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, true);
+        let mut render = |scale: f32, edge: f32, with_text: bool, covered: bool| {
+            let mut ctx = Context::new();
+            ctx.scale_factor = scale;
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(w as f32))
+                .height(Size::px(h as f32))
+                .bg_color(Color::from_rgba8(255, 255, 255, 255))
+                .apply_to_node(&mut ctx, root);
+            let clip = ctx.create_node();
+            Style::new()
+                .position(PositionStrategy::absolute().left(0.0).top(10.0 + edge))
+                .width(Size::px(100.0))
+                .height(Size::px(30.0))
+                .overflow(crate::style::Overflow::Hidden)
+                .apply_to_node(&mut ctx, clip);
+            root.append(&mut ctx, clip);
+            if with_text {
+                let label = ctx.create_node();
+                Style::new()
+                    .position(PositionStrategy::absolute().left(0.0).top(-20.0))
+                    .apply_to_node(&mut ctx, label);
+                label.set_text_with_userdata(
+                    &mut ctx,
+                    "HHHH",
+                    crate::style::TextStyle {
+                        font_size: crate::style::Length::Px(80.0),
+                        color: Color::from_rgba8(0, 0, 0, 255),
+                        ..Default::default()
+                    },
+                );
+                clip.append(&mut ctx, label);
+            }
+            if covered {
+                let cover = ctx.create_node();
+                Style::new()
+                    .position(PositionStrategy::absolute().left(-2.0).top(-2.0))
+                    .width(Size::px(104.0))
+                    .height(Size::px(34.0))
+                    .bg_color(Color::from_rgba8(255, 255, 255, 255))
+                    .apply_to_node(&mut ctx, cover);
+                clip.append(&mut ctx, cover);
+            }
+            ctx.root_attach(root);
+            pipe.render(&mut ctx).0
+        };
+        for scale in [1.0, 1.2] {
+            for edge in (0..5).map(|i| i as f32 * 0.9) {
+                let mut render = |text, cover| render(scale, edge, text, cover);
+                assert!(render(true, false) != render(false, false), "no text");
+                assert!(
+                    render(true, true) == render(false, true),
+                    "text shows around its cover at {edge}, scale {scale}"
+                );
+            }
         }
     }
 
