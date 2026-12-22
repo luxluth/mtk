@@ -21,7 +21,7 @@ use self::atlas::Atlas;
 use self::blur::BlurPipeline;
 use self::blur_groups::evaluate_blur_group_caches;
 use self::commands::{DrawBatch, prepare_debug_highlight, prepare_items};
-use self::content_blur::{ContentBlur, Item};
+use self::content_blur::{BlurPlan, ContentBlur, Item};
 use self::damage::DamageTracker;
 use self::damage_pass::{
     collect_dirty_damage_nodes, collect_group_rects, compute_batch_bounds,
@@ -89,17 +89,39 @@ pub struct Renderer {
     next_resource_rev: u64,
     no_cache: bool,
     supports_view_formats: bool,
-    pub(crate) scratch_quad_instances: Vec<QuadInstance>,
+    scratch: Scratch,
     last_uploaded_quads: Vec<QuadInstance>,
-    scratch_items: Vec<Item>,
-    scratch_group_batches: Vec<Vec<DrawBatch>>,
-    scratch_batches_pass1: Vec<DrawBatch>,
-    scratch_batches_pass3: Vec<DrawBatch>,
-    scratch_batches: Vec<DrawBatch>,
-    scratch_batch_bounds: Vec<[f32; 4]>,
     retained: RetainedScene,
     damage: DamageTracker,
     resource_topology_rev: u64,
+}
+
+/// What a frame draws. [`Renderer::render`] takes it out of the renderer and
+/// puts it back, so that the next frame reuses the memory, and the quads and
+/// batches when the scene is only patched.
+#[derive(Default)]
+struct Scratch {
+    quads: Vec<QuadInstance>,
+    /// The draw list of a frame without blurred groups.
+    items: Vec<Item>,
+    /// The batches of each blurred group.
+    group_batches: Vec<Vec<DrawBatch>>,
+    /// The batches drawn straight to the window, or, under frosted glass,
+    /// those from the first glass box on.
+    batches: Vec<DrawBatch>,
+    batch_bounds: Vec<[f32; 4]>,
+    /// The batches behind the first frosted glass box.
+    backdrop_batches: Vec<DrawBatch>,
+}
+
+/// What every way of drawing a frame needs to know about it.
+struct Frame<'a> {
+    context: &'a crate::Context,
+    cmds: &'a [crate::render::RenderCommand<'a>],
+    /// The window's texture.
+    view: &'a wgpu::TextureView,
+    /// The nodes whose content or opacity changed since the last frame.
+    dirty_nodes: &'a std::collections::HashSet<crate::Node>,
 }
 
 /// Picks the best swapchain alpha mode for `transparent`: opaque windows skip
@@ -282,14 +304,8 @@ impl Renderer {
             next_resource_rev: 1,
             no_cache: crate::windowing::frame_stats::no_cache_enabled(),
             supports_view_formats,
-            scratch_quad_instances: Vec::with_capacity(1024),
+            scratch: Scratch::default(),
             last_uploaded_quads: Vec::with_capacity(1024),
-            scratch_items: Vec::with_capacity(256),
-            scratch_group_batches: Vec::new(),
-            scratch_batches_pass1: Vec::with_capacity(64),
-            scratch_batches_pass3: Vec::with_capacity(64),
-            scratch_batches: Vec::with_capacity(64),
-            scratch_batch_bounds: Vec::with_capacity(64),
             retained: RetainedScene::default(),
             damage: DamageTracker::default(),
             resource_topology_rev: 1,
@@ -431,405 +447,17 @@ impl Renderer {
         let mut dirty_nodes = dirty_res_nodes;
         collect_dirty_damage_nodes(context, &self.retained, &text_out, &cmds, &mut dirty_nodes);
 
-        let mut quad_instances = std::mem::take(&mut self.scratch_quad_instances);
-        let mut batches = std::mem::take(&mut self.scratch_batches);
-        let mut batch_bounds = std::mem::take(&mut self.scratch_batch_bounds);
-
-        if let Some(patch_res) = try_retain_and_patch_scene(
-            &mut self.retained,
+        let frame = Frame {
             context,
-            &cmds,
-            &text_out,
-            &self.text_batch.retained_ranges,
-            self.size,
-            self.resource_topology_rev,
-            self.no_cache,
-            &self.textures,
-            &mut quad_instances,
-            &mut batches,
-            &mut batch_bounds,
-            &self.quad_batch,
-            &mut self.last_uploaded_quads,
-            &self.queue,
-        ) {
-            self.timings.blur_groups_cached += patch_res.blur_cached;
-            self.count_quads(&quad_instances);
-            compute_batch_bounds(
-                &batches,
-                &quad_instances,
-                &self.text_batch.scratch_instances,
-                self.size,
-                &mut batch_bounds,
-            );
-            let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
-            let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
-                &mut encoder,
-                &self.device,
-                &self.pipelines,
-                &mut self.scene,
-                &mut self.damage,
-                &view,
-                &batches,
-                &batch_bounds,
-                self.size,
-                self.atlas.generation,
-                self.no_cache,
-                context,
-                &cmds,
-                &dirty_nodes,
-                &group_rects,
-                &self.text_batch.bind_group,
-                &self.quad_batch.buffer,
-                &self.textures,
-                &self.content_blur.slots,
-                self.gpu_timer.as_mut(),
-            );
-            if self.scene.width == self.size.width && self.scene.height == self.size.height {
-                self.scene_signature = None;
-            }
-            self.timings.damage_pct = dmg_pct;
-            self.timings.damage_rects = dmg_rects;
-            self.timings.draw_batches = batches.len() as u32;
-
-            self.scratch_quad_instances = quad_instances;
-            self.scratch_batches = batches;
-            self.scratch_batch_bounds = batch_bounds;
-        } else {
-            // 3. Sort the render list into blurred groups, when a node is
-            // blurred (`Style::blur`), and draw each group into its texture.
-            let plan = content_blur::plan(context, &cmds, self.size.width, self.size.height);
-            let mut all_items = std::mem::take(&mut self.scratch_items);
-            all_items.clear();
-            let top: &[Item] = match &plan {
-                Some(plan) => &plan.top,
-                None => {
-                    all_items.extend((0..cmds.len()).map(Item::Cmd));
-                    &all_items
-                }
-            };
-
-            // 4. Determine if multi-pass background blur is required
-            let first_vibrancy_index = top.iter().position(|item| match *item {
-                Item::Cmd(i) => has_backdrop_blur(context, &cmds[i]),
-                Item::Group(_) => false,
-            });
-
-            quad_instances.clear();
-            let mut group_batches = std::mem::take(&mut self.scratch_group_batches);
-            for b in &mut group_batches {
-                b.clear();
-            }
-            if let Some(plan) = &plan {
-                self.content_blur.prepare(
-                    &self.device,
-                    &self.pipelines.texture_bind_group_layout,
-                    &self.pipelines.texture_sampler,
-                    self.size.width,
-                    self.size.height,
-                    &plan.groups,
-                );
-                evaluate_blur_group_caches(
-                    plan,
-                    &cmds,
-                    context,
-                    self.atlas.generation,
-                    self.no_cache,
-                    &self.textures,
-                    &mut self.content_blur,
-                );
-                if group_batches.len() < plan.groups.len() {
-                    group_batches.resize_with(plan.groups.len(), Vec::new);
-                }
-                for (g, group) in plan.groups.iter().enumerate() {
-                    if group.is_visible() && self.content_blur.is_group_dirty(g) {
-                        prepare_items(
-                            &group.items,
-                            group.unclip,
-                            &cmds,
-                            Some(plan),
-                            &self.content_blur,
-                            self.size,
-                            &self.text_batch.retained_ranges,
-                            &self.textures,
-                            context,
-                            &mut quad_instances,
-                            &mut group_batches[g],
-                        );
-                    }
-                }
-            }
-
-            if let Some(split_idx) = first_vibrancy_index {
-                self.retained.valid = false;
-                self.damage.invalidate();
-                let mut batches_pass1 = std::mem::take(&mut self.scratch_batches_pass1);
-                batches_pass1.clear();
-                let mut batches_pass3 = std::mem::take(&mut self.scratch_batches_pass3);
-                batches_pass3.clear();
-
-                for (items, b) in [
-                    (&top[..split_idx], &mut batches_pass1),
-                    (&top[split_idx..], &mut batches_pass3),
-                ] {
-                    prepare_items(
-                        items,
-                        None,
-                        &cmds,
-                        plan.as_ref(),
-                        &self.content_blur,
-                        self.size,
-                        &self.text_batch.retained_ranges,
-                        &self.textures,
-                        context,
-                        &mut quad_instances,
-                        b,
-                    );
-                }
-
-                prepare_debug_highlight(context, &mut quad_instances, &mut batches_pass3);
-
-                upload_quads_diff(
-                    &mut self.quad_batch,
-                    &self.device,
-                    &self.queue,
-                    &quad_instances,
-                    &mut self.last_uploaded_quads,
-                    self.no_cache,
-                );
-                self.count_quads(&quad_instances);
-                self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
-
-                // Ensure offscreen scene target and blur pyramid match window size
-                let scene_resized = self.scene.resize(
-                    &self.device,
-                    &self.pipelines.texture_bind_group_layout,
-                    &self.pipelines.texture_sampler,
-                    self.size.width,
-                    self.size.height,
-                );
-                let blur_resized = self.blur.resize(
-                    &self.device,
-                    &self.pipelines.solid_bind_group_layout,
-                    &self.pipelines.texture_sampler,
-                    self.size.width,
-                    self.size.height,
-                );
-                if scene_resized || blur_resized {
-                    self.scene_signature = None;
-                }
-                self.blur.ensure_pass0_bind_group(
-                    &self.device,
-                    &self.scene.view,
-                    scene_resized || blur_resized,
-                );
-
-                // MULTI-PASS FROSTED GLASS PIPELINE //
-                let bg_sig = batches_signature(
-                    (self.size.width as u64) << 32 | self.size.height as u64,
-                    &batches_pass1,
-                    &quad_instances,
-                    &self.text_batch.scratch_instances,
-                    self.atlas.generation,
-                    &self.textures,
-                    &self.content_blur.slots,
-                );
-
-                if !self.no_cache && self.scene_signature == Some(bg_sig) {
-                    self.timings.backdrop_cached = true;
-                } else {
-                    // Pass 1: Render background scene into offscreen scene target
-                    {
-                        let mut scene_pass =
-                            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("Scene Background Pass"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &self.scene.view,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                    depth_slice: None,
-                                })],
-                                depth_stencil_attachment: None,
-                                timestamp_writes: self
-                                    .gpu_timer
-                                    .as_mut()
-                                    .map(|t| t.pass("scene pass")),
-                                occlusion_query_set: None,
-                                multiview_mask: None,
-                            });
-
-                        execute_draw_batches(
-                            &mut scene_pass,
-                            &batches_pass1,
-                            self.size,
-                            None,
-                            &self.pipelines,
-                            &self.pipelines.dummy_solid_bind_group,
-                            &self.text_batch.bind_group,
-                            &self.quad_batch.buffer,
-                            &self.textures,
-                            &self.content_blur.slots,
-                            self.gpu_timer.as_mut(),
-                        );
-                    }
-
-                    // Pass 2: 5-pass Dual Kawase compute blur on background scene
-                    self.blur
-                        .execute(&mut encoder, self.size.width, self.size.height);
-                    self.scene_signature = Some(bg_sig);
-                }
-
-                let blurred_solid_bind_group = self
-                    .blur
-                    .solid_bind_group()
-                    .unwrap_or(&self.pipelines.dummy_solid_bind_group);
-
-                // Pass 3: Blit sharp scene, render frosted glass quads and foreground onto surface
-                {
-                    let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Surface Foreground Pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::DontCare(unsafe {
-                                    wgpu::LoadOpDontCare::enabled()
-                                }),
-                                store: wgpu::StoreOp::Store,
-                            },
-                            depth_slice: None,
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: self
-                            .gpu_timer
-                            .as_mut()
-                            .map(|t| t.pass("foreground pass")),
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-
-                    // Blit unblurred background scene onto surface
-                    surface_pass.set_scissor_rect(
-                        0,
-                        0,
-                        self.size.width.max(1),
-                        self.size.height.max(1),
-                    );
-                    surface_pass.set_pipeline(&self.pipelines.blit);
-                    surface_pass.set_bind_group(0, &self.scene.blit_bind_group, &[]);
-                    surface_pass.draw(0..3, 0..1);
-                    if let Some(timer) = self.gpu_timer.as_mut() {
-                        timer.mark(&mut surface_pass, "scene blit");
-                    }
-
-                    execute_draw_batches(
-                        &mut surface_pass,
-                        &batches_pass3,
-                        self.size,
-                        None,
-                        &self.pipelines,
-                        blurred_solid_bind_group,
-                        &self.text_batch.bind_group,
-                        &self.quad_batch.buffer,
-                        &self.textures,
-                        &self.content_blur.slots,
-                        self.gpu_timer.as_mut(),
-                    );
-                }
-
-                self.scratch_quad_instances = quad_instances;
-                self.scratch_items = all_items;
-                self.scratch_group_batches = group_batches;
-                self.scratch_batches_pass1 = batches_pass1;
-                self.scratch_batches_pass3 = batches_pass3;
-                self.scratch_batches = batches;
-                self.scratch_batch_bounds = batch_bounds;
-            } else {
-                // SINGLE-PASS FAST PATH FOR NON-BLURRED SCENES //
-                batches.clear();
-
-                prepare_items_retained(
-                    top,
-                    None,
-                    &cmds,
-                    plan.as_ref(),
-                    &self.content_blur,
-                    self.size,
-                    &self.text_batch.retained_ranges,
-                    &self.textures,
-                    context,
-                    &mut quad_instances,
-                    &mut batches,
-                    (!self.no_cache).then_some(&mut self.retained),
-                );
-
-                prepare_debug_highlight(context, &mut quad_instances, &mut batches);
-
-                upload_quads_diff(
-                    &mut self.quad_batch,
-                    &self.device,
-                    &self.queue,
-                    &quad_instances,
-                    &mut self.last_uploaded_quads,
-                    self.no_cache,
-                );
-                self.count_quads(&quad_instances);
-                self.draw_blur_groups(&mut encoder, plan.as_ref(), &group_batches);
-
-                let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
-                if !self.no_cache {
-                    self.retained.finish_build(
-                        context,
-                        plan,
-                        self.size,
-                        self.resource_topology_rev,
-                    );
-                } else {
-                    self.retained.valid = false;
-                }
-                compute_batch_bounds(
-                    &batches,
-                    &quad_instances,
-                    &self.text_batch.scratch_instances,
-                    self.size,
-                    &mut batch_bounds,
-                );
-                let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
-                    &mut encoder,
-                    &self.device,
-                    &self.pipelines,
-                    &mut self.scene,
-                    &mut self.damage,
-                    &view,
-                    &batches,
-                    &batch_bounds,
-                    self.size,
-                    self.atlas.generation,
-                    self.no_cache,
-                    context,
-                    &cmds,
-                    &dirty_nodes,
-                    &group_rects,
-                    &self.text_batch.bind_group,
-                    &self.quad_batch.buffer,
-                    &self.textures,
-                    &self.content_blur.slots,
-                    self.gpu_timer.as_mut(),
-                );
-                self.scene_signature = None;
-                self.timings.damage_pct = dmg_pct;
-                self.timings.damage_rects = dmg_rects;
-                self.timings.draw_batches = batches.len() as u32;
-
-                self.scratch_quad_instances = quad_instances;
-                self.scratch_items = all_items;
-                self.scratch_group_batches = group_batches;
-                self.scratch_batches = batches;
-                self.scratch_batch_bounds = batch_bounds;
-            }
+            cmds: &cmds,
+            view: &view,
+            dirty_nodes: &dirty_nodes,
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if !self.draw_patched(&frame, &text_out, &mut scratch, &mut encoder) {
+            self.draw_rebuilt(&frame, &mut scratch, &mut encoder);
         }
+        self.scratch = scratch;
 
         self.timings.encode = t_encode.elapsed();
         let t_submit = std::time::Instant::now();
@@ -855,7 +483,386 @@ impl Renderer {
     }
 }
 
+/// The ways of drawing a frame.
 impl Renderer {
+    /// Draws the last frame's scene again, patched with what changed. Returns
+    /// `false`, having drawn nothing, when the scene must be rebuilt.
+    fn draw_patched(
+        &mut self,
+        frame: &Frame<'_>,
+        text_out: &text_batch::TextPrepareOutput,
+        scratch: &mut Scratch,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> bool {
+        let Some(patched) = try_retain_and_patch_scene(
+            &mut self.retained,
+            frame.context,
+            frame.cmds,
+            text_out,
+            &self.text_batch.retained_ranges,
+            self.size,
+            self.resource_topology_rev,
+            self.no_cache,
+            &self.textures,
+            &mut scratch.quads,
+            &mut scratch.batches,
+            &mut scratch.batch_bounds,
+            &self.quad_batch,
+            &mut self.last_uploaded_quads,
+            &self.queue,
+        ) else {
+            return false;
+        };
+        self.timings.blur_groups_cached += patched.blur_cached;
+        self.count_quads(&scratch.quads);
+        let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
+        self.draw_damaged(frame, scratch, &group_rects, encoder);
+        // The damage pass drew the frame over the frosted glass backdrop.
+        if self.scene.width == self.size.width && self.scene.height == self.size.height {
+            self.scene_signature = None;
+        }
+        true
+    }
+
+    /// Builds the scene again from the render commands, then draws it.
+    fn draw_rebuilt(
+        &mut self,
+        frame: &Frame<'_>,
+        scratch: &mut Scratch,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        // Blurred groups, when a node is blurred (`Style::blur`): each is
+        // drawn into its own texture.
+        let plan = content_blur::plan(frame.context, frame.cmds, self.size.width, self.size.height);
+        scratch.quads.clear();
+        scratch.items.clear();
+        for batches in &mut scratch.group_batches {
+            batches.clear();
+        }
+        match &plan {
+            Some(plan) => self.prepare_blur_groups(frame, plan, scratch),
+            None => scratch.items.extend((0..frame.cmds.len()).map(Item::Cmd)),
+        }
+
+        let first_glass = top_items(plan.as_ref(), &scratch.items)
+            .iter()
+            .position(|item| match *item {
+                Item::Cmd(i) => has_backdrop_blur(frame.context, &frame.cmds[i]),
+                Item::Group(_) => false,
+            });
+        match first_glass {
+            Some(first) => self.draw_frosted_glass(frame, plan.as_ref(), first, scratch, encoder),
+            None => self.draw_single_pass(frame, plan, scratch, encoder),
+        }
+    }
+
+    /// Prepares the batches of the blurred groups whose texture is out of date.
+    fn prepare_blur_groups(&mut self, frame: &Frame<'_>, plan: &BlurPlan, scratch: &mut Scratch) {
+        self.content_blur.prepare(
+            &self.device,
+            &self.pipelines.texture_bind_group_layout,
+            &self.pipelines.texture_sampler,
+            self.size.width,
+            self.size.height,
+            &plan.groups,
+        );
+        evaluate_blur_group_caches(
+            plan,
+            frame.cmds,
+            frame.context,
+            self.atlas.generation,
+            self.no_cache,
+            &self.textures,
+            &mut self.content_blur,
+        );
+        if scratch.group_batches.len() < plan.groups.len() {
+            scratch
+                .group_batches
+                .resize_with(plan.groups.len(), Vec::new);
+        }
+        for (g, group) in plan.groups.iter().enumerate() {
+            if group.is_visible() && self.content_blur.is_group_dirty(g) {
+                prepare_items(
+                    &group.items,
+                    group.unclip,
+                    frame.cmds,
+                    Some(plan),
+                    &self.content_blur,
+                    self.size,
+                    &self.text_batch.retained_ranges,
+                    &self.textures,
+                    frame.context,
+                    &mut scratch.quads,
+                    &mut scratch.group_batches[g],
+                );
+            }
+        }
+    }
+
+    /// Draws a scene without frosted glass straight to the window, only where
+    /// it changed.
+    fn draw_single_pass(
+        &mut self,
+        frame: &Frame<'_>,
+        plan: Option<BlurPlan>,
+        scratch: &mut Scratch,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        scratch.batches.clear();
+        prepare_items_retained(
+            top_items(plan.as_ref(), &scratch.items),
+            None,
+            frame.cmds,
+            plan.as_ref(),
+            &self.content_blur,
+            self.size,
+            &self.text_batch.retained_ranges,
+            &self.textures,
+            frame.context,
+            &mut scratch.quads,
+            &mut scratch.batches,
+            (!self.no_cache).then_some(&mut self.retained),
+        );
+        prepare_debug_highlight(frame.context, &mut scratch.quads, &mut scratch.batches);
+        self.upload_quads(&scratch.quads);
+        self.draw_blur_groups(encoder, plan.as_ref(), &scratch.group_batches);
+
+        let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
+        if self.no_cache {
+            self.retained.valid = false;
+        } else {
+            self.retained
+                .finish_build(frame.context, plan, self.size, self.resource_topology_rev);
+        }
+        self.draw_damaged(frame, scratch, &group_rects, encoder);
+        self.scene_signature = None;
+    }
+
+    /// Draws a scene with frosted glass: what is behind the first glass box
+    /// (the draw list's item `first_glass`) goes to a texture, which is
+    /// blurred, then the window gets that texture and the rest over it. The
+    /// texture is kept while nothing behind the glass changes.
+    fn draw_frosted_glass(
+        &mut self,
+        frame: &Frame<'_>,
+        plan: Option<&BlurPlan>,
+        first_glass: usize,
+        scratch: &mut Scratch,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        self.retained.valid = false;
+        self.damage.invalidate();
+
+        scratch.backdrop_batches.clear();
+        scratch.batches.clear();
+        let (behind, front) = top_items(plan, &scratch.items).split_at(first_glass);
+        for (items, batches) in [
+            (behind, &mut scratch.backdrop_batches),
+            (front, &mut scratch.batches),
+        ] {
+            prepare_items(
+                items,
+                None,
+                frame.cmds,
+                plan,
+                &self.content_blur,
+                self.size,
+                &self.text_batch.retained_ranges,
+                &self.textures,
+                frame.context,
+                &mut scratch.quads,
+                batches,
+            );
+        }
+        prepare_debug_highlight(frame.context, &mut scratch.quads, &mut scratch.batches);
+        self.upload_quads(&scratch.quads);
+        self.draw_blur_groups(encoder, plan, &scratch.group_batches);
+
+        self.resize_backdrop();
+        let signature = batches_signature(
+            (self.size.width as u64) << 32 | self.size.height as u64,
+            &scratch.backdrop_batches,
+            &scratch.quads,
+            &self.text_batch.scratch_instances,
+            self.atlas.generation,
+            &self.textures,
+            &self.content_blur.slots,
+        );
+        if !self.no_cache && self.scene_signature == Some(signature) {
+            self.timings.backdrop_cached = true;
+        } else {
+            self.draw_backdrop(&scratch.backdrop_batches, encoder);
+            self.scene_signature = Some(signature);
+        }
+        self.draw_over_backdrop(frame.view, &scratch.batches, encoder);
+    }
+
+    /// Makes the backdrop's texture and its blurred copies as large as the
+    /// window.
+    fn resize_backdrop(&mut self) {
+        let scene_resized = self.scene.resize(
+            &self.device,
+            &self.pipelines.texture_bind_group_layout,
+            &self.pipelines.texture_sampler,
+            self.size.width,
+            self.size.height,
+        );
+        let blur_resized = self.blur.resize(
+            &self.device,
+            &self.pipelines.solid_bind_group_layout,
+            &self.pipelines.texture_sampler,
+            self.size.width,
+            self.size.height,
+        );
+        let resized = scene_resized || blur_resized;
+        if resized {
+            self.scene_signature = None;
+        }
+        self.blur
+            .ensure_pass0_bind_group(&self.device, &self.scene.view, resized);
+    }
+
+    /// Draws `batches` into the backdrop's texture, then blurs it.
+    fn draw_backdrop(&mut self, batches: &[DrawBatch], encoder: &mut wgpu::CommandEncoder) {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Scene Background Pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.scene.view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("scene pass")),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            execute_draw_batches(
+                &mut pass,
+                batches,
+                self.size,
+                None,
+                &self.pipelines,
+                &self.pipelines.dummy_solid_bind_group,
+                &self.text_batch.bind_group,
+                &self.quad_batch.buffer,
+                &self.textures,
+                &self.content_blur.slots,
+                self.gpu_timer.as_mut(),
+            );
+        }
+        // 5-pass dual Kawase blur, in compute.
+        self.blur
+            .execute(encoder, self.size.width, self.size.height);
+    }
+
+    /// Draws the sharp backdrop to the window, then `batches` over it.
+    fn draw_over_backdrop(
+        &mut self,
+        view: &wgpu::TextureView,
+        batches: &[DrawBatch],
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let blurred_backdrop = self
+            .blur
+            .solid_bind_group()
+            .unwrap_or(&self.pipelines.dummy_solid_bind_group);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Surface Foreground Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    // The backdrop covers the whole window.
+                    load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("foreground pass")),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_scissor_rect(0, 0, self.size.width.max(1), self.size.height.max(1));
+        pass.set_pipeline(&self.pipelines.blit);
+        pass.set_bind_group(0, &self.scene.blit_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+        if let Some(timer) = self.gpu_timer.as_mut() {
+            timer.mark(&mut pass, "scene blit");
+        }
+        execute_draw_batches(
+            &mut pass,
+            batches,
+            self.size,
+            None,
+            &self.pipelines,
+            blurred_backdrop,
+            &self.text_batch.bind_group,
+            &self.quad_batch.buffer,
+            &self.textures,
+            &self.content_blur.slots,
+            self.gpu_timer.as_mut(),
+        );
+    }
+
+    /// Draws the frame's batches where the window changed.
+    fn draw_damaged(
+        &mut self,
+        frame: &Frame<'_>,
+        scratch: &mut Scratch,
+        group_rects: &[(crate::Node, [f32; 4], bool)],
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        compute_batch_bounds(
+            &scratch.batches,
+            &scratch.quads,
+            &self.text_batch.scratch_instances,
+            self.size,
+            &mut scratch.batch_bounds,
+        );
+        (self.timings.damage_pct, self.timings.damage_rects) = execute_single_pass_with_damage(
+            encoder,
+            &self.device,
+            &self.pipelines,
+            &mut self.scene,
+            &mut self.damage,
+            frame.view,
+            &scratch.batches,
+            &scratch.batch_bounds,
+            self.size,
+            self.atlas.generation,
+            self.no_cache,
+            frame.context,
+            frame.cmds,
+            frame.dirty_nodes,
+            group_rects,
+            &self.text_batch.bind_group,
+            &self.quad_batch.buffer,
+            &self.textures,
+            &self.content_blur.slots,
+            self.gpu_timer.as_mut(),
+        );
+        self.timings.draw_batches = scratch.batches.len() as u32;
+    }
+
+    /// Sends the quads that changed since the last frame to the GPU.
+    fn upload_quads(&mut self, quads: &[QuadInstance]) {
+        upload_quads_diff(
+            &mut self.quad_batch,
+            &self.device,
+            &self.queue,
+            quads,
+            &mut self.last_uploaded_quads,
+            self.no_cache,
+        );
+        self.count_quads(quads);
+    }
+
     /// Frame stats: how many box quads this frame draws and how much of the
     /// window they cover, counting the margin a shadow adds around a box.
     fn count_quads(&mut self, quads: &[QuadInstance]) {
@@ -879,6 +886,11 @@ impl Renderer {
         self.timings.quads = quads.len() as u32;
         self.timings.quad_area = area / window;
     }
+}
+
+/// The window's draw list: the blur plan's, or `items` without blurred groups.
+fn top_items<'a>(plan: Option<&'a BlurPlan>, items: &'a [Item]) -> &'a [Item] {
+    plan.map_or(items, |plan| &plan.top)
 }
 
 #[cfg(test)]
