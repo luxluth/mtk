@@ -7,7 +7,9 @@ use syn::{Data, DeriveInput, Fields, GenericArgument, PathArguments, Type, parse
 /// For each named field in the struct, this derive macro generates:
 /// A. A zero-sized lens struct implementing `Lens<StructName, FieldType>`.
 /// B. An associated constant on the struct matching the field's name (e.g. `AppState::my_field`)
-///    that provides a static reference to the lens.
+///    that provides a static reference to the lens. For a `Signal<T>` field, the constant
+///    is named `<field>_lens` instead: `#[derive(Observable)]` names a getter after the
+///    field, and a struct may derive both.
 ///
 /// # Example
 ///
@@ -41,6 +43,12 @@ pub fn derive_lens(input: TokenStream) -> TokenStream {
 
             let lens_name = quote::format_ident!("{}_{}_lens", name, field_name);
 
+            let const_name = if extract_signal_inner(field_type).is_some() {
+                format_ident!("{}_lens", field_name)
+            } else {
+                field_name.clone()
+            };
+
             let lens = quote! {
                 #[allow(non_camel_case_types)]
                 #vis struct #lens_name;
@@ -53,7 +61,7 @@ pub fn derive_lens(input: TokenStream) -> TokenStream {
 
                 impl #name {
                     #[allow(non_upper_case_globals)]
-                    #vis const #field_name: #lens_name = #lens_name;
+                    #vis const #const_name: #lens_name = #lens_name;
                 }
             };
 
@@ -104,9 +112,8 @@ fn extract_signal_inner(ty: &Type) -> Option<&Type> {
 /// Signal fields are recognized by the type's name, `Signal`, so a type alias is
 /// not. Other fields are ignored, as are enums and tuple structs.
 ///
-/// `#[derive(Lens)]` names its constants after the fields too, which clashes with
-/// the `<field>` getters. To derive both, put `skip` or `no_clone` on each signal
-/// field.
+/// A struct can derive [`Lens`](derive@Lens) too: its constants for signal fields
+/// are named `<field>_lens`, which leaves `<field>` to the getter.
 ///
 /// # Example
 ///

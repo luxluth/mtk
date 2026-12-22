@@ -22,7 +22,6 @@ struct CounterModel {
 #[derive(Clone, Default, Lens, Observable)]
 struct HybridModel {
     title: String,
-    #[observable(skip)]
     step: Signal<i32>,
 }
 
@@ -76,7 +75,9 @@ fn test_observable_accessors_attributes_and_reactive_scope() {
         step: signal(3),
     };
     assert_eq!(HybridModel::title.get(&hybrid), "Muse");
-    assert_eq!(hybrid.step.get_untracked(), 3);
+    assert_eq!(hybrid.step(), 3);
+    hybrid.set_step(4);
+    assert_eq!(HybridModel::step_lens.get(&hybrid).get_untracked(), 4);
 
     // `derived` + `scope` with cloned Observable model.
     let m_derived = model.clone();
