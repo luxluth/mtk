@@ -53,35 +53,39 @@
 //!
 //! # What is tracked
 //!
-//! A read subscribes the innermost builder *running on the current thread*. A
-//! scope's builder only creates views. They are built after it returns, so the
-//! closures of lazy views run outside the scope that contains them, and their
-//! reads are not tracked. This applies to
-//! [`memoize`](crate::ui::memoize::memoize), [`adaptive`](crate::ui::adaptive())
-//! and the rows of a virtual list. Reads in the root view function and in event
-//! handlers are not tracked either.
+//! A read subscribes the innermost builder *running on the current thread*: that
+//! of a [`scope`], a [`stateful`] or a [`memoize`]. A builder only creates views.
+//! They are built after it returns, so the closures of lazy views run outside the
+//! builder that contains them. `memoize` tracks its own reads; those made by
+//! [`adaptive`](crate::ui::adaptive()) and by the rows of a virtual list are not
+//! tracked. Neither are reads in the root view function and in event handlers.
 //!
 //! Read the signal in the builder and pass the value in, or put a [`scope`]
-//! inside the lazy closure:
+//! inside the lazy closure.
+//!
+//! # Scope or memoize
+//!
+//! A [`scope`] runs again on every rebuild from above. A [`memoize`] is skipped
+//! when its parameters are equal, and like a scope runs again when a signal it
+//! read has changed. Pass it the plain values the view depends on, read signals
+//! inside, and no revision counter or pointer comparison is needed in the key:
 //!
 //! ```
-//! # use mtk::ui::{View, scope, signal};
+//! # use std::sync::Arc;
+//! # use mtk::ui::{View, signal};
 //! # use mtk::ui::memoize::memoize;
 //! # use mtk::ui::widgets::text;
 //! # fn check<V: View<(), Message = ()>>(_: V) {}
-//! let count = signal(1);
+//! let songs = signal(Arc::new(vec!["Deceptacon"]));
+//! let width = 320.0_f32;
 //!
-//! // Tracked: the read happens while the scope's builder runs.
-//! let c = count.clone();
-//! check(scope(move || memoize(c.get(), |n| text(format!("{n}")))));
-//!
-//! // Tracked: the inner scope is the one that subscribes.
-//! let c = count.clone();
-//! check(memoize((), move |_| {
-//!     let c = c.clone();
-//!     scope(move || text(format!("{}", c.get())))
+//! check(memoize(width, move |width| {
+//!     let songs = songs.get();
+//!     text(format!("{} songs in {width} px", songs.len()))
 //! }));
 //! ```
+//!
+//! [`memoize`]: crate::ui::memoize::memoize
 //!
 //! # Locking
 //!
@@ -114,9 +118,16 @@ pub struct SignalId(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DerivedId(u64);
 
-/// Unique identifier for a [`Scope`] or [`Stateful`] recomposition boundary.
+/// Unique identifier for a recomposition boundary: a [`Scope`], a [`Stateful`] or
+/// a [`Memoize`](crate::ui::memoize::Memoize).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ScopeId(u64);
+
+impl ScopeId {
+    pub(crate) fn next() -> Self {
+        Self(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// Per-window reactive runtime tracking dirty scopes and waking the event loop.
 ///
@@ -288,7 +299,7 @@ enum Target {
 ///
 /// Its owner holds it and sources refer to it weakly. Each run makes a new one,
 /// and dropping the old one cancels all it had subscribed to.
-struct Subscription {
+pub(crate) struct Subscription {
     state: AtomicU8,
     /// What was read, in order, with the version seen by the first read. Holding
     /// the sources keeps alive a [`Derived`] created during the run.
@@ -328,7 +339,7 @@ impl Subscription {
     ///
     /// The subscription is clean only once all were compared. Until then, other
     /// readers of a derived value wait, and a new notification is passed on.
-    fn changed(&self) -> bool {
+    pub(crate) fn changed(&self) -> bool {
         if self.is_clean() {
             return false;
         }
@@ -843,11 +854,12 @@ impl<T: PartialEq + Send + Sync + 'static> Derived<T> {
     }
 }
 
-/// Runs `builder` with a new [`Subscription`] for the scope as the observer.
+/// Runs `builder` with a new [`Subscription`] for the scope, or the memoized view,
+/// as the observer.
 ///
 /// Only `builder` is observed: the caller builds or diffs the returned view
 /// afterwards. The caller must store the subscription, which keeps the subscriptions alive.
-fn eval_scope<V>(
+pub(crate) fn eval_scope<V>(
     scope_id: ScopeId,
     runtime: &Arc<ReactiveRuntime>,
     builder: impl FnOnce() -> V,
@@ -864,7 +876,7 @@ fn eval_scope<V>(
 ///
 /// That place is where the current root node is. A view without a node
 /// (`None`, a hidden presence) goes to `parent`, before `next_sibling`.
-fn recompose_in_place<State, V: View<State>>(
+pub(crate) fn recompose_in_place<State, V: View<State>>(
     new_view: V,
     prev_view: &mut V,
     inner_element: &mut V::Element,
@@ -963,7 +975,7 @@ where
     type Message = V::Message;
 
     fn build(&self, ctx: &mut Context) -> Self::Element {
-        let scope_id = ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed));
+        let scope_id = ScopeId::next();
         let (subscription, inner_view) = eval_scope(scope_id, &ctx.reactive, &self.builder);
         let inner_element = inner_view.build(ctx);
         ScopeElement {
@@ -1133,7 +1145,7 @@ where
 
     fn build(&self, ctx: &mut Context) -> Self::Element {
         let signal = Signal::new((self.init)());
-        let scope_id = ScopeId(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed));
+        let scope_id = ScopeId::next();
         let (subscription, inner_view) =
             eval_scope(scope_id, &ctx.reactive, || (self.builder)(&signal));
         let inner_element = inner_view.build(ctx);
@@ -1960,5 +1972,73 @@ mod tests {
             view.recompose(&mut el, &mut ctx, None, None);
             assert_eq!(node.get_text(&ctx), Some("25"));
         }
+    }
+
+    #[test]
+    fn test_memoize_runs_on_new_parameters_and_on_signals_it_read() {
+        let mut ctx = Context::new();
+        let (n, other) = (signal(1), signal(1));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let make = |width: i32| {
+            let (n, other, runs) = (n.clone(), other.clone(), Arc::clone(&runs));
+            memoize(width, move |width| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                // Read only when wide, so tracked only then.
+                let other = if *width > 10 { other.get() } else { 0 };
+                text::<_, ()>(format!("{width}:{}:{other}", n.get()))
+            })
+        };
+        let v1 = make(5);
+        let (mut el, node) = mount(&v1, &mut ctx);
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        // Equal parameters: skipped. A signal it did not read: not even dirty.
+        let v2 = make(5);
+        View::<()>::rebuild(&v2, &v1, &mut ctx, &mut el);
+        other.set(2);
+        assert!(!ctx.reactive.take_has_dirty());
+        assert_eq!(runs.load(Ordering::Relaxed), 1);
+
+        n.set(2);
+        assert!(ctx.reactive.take_has_dirty());
+        View::<()>::recompose(&v2, &mut el, &mut ctx, None, None);
+        assert_eq!(node.get_text(&ctx), Some("5:2:0"));
+
+        // A write followed by a rebuild from above, equal parameters or not.
+        n.set(3);
+        let v3 = make(5);
+        View::<()>::rebuild(&v3, &v2, &mut ctx, &mut el);
+        assert_eq!(node.get_text(&ctx), Some("5:3:0"));
+        let v4 = make(20);
+        View::<()>::rebuild(&v4, &v3, &mut ctx, &mut el);
+        assert_eq!(node.get_text(&ctx), Some("20:3:2"));
+        assert_eq!(runs.load(Ordering::Relaxed), 4);
+
+        // The rebuild took the write into account: nothing left to do.
+        View::<()>::recompose(&v4, &mut el, &mut ctx, None, None);
+        assert_eq!(runs.load(Ordering::Relaxed), 4);
+        other.set(3);
+        View::<()>::recompose(&v4, &mut el, &mut ctx, None, None);
+        assert_eq!(node.get_text(&ctx), Some("20:3:3"));
+    }
+
+    #[test]
+    fn test_memoize_replaces_its_node_in_place() {
+        let mut ctx = Context::new();
+        let shown = signal(false);
+        let s = shown.clone();
+        let view = column((
+            label("a"),
+            memoize((), move |_| s.get().then(|| label("b"))),
+            label("c"),
+        ));
+        let (mut el, root) = mount(&view, &mut ctx);
+        assert_eq!(texts(&ctx, root), ["a", "c"]);
+        shown.set(true);
+        View::<()>::recompose(&view, &mut el, &mut ctx, None, None);
+        assert_eq!(texts(&ctx, root), ["a", "b", "c"]);
+        shown.set(false);
+        View::<()>::recompose(&view, &mut el, &mut ctx, None, None);
+        assert_eq!(texts(&ctx, root), ["a", "c"]);
     }
 }
