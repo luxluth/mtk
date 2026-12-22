@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::widgets::text;
+use crate::ui::{Event, View, widgets::text};
 
 #[derive(Clone, Debug, PartialEq)]
 enum TestResizeMsg {

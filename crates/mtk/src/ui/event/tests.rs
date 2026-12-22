@@ -1,6 +1,9 @@
 use super::*;
 use crate::KeyEvent;
-use crate::ui::widgets::{row, text};
+use crate::ui::{
+    Event, View,
+    widgets::{row, text},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 enum TestMsg {
