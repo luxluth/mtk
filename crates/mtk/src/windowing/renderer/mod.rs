@@ -483,6 +483,11 @@ impl Renderer {
 
         let cmds: Vec<crate::render::RenderCommand<'_>> = context.render_list().collect();
 
+        // Before the retained scene is patched or rebuilt: it holds the opacities
+        // of the last frame, which tell what faded.
+        let mut dirty_nodes = dirty_res_nodes;
+        collect_dirty_damage_nodes(context, &self.retained, &text_out, &cmds, &mut dirty_nodes);
+
         let mut quad_instances = std::mem::take(&mut self.scratch_quad_instances);
         let mut batches = std::mem::take(&mut self.scratch_batches);
         let mut batch_bounds = std::mem::take(&mut self.scratch_batch_bounds);
@@ -517,8 +522,6 @@ impl Renderer {
                 self.size.height,
                 &mut batch_bounds,
             );
-            let mut dirty_nodes = dirty_res_nodes;
-            collect_dirty_damage_nodes(context, &self.retained, &text_out, &cmds, &mut dirty_nodes);
             let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
             let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
                 &mut encoder,
@@ -878,14 +881,6 @@ impl Renderer {
                     self.size.width,
                     self.size.height,
                     &mut batch_bounds,
-                );
-                let mut dirty_nodes = dirty_res_nodes;
-                collect_dirty_damage_nodes(
-                    context,
-                    &self.retained,
-                    &text_out,
-                    &cmds,
-                    &mut dirty_nodes,
                 );
                 let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
                     &mut encoder,
@@ -3252,6 +3247,29 @@ fn upload_quads_diff(
     }
 }
 
+/// Whether a change of `node`'s effects shows on its descendants: its opacity or
+/// its `BackgroundClip::Text` changed since the retained scene. A node that draws
+/// nothing itself is not in that scene, so its old opacity is unknown: it counts
+/// as changed.
+fn subtree_looks_changed(
+    retained: &RetainedScene,
+    context: &crate::Context,
+    node: crate::Node,
+) -> bool {
+    let (Some(&opacity), Some(&clip_text)) = (
+        retained.node_opacity.get(&node),
+        retained.node_clip_text.get(&node),
+    ) else {
+        return true;
+    };
+    (opacity - compute_effective_opacity(context, node)).abs() > 1e-6
+        || clip_text
+            != context
+                .effects
+                .get(&node)
+                .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_retain_and_patch_scene(
     retained: &mut RetainedScene,
@@ -3312,17 +3330,7 @@ fn try_retain_and_patch_scene(
     let mut desc = Vec::new();
     for &n in &context.dirty_effects {
         affected.insert(n);
-        let op_changed = retained
-            .node_opacity
-            .get(&n)
-            .is_some_and(|&old| (old - compute_effective_opacity(context, n)).abs() > 1e-6);
-        let clip_text_changed = retained.node_clip_text.get(&n).is_some_and(|&old| {
-            old != context
-                .effects
-                .get(&n)
-                .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text)
-        });
-        if op_changed || clip_text_changed {
+        if subtree_looks_changed(retained, context, n) {
             desc.clear();
             collect_descendants(context, n, &mut desc);
             affected.extend(desc.iter().copied());
@@ -4470,17 +4478,7 @@ fn collect_dirty_damage_nodes(
     let mut desc = Vec::new();
     for &n in &context.dirty_effects {
         out.insert(n);
-        let op_changed = retained
-            .node_opacity
-            .get(&n)
-            .is_some_and(|&old| (old - compute_effective_opacity(context, n)).abs() > 1e-6);
-        let clip_text_changed = retained.node_clip_text.get(&n).is_some_and(|&old| {
-            old != context
-                .effects
-                .get(&n)
-                .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text)
-        });
-        if op_changed || clip_text_changed {
+        if subtree_looks_changed(retained, context, n) {
             desc.clear();
             collect_descendants(context, n, &mut desc);
             out.extend(desc.iter().copied());
@@ -7647,6 +7645,8 @@ mod dirty_caching_tests {
             let mut batches = std::mem::take(&mut self.scratch_batches);
             let mut batch_bounds = std::mem::take(&mut self.scratch_batch_bounds);
 
+            let mut dirty_nodes = dirty_res;
+            collect_dirty_damage_nodes(ctx, &self.retained, &text_out, &cmds, &mut dirty_nodes);
             if let Some(patch_res) = try_retain_and_patch_scene(
                 &mut self.retained,
                 ctx,
@@ -7677,8 +7677,6 @@ mod dirty_caching_tests {
                     h,
                     &mut batch_bounds,
                 );
-                let mut dirty_nodes = dirty_res;
-                collect_dirty_damage_nodes(ctx, &self.retained, &text_out, &cmds, &mut dirty_nodes);
                 let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
                 let (dmg_pct, _) = execute_single_pass_with_damage(
                     &mut encoder,
@@ -7968,14 +7966,6 @@ mod dirty_caching_tests {
                         h,
                         &mut batch_bounds,
                     );
-                    let mut dirty_nodes = dirty_res;
-                    collect_dirty_damage_nodes(
-                        ctx,
-                        &self.retained,
-                        &text_out,
-                        &cmds,
-                        &mut dirty_nodes,
-                    );
                     let (dmg_pct, _) = execute_single_pass_with_damage(
                         &mut encoder,
                         &self.device,
@@ -8064,6 +8054,67 @@ mod dirty_caching_tests {
             drop(data);
             readback.unmap();
             (Some(pixels), stats)
+        }
+    }
+
+    /// Fading a node repaints its subtree, also what lies outside its own ink:
+    /// it may draw nothing itself, as a button that only holds an icon.
+    #[test]
+    fn test_parent_fade_repaints_children_outside_its_ink() {
+        let (Some((dev_c, q_c)), Some((dev_u, q_u))) = (test_gpu(), test_gpu()) else {
+            return;
+        };
+        let (w, h) = (240u32, 180u32);
+        let mut cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+        let mut uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+        // A 40px parent, with or without a background, whose child is drawn
+        // 60px to its right.
+        let scene = || {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(w as f32))
+                .height(Size::px(h as f32))
+                .bg_color(Color::from_rgba8(255, 255, 255, 255))
+                .apply_to_node(&mut ctx, root);
+            let parents = [None, Some(Color::from_rgba8(40, 90, 200, 255))].map(|bg| {
+                let top = if bg.is_some() { 80.0 } else { 10.0 };
+                let mut style = Style::new()
+                    .position(PositionStrategy::absolute().left(10.0).top(top))
+                    .width(Size::px(40.0))
+                    .height(Size::px(40.0))
+                    .opacity(0.45);
+                if let Some(bg) = bg {
+                    style = style.bg_color(bg);
+                }
+                let parent = ctx.create_node();
+                style.apply_to_node(&mut ctx, parent);
+                root.append(&mut ctx, parent);
+                let child = ctx.create_node();
+                Style::new()
+                    .position(PositionStrategy::absolute().left(60.0).top(0.0))
+                    .width(Size::px(20.0))
+                    .height(Size::px(20.0))
+                    .bg_color(Color::from_rgba8(0, 0, 0, 255))
+                    .apply_to_node(&mut ctx, child);
+                parent.append(&mut ctx, child);
+                parent
+            });
+            ctx.root_attach(root);
+            (ctx, parents)
+        };
+        let (mut a, mut b) = (scene(), scene());
+        for step in 0..6 {
+            // The first frames warm the retained scene; then each parent fades.
+            if step >= 2 {
+                for (ctx, parents) in [&mut a, &mut b] {
+                    parents[step % 2].update_effects(ctx, |e| e.opacity = 0.5 + step as f32 * 0.09);
+                }
+            }
+            let (px_c, _) = cached.render(&mut a.0);
+            let (px_u, _) = uncached.render(&mut b.0);
+            assert!(px_c == px_u, "stale pixels at step {step}");
         }
     }
 
