@@ -1745,3 +1745,36 @@ fn test_pixel_snapping_keeps_fitting_content_unscrollable() {
         RenderCommandKind::ScrollbarH | RenderCommandKind::ScrollbarV
     )));
 }
+
+#[test]
+fn a_width_measured_in_a_narrow_box_is_not_the_full_one() {
+    // 110 wide on one line, 60 once broken in two.
+    let mut measure = |_: NodeId, _: &str, _: Option<&dyn std::any::Any>, w: f32, _: f32| {
+        let (width, height) = if w < 110.0 {
+            (60.0, 36.0)
+        } else {
+            (110.0, 18.0)
+        };
+        TextMetrics {
+            width,
+            height,
+            baseline_offset: 14.0,
+        }
+    };
+    let mut engine = LayoutEngine::new();
+    let node = engine.create_node();
+    engine.set_text(node, "two words".to_string(), None);
+    let mut width = |avail_w| {
+        LayoutEngine::measure_text_cached(
+            &mut engine.texts,
+            node,
+            avail_w,
+            f32::INFINITY,
+            &mut measure,
+        )
+        .width
+    };
+    assert_eq!(width(80.0), 60.0);
+    assert_eq!(width(f32::INFINITY), 110.0);
+    assert_eq!(width(80.0), 60.0);
+}

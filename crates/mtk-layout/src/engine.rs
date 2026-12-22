@@ -296,8 +296,7 @@ impl LayoutEngine {
         if let Some(ref cache) = text_node.cache
             && cache.avail_h == avail_h
             && (cache.avail_w == avail_w
-                || (avail_w >= cache.metrics.width && avail_w <= cache.avail_w)
-                || (avail_w.is_infinite() && cache.avail_w >= cache.metrics.width))
+                || (avail_w >= cache.metrics.width && avail_w <= cache.avail_w))
         {
             return cache.metrics;
         }
