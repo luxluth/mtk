@@ -708,7 +708,7 @@ impl Context {
     /// Requests asynchronous retrieval of text from the operating system clipboard.
     ///
     /// The window event runner will initiate the data transfer and deliver the resulting
-    /// text to the focused view via [`Event::Paste`].
+    /// text to the focused view via [`Event::Paste`](crate::ui::Event::Paste).
     pub fn request_clipboard_text(&self) {
         if let Ok(mut state) = self.clipboard.lock() {
             state.fetch_requested = true;
