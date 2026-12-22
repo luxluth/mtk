@@ -399,7 +399,7 @@ fn command_screen_ink(
     images: &HashMap<Node, (crate::image::ImageData, crate::image::ObjectFit)>,
     svgs: &HashMap<Node, (crate::image::SvgData, crate::image::ObjectFit)>,
 ) -> Option<[f32; 4]> {
-    if super::is_node_invisible(context, cmd.node()) {
+    if super::visibility::is_node_invisible(context, cmd.node()) {
         return None;
     }
     let c = cmd.computed();
@@ -479,7 +479,7 @@ fn scrollbar_snapshot(
     use crate::style::ScrollbarVisibility;
 
     let node = cmd.node();
-    if super::is_node_invisible(context, node) {
+    if super::visibility::is_node_invisible(context, node) {
         return None;
     }
     let style = node.get_scrollbar_style(context).unwrap_or_default();

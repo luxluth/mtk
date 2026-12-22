@@ -189,7 +189,7 @@ pub(crate) fn plan(
                 found = *o;
                 break;
             }
-            if blur_of(context, n) > 0.0 && !super::is_node_invisible(context, n) {
+            if blur_of(context, n) > 0.0 && !super::visibility::is_node_invisible(context, n) {
                 found = Some(n);
                 break;
             }
@@ -364,7 +364,7 @@ pub(crate) fn plan(
             // blur reaches.
             physical = intersect(physical, grow(clip, reach));
             let radii = match from.clip_node() {
-                Some(n) => super::rounded_clip_radii(context, n, c).map(|r| r * scale),
+                Some(n) => super::clip::rounded_clip_radii(context, n, c).map(|r| r * scale),
                 None => [0.0; 4],
             };
             let group = &mut groups[g];

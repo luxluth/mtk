@@ -195,7 +195,7 @@ fn test_solid_shader_rounded_clip_and_css_radii() {
     let unclipped = [-1.0; 4];
     // Fill near the end of a 300×14 capsule track: square ends.
     let mut fill = white_box([0.0, 0.0], [299.0, 14.0], [0.0; 4], [0.0, 0.0, 300.0, 14.0]);
-    let packed = super::super::pack_clip_radii([7.0; 4]);
+    let packed = super::super::clip::pack_clip_radii([7.0; 4]);
     fill.effects[1] = packed[0];
     fill.effects[2] = packed[1];
     // A 4×14 box rounded on its left only, at x = 310. (Interior samples
