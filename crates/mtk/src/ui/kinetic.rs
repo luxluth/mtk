@@ -142,18 +142,21 @@ impl KineticTracker {
         let dt_clamped = dt.clamp(0.001, 0.05);
         let decay = (-self.friction * dt_clamped).exp();
 
-        let dx = self.velocity.0 * dt_clamped;
-        let dy = self.velocity.1 * dt_clamped;
-
-        self.velocity.0 *= decay;
-        self.velocity.1 *= decay;
-
-        if self.velocity.0.abs() <= MIN_VELOCITY_CUTOFF {
-            self.velocity.0 = 0.0;
-        }
-        if self.velocity.1.abs() <= MIN_VELOCITY_CUTOFF {
-            self.velocity.1 = 0.0;
-        }
+        // The distance is the integral of the decaying velocity, not `velocity *
+        // dt`: a glide then ends at the same place at every frame rate.
+        let friction = self.friction;
+        let advance = |velocity: &mut f32| {
+            let mut end = *velocity * decay;
+            if end.abs() <= MIN_VELOCITY_CUTOFF {
+                // The last frame also goes the little way that was left.
+                end = 0.0;
+            }
+            let distance = (*velocity - end) / friction;
+            *velocity = end;
+            distance
+        };
+        let dx = advance(&mut self.velocity.0);
+        let dy = advance(&mut self.velocity.1);
 
         Some((dx, dy))
     }
@@ -222,5 +225,32 @@ mod tests {
         assert_eq!(vx, 0.0);
         assert_eq!(vy, 0.0);
         assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn test_glide_goes_as_far_at_every_frame_rate() {
+        let distance = |frames: &[f32]| {
+            let mut tracker = KineticTracker::new(4.8);
+            tracker.set_velocity(-2400.0, 900.0);
+            let mut total = (0.0, 0.0);
+            for dt in frames.iter().cycle() {
+                let Some((dx, dy)) = tracker.update(*dt) else {
+                    return total;
+                };
+                total.0 += dx;
+                total.1 += dy;
+            }
+            total
+        };
+        for frames in [
+            &[1.0 / 30.0][..],
+            &[1.0 / 60.0],
+            &[1.0 / 144.0],
+            &[1.0 / 60.0, 1.0 / 25.0, 1.0 / 144.0],
+        ] {
+            let (x, y) = distance(frames);
+            assert!((x + 500.0).abs() < 0.1, "{x} with {frames:?}");
+            assert!((y - 187.5).abs() < 0.1, "{y} with {frames:?}");
+        }
     }
 }
