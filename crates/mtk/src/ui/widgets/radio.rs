@@ -299,6 +299,7 @@ where
             a11y_info = a11y_info.with_label(l);
         }
         ctx.set_accessible(outer_circle, a11y_info);
+        ctx.set_accessible_part(container_node, outer_circle);
 
         RadioElement {
             container_node,

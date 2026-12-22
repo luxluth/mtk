@@ -51,6 +51,7 @@ pub struct AccessibleView<State, V> {
 /// The element of an [`AccessibleView`].
 pub struct AccessibleElement<E> {
     inner: E,
+    /// The node described: the view's, or the part of it that is the control.
     node: Node,
     /// What the view says about itself.
     own: Option<AccessibleInfo>,
@@ -118,7 +119,7 @@ impl<State, V: View<State>> AccessibleView<State, V> {
     /// Sets the metadata again if it `changed`, if the view set its own since,
     /// or if the node is a new one.
     fn sync(&self, ctx: &mut Context, element: &mut AccessibleElement<V::Element>, changed: bool) {
-        let node = self.inner.get_node(&element.inner);
+        let node = ctx.accessible_part(self.inner.get_node(&element.inner));
         if node != element.node {
             element.node.remove_accessible(ctx);
             element.node = node;
@@ -146,7 +147,7 @@ impl<State, V: View<State>> View<State> for AccessibleView<State, V> {
     fn build(&self, ctx: &mut Context) -> Self::Element {
         let inner = self.inner.build(ctx);
         let mut element = AccessibleElement {
-            node: self.inner.get_node(&inner),
+            node: ctx.accessible_part(self.inner.get_node(&inner)),
             inner,
             own: None,
             applied: None,

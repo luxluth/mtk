@@ -142,6 +142,8 @@ pub struct Context {
     pub dirty_effects: HashSet<Node>,
     pub dirty_text: HashSet<Node>,
     pub accessibility_nodes: HashMap<Node, AccessibleInfo>,
+    /// The part that is the control, of widgets whose own node is not.
+    pub(crate) accessible_parts: HashMap<Node, Node>,
     pub dirty_accessibility: HashSet<Node>,
     pub scrollbars: HashMap<Node, ScrollbarStyle>,
     pub(crate) style_layers: HashMap<Node, Vec<Style>>,
@@ -257,6 +259,7 @@ impl Context {
             dirty_effects: HashSet::new(),
             dirty_text: HashSet::new(),
             accessibility_nodes: HashMap::new(),
+            accessible_parts: HashMap::new(),
             dirty_accessibility: HashSet::new(),
             scrollbars: HashMap::new(),
             style_layers: HashMap::new(),
@@ -1110,6 +1113,7 @@ impl Context {
     /// Destroys a node and all of its recursive children from the layout engine and cleans up associated text/effect state.
     pub fn destroy_node(&mut self, node: Node) {
         let accessibility_nodes = &mut self.accessibility_nodes;
+        let accessible_parts = &mut self.accessible_parts;
         let dirty_accessibility = &mut self.dirty_accessibility;
         let effects = &mut self.effects;
         let dirty_effects = &mut self.dirty_effects;
@@ -1135,6 +1139,7 @@ impl Context {
         self.layout.destroy_node_with(node.0, |destroyed_id| {
             let n = Node(destroyed_id);
             accessibility_nodes.remove(&n);
+            accessible_parts.remove(&n);
             dirty_accessibility.remove(&n);
             effects.remove(&n);
             dirty_effects.remove(&n);
@@ -1228,6 +1233,17 @@ impl Context {
         }
         self.dirty_accessibility.insert(node);
         self.accessibility_nodes.remove(&node)
+    }
+
+    /// Has the `accessible_*` modifiers of the widget at `node` describe `part`,
+    /// one of its inner nodes: the one that takes the focus and the clicks.
+    pub(crate) fn set_accessible_part(&mut self, node: Node, part: Node) {
+        self.accessible_parts.insert(node, part);
+    }
+
+    /// The node that speaks for the widget at `node`: `node`, or a part of it.
+    pub(crate) fn accessible_part(&self, node: Node) -> Node {
+        self.accessible_parts.get(&node).copied().unwrap_or(node)
     }
 
     /// Generates an `accesskit::TreeUpdate` snapshot from the current UI layout tree.

@@ -293,3 +293,40 @@ fn test_accessible_still_replaces_everything() {
         AccessibleInfo::new(Role::Link).with_label("Home")
     );
 }
+
+/// Their outer node only lays them out: an inner one is the control.
+#[test]
+fn test_shortcuts_rename_switches_and_radios() {
+    use crate::style::Style;
+    use crate::ui::{
+        ViewStyleExt,
+        widgets::{column, radio, switch},
+    };
+
+    let mut ctx = Context::new();
+    let view = |on: bool| {
+        column((
+            ViewStyleExt::style(switch::<()>(on), Style::new().gap(4.0)).accessible_label("Dark"),
+            radio::<()>(on).label("a").accessible_label("First"),
+        ))
+    };
+    let first = view(false);
+    let mut element = View::<()>::build(&first, &mut ctx);
+    let second = view(true);
+    View::<()>::rebuild(&second, &first, &mut ctx, &mut element);
+    ctx.root_attach(View::<()>::get_node(&second, &element));
+    let update = build_tree_update(&mut ctx, true);
+    let named: Vec<_> = update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label().is_some())
+        .map(|(_, node)| (node.role(), node.label().unwrap(), node.toggled()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (Role::Switch, "Dark", Some(Toggled::True)),
+            (Role::RadioButton, "First", Some(Toggled::True)),
+        ]
+    );
+}

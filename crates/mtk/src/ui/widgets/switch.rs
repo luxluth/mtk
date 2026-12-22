@@ -319,6 +319,7 @@ where
             a11y_info = a11y_info.with_label(l);
         }
         ctx.set_accessible(track_node, a11y_info);
+        ctx.set_accessible_part(container_node, track_node);
 
         SwitchElement {
             container_node,

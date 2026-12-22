@@ -230,7 +230,8 @@ fn app(state: &A11yDemoState) -> impl View<A11yDemoState, Message = A11yDemoMsg>
             slider(state.volume, 0.0, 100.0)
                 .step(5.0)
                 .on_change(A11yDemoMsg::SetVolume)
-                .style(Style::new().width(Size::px(320.0))),
+                .style(Style::new().width(Size::px(320.0)))
+                .accessible_label("Volume"),
         ))
         .style(Style::new().gap(6.0)),
         divider(),
@@ -262,18 +263,21 @@ fn app(state: &A11yDemoState) -> impl View<A11yDemoState, Message = A11yDemoMsg>
         text("4. Accessible Text Input (Value & Focus Actions)")
             .style(Style::new().set_text_style(section_title_style.clone())),
         adapt(
-            input_text().placeholder("Enter name here...").style(
-                Style::new()
-                    .set_text_style(TextStyle {
-                        color: if state.high_contrast {
-                            clr!(white)
-                        } else {
-                            clr!(black)
-                        },
-                        ..Default::default()
-                    })
-                    .width(Size::px(320.0)),
-            ),
+            input_text()
+                .placeholder("Enter name here...")
+                .style(
+                    Style::new()
+                        .set_text_style(TextStyle {
+                            color: if state.high_contrast {
+                                clr!(white)
+                            } else {
+                                clr!(black)
+                            },
+                            ..Default::default()
+                        })
+                        .width(Size::px(320.0)),
+                )
+                .accessible_label("User name"),
             A11yDemoState::user_name,
             A11yDemoMsg::UpdateUserName,
         ),
