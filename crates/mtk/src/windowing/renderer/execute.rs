@@ -6,8 +6,8 @@ use super::content_blur;
 use super::damage::DamageRect;
 use super::pipelines::Pipelines;
 use super::quad_batch::SolidPushConstants;
-use super::textures::{CanvasGpuResource, ImageGpuResource, SvgGpuResource};
-use std::collections::HashMap;
+use super::textures::Textures;
+use winit::dpi::PhysicalSize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActivePipeline {
@@ -19,16 +19,13 @@ enum ActivePipeline {
 pub(super) fn execute_draw_batches<'a>(
     render_pass: &mut wgpu::RenderPass<'a>,
     batches: &[DrawBatch],
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     damage_scissor: Option<(u32, u32, u32, u32)>,
     pipelines: &'a Pipelines,
     solid_bind_group: &'a wgpu::BindGroup,
     text_bind_group: &'a wgpu::BindGroup,
     quad_buffer: &'a wgpu::Buffer,
-    canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    textures: &'a Textures,
     blur_slots: &'a [content_blur::Slot],
     timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
@@ -36,16 +33,13 @@ pub(super) fn execute_draw_batches<'a>(
         render_pass,
         batches,
         None,
-        screen_width,
-        screen_height,
+        screen,
         damage_scissor,
         pipelines,
         solid_bind_group,
         text_bind_group,
         quad_buffer,
-        canvas_textures,
-        image_textures,
-        svg_textures,
+        textures,
         blur_slots,
         timer,
     );
@@ -55,20 +49,17 @@ pub(super) fn execute_draw_batches_inner<'a>(
     render_pass: &mut wgpu::RenderPass<'a>,
     batches: &[DrawBatch],
     cull_bounds: Option<&[[f32; 4]]>,
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     damage_scissor: Option<(u32, u32, u32, u32)>,
     pipelines: &'a Pipelines,
     solid_bind_group: &'a wgpu::BindGroup,
     text_bind_group: &'a wgpu::BindGroup,
     quad_buffer: &'a wgpu::Buffer,
-    canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    textures: &'a Textures,
     blur_slots: &'a [content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
-    let default_rect = damage_scissor.unwrap_or((0, 0, screen_width.max(1), screen_height.max(1)));
+    let default_rect = damage_scissor.unwrap_or((0, 0, screen.width.max(1), screen.height.max(1)));
     let damage_rect = DamageRect {
         x: default_rect.0,
         y: default_rect.1,
@@ -108,7 +99,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
             | DrawBatch::BlurredGroup { clip, .. } => *clip,
         };
         let target_scissor = if let Some(c) = batch_clip {
-            let Some(clipped) = compute_scissor_rect(c, screen_width, screen_height) else {
+            let Some(clipped) = compute_scissor_rect(c, screen) else {
                 continue;
             };
             let Some(intersected) = intersect_scissor(clipped, default_rect) else {
@@ -135,7 +126,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                     render_pass.set_bind_group(0, solid_bind_group, &[]);
                     render_pass.set_vertex_buffer(0, quad_buffer.slice(..));
                     let push_constants = SolidPushConstants {
-                        screen_size: [screen_width as f32, screen_height as f32],
+                        screen_size: [screen.width as f32, screen.height as f32],
                     };
                     render_pass.set_immediates(0, bytemuck::bytes_of(&push_constants));
                     active_pipeline = Some(ActivePipeline::Solid);
@@ -146,7 +137,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                 if active_pipeline != Some(ActivePipeline::Text) {
                     render_pass.set_pipeline(&pipelines.text);
                     render_pass.set_bind_group(0, text_bind_group, &[]);
-                    let screen_size = [screen_width as f32, screen_height as f32];
+                    let screen_size = [screen.width as f32, screen.height as f32];
                     render_pass.set_immediates(0, bytemuck::bytes_of(&screen_size));
                     active_pipeline = Some(ActivePipeline::Text);
                 }
@@ -155,7 +146,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
             DrawBatch::CanvasTexture {
                 node, immediate, ..
             } => {
-                if let Some(canvas_res) = canvas_textures.get(node) {
+                if let Some(canvas_res) = textures.canvases.get(node) {
                     if active_pipeline != Some(ActivePipeline::Texture) {
                         render_pass.set_pipeline(&pipelines.texture);
                         active_pipeline = Some(ActivePipeline::Texture);
@@ -168,7 +159,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
             DrawBatch::ImageTexture {
                 node, immediate, ..
             } => {
-                if let Some(image_res) = image_textures.get(node) {
+                if let Some(image_res) = textures.images.get(node) {
                     if active_pipeline != Some(ActivePipeline::Texture) {
                         render_pass.set_pipeline(&pipelines.texture);
                         active_pipeline = Some(ActivePipeline::Texture);
@@ -181,7 +172,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
             DrawBatch::SvgTexture {
                 node, immediate, ..
             } => {
-                if let Some(svg_res) = svg_textures.get(node) {
+                if let Some(svg_res) = textures.svgs.get(node) {
                     if active_pipeline != Some(ActivePipeline::Texture) {
                         render_pass.set_pipeline(&pipelines.texture);
                         active_pipeline = Some(ActivePipeline::Texture);

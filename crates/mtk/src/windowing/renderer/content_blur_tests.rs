@@ -56,12 +56,8 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
             &all_items
         }
     };
-    let (texts, canvases, images, svgs) = (
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-    );
+    let texts = HashMap::new();
+    let textures = Textures::default();
     let mut quads = Vec::new();
     let mut group_batches = Vec::new();
     if let Some(plan) = &plan {
@@ -79,9 +75,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
             ctx,
             atlas.generation,
             true,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &mut content_blur,
         );
         for group in &plan.groups {
@@ -92,12 +86,9 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
                 &cmds,
                 Some(plan),
                 &content_blur,
-                w,
-                h,
+                PhysicalSize::new(w, h),
                 &texts,
-                &canvases,
-                &images,
-                &svgs,
+                &textures,
                 ctx,
                 &mut quads,
                 &mut batches,
@@ -112,12 +103,9 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
         &cmds,
         plan.as_ref(),
         &content_blur,
-        w,
-        h,
+        PhysicalSize::new(w, h),
         &texts,
-        &canvases,
-        &images,
-        &svgs,
+        &textures,
         ctx,
         &mut quads,
         &mut batches,
@@ -147,14 +135,11 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
             &mut encoder,
             plan,
             &group_batches,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             &pipelines,
             &text_batch.bind_group,
             &quad_batch.buffer,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &mut content_blur,
             None,
         );
@@ -175,16 +160,13 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
         execute_draw_batches(
             &mut pass,
             &batches,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             None,
             &pipelines,
             &pipelines.dummy_solid_bind_group,
             &text_batch.bind_group,
             &quad_batch.buffer,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &content_blur.slots,
             None,
         );
@@ -422,12 +404,8 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
         });
         let cmds: Vec<_> = ctx.render_list().collect();
         let plan = content_blur::plan(ctx, &cmds, w, h).expect("blur plan");
-        let (texts, canvases, images, svgs) = (
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        );
+        let texts = HashMap::new();
+        let textures = Textures::default();
         let mut quads = Vec::new();
         let mut group_batches = Vec::new();
         content_blur.prepare(
@@ -444,9 +422,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             ctx,
             atlas.generation,
             false,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &mut content_blur,
         );
         for (g, group) in plan.groups.iter().enumerate() {
@@ -458,12 +434,9 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
                     &cmds,
                     Some(&plan),
                     &content_blur,
-                    w,
-                    h,
+                    PhysicalSize::new(w, h),
                     &texts,
-                    &canvases,
-                    &images,
-                    &svgs,
+                    &textures,
                     ctx,
                     &mut quads,
                     &mut batches,
@@ -478,12 +451,9 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             &cmds,
             Some(&plan),
             &content_blur,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             &texts,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             ctx,
             &mut quads,
             &mut batches,
@@ -512,14 +482,11 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             &mut encoder,
             &plan,
             &group_batches,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             &pipelines,
             &text_batch.bind_group,
             &quad_batch.buffer,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &mut content_blur,
             None,
         );
@@ -539,16 +506,13 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             execute_draw_batches(
                 &mut pass,
                 &batches,
-                w,
-                h,
+                PhysicalSize::new(w, h),
                 None,
                 &pipelines,
                 &pipelines.dummy_solid_bind_group,
                 &text_batch.bind_group,
                 &quad_batch.buffer,
-                &canvases,
-                &images,
-                &svgs,
+                &textures,
                 &content_blur.slots,
                 None,
             );

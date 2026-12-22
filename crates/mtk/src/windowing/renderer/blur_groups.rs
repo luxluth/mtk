@@ -6,8 +6,8 @@ use super::content_blur::{BlurPlan, ContentBlur};
 use super::execute::execute_draw_batches;
 use super::pipelines::Pipelines;
 use super::signature::group_local_signature;
-use super::textures::{CanvasGpuResource, ImageGpuResource, SvgGpuResource};
-use std::collections::HashMap;
+use super::textures::Textures;
+use winit::dpi::PhysicalSize;
 
 /// Evaluates local-space content signatures for each blurred group (innermost
 /// first) so groups that only moved by pure translation reuse their cached
@@ -20,9 +20,7 @@ pub(super) fn evaluate_blur_group_caches(
     context: &crate::Context,
     atlas_generation: u64,
     no_cache: bool,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     content_blur: &mut ContentBlur,
 ) {
     for g in (0..plan.groups.len()).rev() {
@@ -41,9 +39,7 @@ pub(super) fn evaluate_blur_group_caches(
             cmds,
             context,
             atlas_generation,
-            canvas_textures,
-            image_textures,
-            svg_textures,
+            textures,
             content_blur,
         );
 
@@ -74,14 +70,11 @@ pub(super) fn encode_blur_groups(
     encoder: &mut wgpu::CommandEncoder,
     plan: &BlurPlan,
     group_batches: &[Vec<DrawBatch>],
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     pipelines: &Pipelines,
     text_bind_group: &wgpu::BindGroup,
     quad_buffer: &wgpu::Buffer,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     content_blur: &mut ContentBlur,
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) -> (u32, u32) {
@@ -135,16 +128,13 @@ pub(super) fn encode_blur_groups(
             execute_draw_batches(
                 &mut pass,
                 &group_batches[g],
-                screen_width,
-                screen_height,
+                screen,
                 Some((bx, by, bw, bh)),
                 pipelines,
                 &pipelines.dummy_solid_bind_group,
                 text_bind_group,
                 quad_buffer,
-                canvas_textures,
-                image_textures,
-                svg_textures,
+                textures,
                 &content_blur.slots,
                 None,
             );
@@ -171,14 +161,11 @@ impl Renderer {
                 encoder,
                 plan,
                 group_batches,
-                self.size.width,
-                self.size.height,
+                self.size,
                 &self.pipelines,
                 &self.text_batch.bind_group,
                 &self.quad_batch.buffer,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
+                &self.textures,
                 &mut self.content_blur,
                 self.gpu_timer.as_mut(),
             );

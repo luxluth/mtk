@@ -6,6 +6,14 @@ use super::visibility::is_node_invisible;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// The textures of the canvases, images and SVGs shown, by node.
+#[derive(Default)]
+pub(super) struct Textures {
+    pub(super) canvases: HashMap<crate::Node, CanvasGpuResource>,
+    pub(super) images: HashMap<crate::Node, ImageGpuResource>,
+    pub(super) svgs: HashMap<crate::Node, SvgGpuResource>,
+}
+
 pub struct CanvasGpuResource {
     pub texture: wgpu::Texture,
     pub view: wgpu::TextureView,
@@ -317,17 +325,20 @@ impl Renderer {
     ) -> std::collections::HashSet<crate::Node> {
         let mut dirty = std::collections::HashSet::new();
         let prev_canvas: HashMap<crate::Node, u64> = self
-            .canvas_textures
+            .textures
+            .canvases
             .iter()
             .map(|(&n, r)| (n, r.revision))
             .collect();
         let prev_image: HashMap<crate::Node, u64> = self
-            .image_textures
+            .textures
+            .images
             .iter()
             .map(|(&n, r)| (n, r.image_id))
             .collect();
         let prev_svg: HashMap<crate::Node, (u64, u32, u32, u64)> = self
-            .svg_textures
+            .textures
+            .svgs
             .iter()
             .map(|(&n, r)| (n, (r.svg_id, r.width, r.height, r.revision())))
             .collect();
@@ -336,17 +347,17 @@ impl Renderer {
         self.update_image_textures(context);
         self.update_svg_textures(context);
 
-        for (&n, r) in &self.canvas_textures {
+        for (&n, r) in &self.textures.canvases {
             if prev_canvas.get(&n) != Some(&r.revision) {
                 dirty.insert(n);
             }
         }
-        for (&n, r) in &self.image_textures {
+        for (&n, r) in &self.textures.images {
             if prev_image.get(&n) != Some(&r.image_id) {
                 dirty.insert(n);
             }
         }
-        for (&n, r) in &self.svg_textures {
+        for (&n, r) in &self.textures.svgs {
             if prev_svg.get(&n) != Some(&(r.svg_id, r.width, r.height, r.revision())) {
                 dirty.insert(n);
             }
@@ -364,7 +375,7 @@ impl Renderer {
             &self.queue,
             &self.pipelines.texture_bind_group_layout,
             &self.pipelines.texture_sampler,
-            &mut self.canvas_textures,
+            &mut self.textures.canvases,
             &mut self.next_resource_rev,
             self.no_cache,
             self.supports_view_formats,
@@ -379,7 +390,8 @@ impl Renderer {
 
     fn update_image_textures(&mut self, context: &crate::Context) {
         self.upload_image_texture(context);
-        self.image_textures
+        self.textures
+            .images
             .retain(|node, _| context.images.borrow().contains_key(node));
         if self.no_cache {
             self.image_gpu_cache.clear();
@@ -392,7 +404,7 @@ impl Renderer {
     fn upload_image_texture(&mut self, context: &crate::Context) {
         let images = context.images.borrow();
         for (node, (image_data, _fit)) in images.iter() {
-            let needs_upload = match self.image_textures.get(node) {
+            let needs_upload = match self.textures.images.get(node) {
                 Some(res) => res.image_id != image_data.id,
                 None => true,
             };
@@ -401,7 +413,7 @@ impl Renderer {
                 if !self.no_cache
                     && let Some(shared) = self.image_gpu_cache.get(&image_data.id).cloned()
                 {
-                    self.image_textures.insert(
+                    self.textures.images.insert(
                         *node,
                         ImageGpuResource {
                             shared,
@@ -504,7 +516,7 @@ impl Renderer {
                     self.image_gpu_cache
                         .insert(image_data.id, Arc::clone(&shared));
                 }
-                self.image_textures.insert(
+                self.textures.images.insert(
                     *node,
                     ImageGpuResource {
                         shared,
@@ -526,7 +538,7 @@ impl Renderer {
     ) {
         self.next_resource_rev = self.next_resource_rev.wrapping_add(1);
         let revision = self.next_resource_rev;
-        if let Some(existing) = self.svg_textures.get_mut(&node)
+        if let Some(existing) = self.textures.svgs.get_mut(&node)
             && existing.width == width
             && existing.height == height
             && Arc::strong_count(&existing.shared) == 1
@@ -631,7 +643,7 @@ impl Renderer {
             self.svg_raster_cache
                 .insert((svg_id, width, height, fit), Arc::clone(&shared));
         }
-        self.svg_textures.insert(
+        self.textures.svgs.insert(
             node,
             SvgGpuResource {
                 shared,
@@ -644,7 +656,8 @@ impl Renderer {
     }
 
     fn update_svg_textures(&mut self, context: &crate::Context) {
-        self.svg_textures
+        self.textures
+            .svgs
             .retain(|node, _| context.svgs.borrow().contains_key(node));
         if self.no_cache {
             self.svg_raster_cache.clear();
@@ -680,7 +693,7 @@ impl Renderer {
                 let target_w = ((computed.w * scale_factor).round() as u32).max(1);
                 let target_h = ((computed.h * scale_factor).round() as u32).max(1);
 
-                match self.svg_textures.get(node) {
+                match self.textures.svgs.get(node) {
                     None => {
                         if !self.no_cache
                             && let Some(shared) = self
@@ -688,7 +701,7 @@ impl Renderer {
                                 .get(&(svg_data.id, target_w, target_h, *fit))
                                 .cloned()
                         {
-                            self.svg_textures.insert(
+                            self.textures.svgs.insert(
                                 *node,
                                 SvgGpuResource {
                                     shared,
@@ -731,7 +744,7 @@ impl Renderer {
                                     .get(&(svg_data.id, target_w, target_h, *fit))
                                     .cloned()
                             {
-                                self.svg_textures.insert(
+                                self.textures.svgs.insert(
                                     *node,
                                     SvgGpuResource {
                                         shared,

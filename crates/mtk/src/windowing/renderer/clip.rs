@@ -1,5 +1,7 @@
 //! Clips: the pixels they let through, scissor rectangles, and rounded corners.
 
+use winit::dpi::PhysicalSize;
+
 /// The pixels a clip lets through, as `[x0, y0, x1, y1]`: those whose centre is
 /// in it, as the box shader decides. Text and textures, clipped by a scissor,
 /// then end on the same pixel as the boxes under and over them.
@@ -14,11 +16,10 @@ pub(super) fn clip_pixels(clip: crate::style::Rect) -> [f32; 4] {
 
 pub(super) fn compute_scissor_rect(
     clip: crate::style::Rect,
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
 ) -> Option<(u32, u32, u32, u32)> {
-    let max_w = screen_width as f32;
-    let max_h = screen_height as f32;
+    let max_w = screen.width as f32;
+    let max_h = screen.height as f32;
 
     let [x0, y0, x1, y1] = clip_pixels(clip);
     let x0 = x0.clamp(0.0, max_w) as u32;

@@ -5,11 +5,12 @@ use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
 use super::quad_batch::{QuadBatch, QuadInstance};
 use super::text_batch::RenderTextData;
-use super::textures::{CanvasGpuResource, ImageGpuResource, SvgGpuResource};
+use super::textures::Textures;
 use super::visibility::compute_effective_opacity;
 use crate::effects::Filter;
 use crate::render::RenderCommandKind;
 use std::collections::HashMap;
+use winit::dpi::PhysicalSize;
 
 #[derive(Default)]
 pub(super) struct RetainedScene {
@@ -50,12 +51,9 @@ pub(super) fn prepare_items_retained(
     cmds: &[crate::render::RenderCommand<'_>],
     plan: Option<&BlurPlan>,
     content_blur: &ContentBlur,
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     text_ranges: &HashMap<usize, RenderTextData>,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     context: &crate::Context,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
@@ -96,12 +94,9 @@ pub(super) fn prepare_items_retained(
                     prepare_commands(
                         std::iter::once((i, cmd)),
                         unclip,
-                        screen_width,
-                        screen_height,
+                        screen,
                         text_ranges,
-                        canvas_textures,
-                        image_textures,
-                        svg_textures,
+                        textures,
                         context,
                         quad_instances,
                         draw_batches,
@@ -140,12 +135,9 @@ pub(super) fn prepare_items_retained(
                 prepare_commands(
                     run,
                     unclip,
-                    screen_width,
-                    screen_height,
+                    screen,
                     text_ranges,
-                    canvas_textures,
-                    image_textures,
-                    svg_textures,
+                    textures,
                     context,
                     quad_instances,
                     draw_batches,
@@ -162,8 +154,8 @@ pub(super) fn prepare_items_retained(
                     immediate: content_blur::composite_immediate(
                         group,
                         slot,
-                        screen_width,
-                        screen_height,
+                        screen.width,
+                        screen.height,
                     ),
                     clip: group.clip,
                 });
@@ -178,14 +170,13 @@ impl RetainedScene {
         &mut self,
         context: &crate::Context,
         plan: Option<BlurPlan>,
-        width: u32,
-        height: u32,
+        screen: PhysicalSize<u32>,
         resource_topology_rev: u64,
     ) {
         self.valid = true;
         self.render_list_gen = context.layout.render_list_generation;
-        self.width = width;
-        self.height = height;
+        self.width = screen.width;
+        self.height = screen.height;
         self.scale_factor = context.scale_factor.max(0.1);
         self.focused_node = context.focused_node();
         self.highlight_node = context.highlight_node;
@@ -291,13 +282,10 @@ pub(super) fn try_retain_and_patch_scene(
     cmds: &[crate::render::RenderCommand<'_>],
     text_out: &super::text_batch::TextPrepareOutput,
     text_ranges: &HashMap<usize, RenderTextData>,
-    screen_w: u32,
-    screen_h: u32,
+    screen: PhysicalSize<u32>,
     resource_topology_rev: u64,
     no_cache: bool,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     quad_instances: &mut [QuadInstance],
     batches: &mut [DrawBatch],
     _batch_bounds: &mut [[f32; 4]],
@@ -309,8 +297,8 @@ pub(super) fn try_retain_and_patch_scene(
     if no_cache
         || !retained.valid
         || retained.render_list_gen != context.layout.render_list_generation
-        || retained.width != screen_w
-        || retained.height != screen_h
+        || retained.width != screen.width
+        || retained.height != screen.height
         || (retained.scale_factor - scale).abs() > 1e-6
         || retained.focused_node != context.focused_node()
         || retained.highlight_node != context.highlight_node
@@ -376,12 +364,9 @@ pub(super) fn try_retain_and_patch_scene(
             prepare_commands(
                 std::iter::once((cmd_idx, cmd.clone())),
                 None,
-                screen_w,
-                screen_h,
+                screen,
                 text_ranges,
-                canvas_textures,
-                image_textures,
-                svg_textures,
+                textures,
                 context,
                 &mut patch_quads,
                 &mut patch_batches,
@@ -410,12 +395,9 @@ pub(super) fn try_retain_and_patch_scene(
             prepare_commands(
                 std::iter::once((cmd_idx, cmd.clone())),
                 None,
-                screen_w,
-                screen_h,
+                screen,
                 text_ranges,
-                canvas_textures,
-                image_textures,
-                svg_textures,
+                textures,
                 context,
                 &mut patch_quads,
                 &mut patch_batches,

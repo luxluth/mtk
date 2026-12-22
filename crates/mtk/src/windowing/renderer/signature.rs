@@ -5,13 +5,10 @@ use super::commands::DrawBatch;
 use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
 use super::quad_batch::QuadInstance;
-use super::textures::{
-    CanvasGpuResource, ImageGpuResource, SvgGpuResource, canvas_premultiplied_mode,
-};
+use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
 use crate::effects::Filter;
 use crate::render::RenderCommandKind;
-use std::collections::HashMap;
 
 /// Deterministic content hash over a prepared `DrawBatch` list and all GPU
 /// data/textures it references, used to skip clean offscreen blur passes.
@@ -22,9 +19,7 @@ pub(super) fn batches_signature(
     quad_instances: &[QuadInstance],
     text_instances: &[super::text_batch::TextInstance],
     atlas_generation: u64,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     blur_slots: &[content_blur::Slot],
 ) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
@@ -68,7 +63,7 @@ pub(super) fn batches_signature(
                 clip,
             } => {
                 2u8.hash(&mut h);
-                canvas_textures.get(node).map(|r| r.revision).hash(&mut h);
+                textures.canvases.get(node).map(|r| r.revision).hash(&mut h);
                 hash_clip(&mut h, clip);
                 h.write(bytemuck::bytes_of(immediate));
             }
@@ -78,7 +73,7 @@ pub(super) fn batches_signature(
                 clip,
             } => {
                 3u8.hash(&mut h);
-                image_textures.get(node).map(|r| r.image_id).hash(&mut h);
+                textures.images.get(node).map(|r| r.image_id).hash(&mut h);
                 hash_clip(&mut h, clip);
                 h.write(bytemuck::bytes_of(immediate));
             }
@@ -88,7 +83,7 @@ pub(super) fn batches_signature(
                 clip,
             } => {
                 4u8.hash(&mut h);
-                svg_textures.get(node).map(|r| r.revision()).hash(&mut h);
+                textures.svgs.get(node).map(|r| r.revision()).hash(&mut h);
                 hash_clip(&mut h, clip);
                 h.write(bytemuck::bytes_of(immediate));
             }
@@ -115,9 +110,7 @@ pub(super) fn group_local_signature(
     cmds: &[crate::render::RenderCommand<'_>],
     context: &crate::Context,
     atlas_generation: u64,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     content_blur: &ContentBlur,
 ) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
@@ -360,13 +353,13 @@ pub(super) fn group_local_signature(
                             }
                         }
                         focus_ring_visible(context, node).hash(&mut h);
-                        if let Some(r) = canvas_textures.get(&node) {
+                        if let Some(r) = textures.canvases.get(&node) {
                             1u8.hash(&mut h);
                             (r.revision, r.width, r.height).hash(&mut h);
-                            canvas_premultiplied_mode(context, node, canvas_textures)
+                            canvas_premultiplied_mode(context, node, &textures.canvases)
                                 .to_bits()
                                 .hash(&mut h);
-                        } else if let Some(r) = image_textures.get(&node) {
+                        } else if let Some(r) = textures.images.get(&node) {
                             2u8.hash(&mut h);
                             r.image_id.hash(&mut h);
                             context
@@ -377,7 +370,7 @@ pub(super) fn group_local_signature(
                                     (data.width, data.height, std::mem::discriminant(fit))
                                 })
                                 .hash(&mut h);
-                        } else if let Some(r) = svg_textures.get(&node) {
+                        } else if let Some(r) = textures.svgs.get(&node) {
                             3u8.hash(&mut h);
                             r.revision().hash(&mut h);
                         } else {

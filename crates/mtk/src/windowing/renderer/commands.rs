@@ -6,14 +6,13 @@ use super::pipelines::ImmediateData;
 use super::quad_batch::QuadInstance;
 use super::retained::prepare_items_retained;
 use super::text_batch::RenderTextData;
-use super::textures::{
-    CanvasGpuResource, ImageGpuResource, SvgGpuResource, canvas_premultiplied_mode,
-};
+use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
 use crate::effects::Filter;
 use crate::render::RenderCommandKind;
 use crate::style::ScrollbarVisibility;
 use std::collections::HashMap;
+use winit::dpi::PhysicalSize;
 
 pub(super) enum DrawBatch {
     SolidQuads {
@@ -71,12 +70,9 @@ fn push_solid_quad(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_command_slice<'a, I>(
     commands: I,
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     text_ranges: &HashMap<usize, RenderTextData>,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     context: &crate::Context,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
@@ -86,12 +82,9 @@ pub(super) fn prepare_command_slice<'a, I>(
     prepare_commands(
         commands,
         None,
-        screen_width,
-        screen_height,
+        screen,
         text_ranges,
-        canvas_textures,
-        image_textures,
-        svg_textures,
+        textures,
         context,
         quad_instances,
         draw_batches,
@@ -105,20 +98,17 @@ pub(super) fn prepare_command_slice<'a, I>(
 pub(super) fn prepare_commands<'a, I>(
     commands: I,
     unclip: Option<crate::Node>,
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     text_ranges: &HashMap<usize, RenderTextData>,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     context: &crate::Context,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) where
     I: Iterator<Item = (usize, crate::render::RenderCommand<'a>)>,
 {
-    let screen_w_f32 = screen_width as f32;
-    let screen_h_f32 = screen_height as f32;
+    let screen_w_f32 = screen.width as f32;
+    let screen_h_f32 = screen.height as f32;
     let scale_factor = context.scale_factor.max(0.1);
 
     // Rounded clips, by clipping node: one walk up the tree per node.
@@ -284,8 +274,8 @@ pub(super) fn prepare_commands<'a, I>(
 
             let (prim_offset, prim_params, prim_color) = make_shadow_data(&effects.box_shadow);
 
-            if canvas_textures.contains_key(&node) {
-                let premultiplied = canvas_premultiplied_mode(context, node, canvas_textures);
+            if textures.canvases.contains_key(&node) {
+                let premultiplied = canvas_premultiplied_mode(context, node, &textures.canvases);
                 let immediate = ImmediateData {
                     color: [1.0, 1.0, 1.0, 1.0],
                     pos: [scaled_x, scaled_y],
@@ -327,7 +317,7 @@ pub(super) fn prepare_commands<'a, I>(
                         None
                     },
                 });
-            } else if image_textures.contains_key(&node) {
+            } else if textures.images.contains_key(&node) {
                 let image_rect = context
                     .images
                     .borrow()
@@ -383,7 +373,7 @@ pub(super) fn prepare_commands<'a, I>(
                         None
                     },
                 });
-            } else if svg_textures.contains_key(&node) {
+            } else if textures.svgs.contains_key(&node) {
                 let (svg_pos, svg_size, svg_world) =
                     svg_quad(scaled_x, scaled_y, scaled_w, scaled_h, &world);
                 let immediate = ImmediateData {
@@ -1010,12 +1000,9 @@ pub(super) fn prepare_items(
     cmds: &[crate::render::RenderCommand<'_>],
     plan: Option<&BlurPlan>,
     content_blur: &ContentBlur,
-    screen_width: u32,
-    screen_height: u32,
+    screen: PhysicalSize<u32>,
     text_ranges: &HashMap<usize, RenderTextData>,
-    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    textures: &Textures,
     context: &crate::Context,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
@@ -1028,12 +1015,9 @@ pub(super) fn prepare_items(
         cmds,
         plan,
         content_blur,
-        screen_width,
-        screen_height,
+        screen,
         text_ranges,
-        canvas_textures,
-        image_textures,
-        svg_textures,
+        textures,
         context,
         quad_instances,
         draw_batches,

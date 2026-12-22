@@ -14,12 +14,9 @@ fn collect_quads(ctx: &mut Context, w: u32, h: u32) -> Vec<QuadInstance> {
     let mut batches = Vec::new();
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        w,
-        h,
+        PhysicalSize::new(w, h),
         &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
-        &HashMap::new(),
+        &Textures::default(),
         ctx,
         &mut quads,
         &mut batches,
@@ -199,12 +196,9 @@ fn test_nested_square_clip_inherits_outer_rounded_clip_across_scales() {
         let mut batches = Vec::new();
         prepare_command_slice(
             ctx.render_list().enumerate(),
-            phys_w,
-            phys_h,
+            PhysicalSize::new(phys_w, phys_h),
             &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
-            &HashMap::new(),
+            &Textures::default(),
             &ctx,
             &mut quads,
             &mut batches,
@@ -502,18 +496,13 @@ fn test_batched_quad_collection_and_analytical_scissoring() {
     let mut quad_instances = Vec::new();
     let mut draw_batches = Vec::new();
     let dummy_text_ranges = HashMap::new();
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &dummy_text_ranges,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -566,18 +555,13 @@ fn test_analytical_scissoring_preserves_single_batch() {
     let mut quad_instances = Vec::new();
     let mut draw_batches = Vec::new();
     let dummy_text_ranges = HashMap::new();
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &dummy_text_ranges,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -659,18 +643,13 @@ fn test_text_batch_receives_scroll_container_clip() {
             transform: crate::layout::Affine::IDENTITY,
         },
     );
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &text_ranges,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -743,18 +722,13 @@ fn test_underline_decoration_quad_rendered_with_custom_color() {
         },
     );
 
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &text_ranges,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -825,18 +799,13 @@ fn test_scale_factor_scaling_quads_and_clips() {
             transform: crate::layout::Affine::IDENTITY,
         },
     );
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        1000,
-        750,
+        PhysicalSize::new(1000, 750),
         &text_ranges,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -902,18 +871,13 @@ fn test_morph_suppressed_nodes_in_renderer() {
     let mut quad_instances = Vec::new();
     let mut draw_batches = Vec::new();
     let dummy_text = HashMap::new();
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &dummy_text,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -928,12 +892,9 @@ fn test_morph_suppressed_nodes_in_renderer() {
     draw_batches.clear();
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &dummy_text,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -1105,18 +1066,13 @@ fn test_gradient_quad_generation() {
     let mut quad_instances = Vec::new();
     let mut draw_batches = Vec::new();
     let dummy_text = HashMap::new();
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &dummy_text,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,
@@ -1210,18 +1166,13 @@ fn test_background_clip_quad_generation() {
     let mut quad_instances = Vec::new();
     let mut draw_batches = Vec::new();
     let dummy_text = HashMap::new();
-    let dummy_canvas = HashMap::new();
-    let dummy_images = HashMap::new();
-    let dummy_svgs = HashMap::new();
+    let textures = Textures::default();
 
     prepare_command_slice(
         ctx.render_list().enumerate(),
-        800,
-        600,
+        PhysicalSize::new(800, 600),
         &dummy_text,
-        &dummy_canvas,
-        &dummy_images,
-        &dummy_svgs,
+        &textures,
         &ctx,
         &mut quad_instances,
         &mut draw_batches,

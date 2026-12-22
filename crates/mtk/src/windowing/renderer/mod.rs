@@ -37,9 +37,7 @@ use self::scene::SceneTarget;
 use self::signature::batches_signature;
 use self::svg_cache::SvgRasterPool;
 use self::text_batch::TextBatch;
-use self::textures::{
-    CanvasGpuResource, ImageGpuResource, ImageSharedTexture, SvgGpuResource, SvgSharedTexture,
-};
+use self::textures::{ImageSharedTexture, SvgSharedTexture, Textures};
 use self::visibility::{has_backdrop_blur, is_node_invisible};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -55,9 +53,11 @@ use self::commands::prepare_command_slice;
 #[cfg(test)]
 use self::text_batch::RenderTextData;
 #[cfg(test)]
-use self::textures::{canvas_premultiplied_mode, sync_canvas_textures};
+use self::textures::{SvgGpuResource, canvas_premultiplied_mode, sync_canvas_textures};
 #[cfg(test)]
 use crate::render::RenderCommandKind;
+#[cfg(test)]
+use winit::dpi::PhysicalSize;
 
 pub struct Renderer {
     /// What the last `render` call spent its time on (frame stats).
@@ -79,10 +79,8 @@ pub struct Renderer {
     scene_signature: Option<u64>,
     pub text_batch: TextBatch,
     pub quad_batch: QuadBatch,
-    pub canvas_textures: HashMap<crate::Node, CanvasGpuResource>,
-    pub image_textures: HashMap<crate::Node, ImageGpuResource>,
+    textures: Textures,
     pub image_gpu_cache: HashMap<u64, Arc<ImageSharedTexture>>,
-    pub svg_textures: HashMap<crate::Node, SvgGpuResource>,
     pub svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
     pub(crate) svg_pool: SvgRasterPool,
     pub(crate) svg_generations: HashMap<crate::Node, u64>,
@@ -272,12 +270,10 @@ impl Renderer {
             scene_signature: None,
             text_batch,
             quad_batch,
-            canvas_textures: HashMap::new(),
-            image_textures: HashMap::new(),
+            textures: Textures::default(),
             image_gpu_cache: HashMap::new(),
             timings: Default::default(),
             gpu_timer,
-            svg_textures: HashMap::new(),
             svg_raster_cache: HashMap::new(),
             svg_pool,
             svg_generations: HashMap::new(),
@@ -332,18 +328,19 @@ impl Renderer {
             .keys()
             .filter(|&&n| !is_node_invisible(context, n))
             .count();
-        if visible_canvas_count != self.canvas_textures.len()
+        if visible_canvas_count != self.textures.canvases.len()
             || canvases.iter().any(|(n, c)| {
                 !is_node_invisible(context, *n)
-                    && (c.dirty || !c.initialized || !self.canvas_textures.contains_key(n))
+                    && (c.dirty || !c.initialized || !self.textures.canvases.contains_key(n))
             })
         {
             return true;
         }
         let images = context.images.borrow();
-        if images.len() != self.image_textures.len()
+        if images.len() != self.textures.images.len()
             || images.iter().any(|(n, (img, _))| {
-                self.image_textures
+                self.textures
+                    .images
                     .get(n)
                     .is_none_or(|r| r.image_id != img.id)
             })
@@ -351,9 +348,10 @@ impl Renderer {
             return true;
         }
         let svgs = context.svgs.borrow();
-        svgs.len() != self.svg_textures.len()
+        svgs.len() != self.textures.svgs.len()
             || svgs.iter().any(|(n, (svg, fit))| {
-                self.svg_textures
+                self.textures
+                    .svgs
                     .get(n)
                     .is_none_or(|r| r.svg_id != svg.id || r.fit != *fit)
             })
@@ -443,13 +441,10 @@ impl Renderer {
             &cmds,
             &text_out,
             &self.text_batch.retained_ranges,
-            self.size.width,
-            self.size.height,
+            self.size,
             self.resource_topology_rev,
             self.no_cache,
-            &self.canvas_textures,
-            &self.image_textures,
-            &self.svg_textures,
+            &self.textures,
             &mut quad_instances,
             &mut batches,
             &mut batch_bounds,
@@ -463,8 +458,7 @@ impl Renderer {
                 &batches,
                 &quad_instances,
                 &self.text_batch.scratch_instances,
-                self.size.width,
-                self.size.height,
+                self.size,
                 &mut batch_bounds,
             );
             let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
@@ -477,9 +471,7 @@ impl Renderer {
                 &view,
                 &batches,
                 &batch_bounds,
-                self.size.width,
-                self.size.height,
-                context.scale_factor.max(0.1),
+                self.size,
                 self.atlas.generation,
                 self.no_cache,
                 context,
@@ -488,9 +480,7 @@ impl Renderer {
                 &group_rects,
                 &self.text_batch.bind_group,
                 &self.quad_batch.buffer,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
+                &self.textures,
                 &self.content_blur.slots,
                 self.gpu_timer.as_mut(),
             );
@@ -544,9 +534,7 @@ impl Renderer {
                     context,
                     self.atlas.generation,
                     self.no_cache,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &mut self.content_blur,
                 );
                 if group_batches.len() < plan.groups.len() {
@@ -560,12 +548,9 @@ impl Renderer {
                             &cmds,
                             Some(plan),
                             &self.content_blur,
-                            self.size.width,
-                            self.size.height,
+                            self.size,
                             &self.text_batch.retained_ranges,
-                            &self.canvas_textures,
-                            &self.image_textures,
-                            &self.svg_textures,
+                            &self.textures,
                             context,
                             &mut quad_instances,
                             &mut group_batches[g],
@@ -592,12 +577,9 @@ impl Renderer {
                         &cmds,
                         plan.as_ref(),
                         &self.content_blur,
-                        self.size.width,
-                        self.size.height,
+                        self.size,
                         &self.text_batch.retained_ranges,
-                        &self.canvas_textures,
-                        &self.image_textures,
-                        &self.svg_textures,
+                        &self.textures,
                         context,
                         &mut quad_instances,
                         b,
@@ -648,9 +630,7 @@ impl Renderer {
                     &quad_instances,
                     &self.text_batch.scratch_instances,
                     self.atlas.generation,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &self.content_blur.slots,
                 );
 
@@ -683,16 +663,13 @@ impl Renderer {
                         execute_draw_batches(
                             &mut scene_pass,
                             &batches_pass1,
-                            self.size.width,
-                            self.size.height,
+                            self.size,
                             None,
                             &self.pipelines,
                             &self.pipelines.dummy_solid_bind_group,
                             &self.text_batch.bind_group,
                             &self.quad_batch.buffer,
-                            &self.canvas_textures,
-                            &self.image_textures,
-                            &self.svg_textures,
+                            &self.textures,
                             &self.content_blur.slots,
                             self.gpu_timer.as_mut(),
                         );
@@ -750,16 +727,13 @@ impl Renderer {
                     execute_draw_batches(
                         &mut surface_pass,
                         &batches_pass3,
-                        self.size.width,
-                        self.size.height,
+                        self.size,
                         None,
                         &self.pipelines,
                         blurred_solid_bind_group,
                         &self.text_batch.bind_group,
                         &self.quad_batch.buffer,
-                        &self.canvas_textures,
-                        &self.image_textures,
-                        &self.svg_textures,
+                        &self.textures,
                         &self.content_blur.slots,
                         self.gpu_timer.as_mut(),
                     );
@@ -782,12 +756,9 @@ impl Renderer {
                     &cmds,
                     plan.as_ref(),
                     &self.content_blur,
-                    self.size.width,
-                    self.size.height,
+                    self.size,
                     &self.text_batch.retained_ranges,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     context,
                     &mut quad_instances,
                     &mut batches,
@@ -812,8 +783,7 @@ impl Renderer {
                     self.retained.finish_build(
                         context,
                         plan,
-                        self.size.width,
-                        self.size.height,
+                        self.size,
                         self.resource_topology_rev,
                     );
                 } else {
@@ -823,8 +793,7 @@ impl Renderer {
                     &batches,
                     &quad_instances,
                     &self.text_batch.scratch_instances,
-                    self.size.width,
-                    self.size.height,
+                    self.size,
                     &mut batch_bounds,
                 );
                 let (dmg_pct, dmg_rects) = execute_single_pass_with_damage(
@@ -836,9 +805,7 @@ impl Renderer {
                     &view,
                     &batches,
                     &batch_bounds,
-                    self.size.width,
-                    self.size.height,
-                    context.scale_factor.max(0.1),
+                    self.size,
                     self.atlas.generation,
                     self.no_cache,
                     context,
@@ -847,9 +814,7 @@ impl Renderer {
                     &group_rects,
                     &self.text_batch.bind_group,
                     &self.quad_batch.buffer,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &self.content_blur.slots,
                     self.gpu_timer.as_mut(),
                 );

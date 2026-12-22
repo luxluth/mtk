@@ -9,8 +9,8 @@ use super::pipelines::{ImmediateData, Pipelines};
 use super::quad_batch::QuadInstance;
 use super::retained::{RetainedScene, collect_descendants, subtree_looks_changed};
 use super::scene::SceneTarget;
-use super::textures::{CanvasGpuResource, ImageGpuResource, SvgGpuResource};
-use std::collections::HashMap;
+use super::textures::Textures;
+use winit::dpi::PhysicalSize;
 
 #[inline]
 fn quad_screen_bounds(q: &QuadInstance) -> [f32; 4] {
@@ -116,14 +116,13 @@ pub(super) fn compute_batch_bounds(
     batches: &[DrawBatch],
     quads: &[QuadInstance],
     text_instances: &[super::text_batch::TextInstance],
-    screen_w: u32,
-    screen_h: u32,
+    screen: PhysicalSize<u32>,
     out: &mut Vec<[f32; 4]>,
 ) {
     out.clear();
     out.reserve(batches.len());
-    let sw = screen_w as f32;
-    let sh = screen_h as f32;
+    let sw = screen.width as f32;
+    let sh = screen.height as f32;
 
     for batch in batches {
         let mut rect = match batch {
@@ -271,9 +270,7 @@ pub(super) fn execute_single_pass_with_damage<'a>(
     surface_view: &wgpu::TextureView,
     batches: &[DrawBatch],
     batch_bounds: &[[f32; 4]],
-    screen_w: u32,
-    screen_h: u32,
-    scale_factor: f32,
+    screen: PhysicalSize<u32>,
     atlas_gen: u64,
     no_cache: bool,
     context: &crate::Context,
@@ -282,9 +279,7 @@ pub(super) fn execute_single_pass_with_damage<'a>(
     group_rects: &[(crate::Node, [f32; 4], bool)],
     text_bind_group: &'a wgpu::BindGroup,
     quad_buffer: &'a wgpu::Buffer,
-    canvas_textures: &'a HashMap<crate::Node, CanvasGpuResource>,
-    image_textures: &'a HashMap<crate::Node, ImageGpuResource>,
-    svg_textures: &'a HashMap<crate::Node, SvgGpuResource>,
+    textures: &'a Textures,
     blur_slots: &'a [content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) -> (f32, u32) {
@@ -293,15 +288,15 @@ pub(super) fn execute_single_pass_with_damage<'a>(
         cmds,
         dirty_nodes,
         group_rects,
-        screen_w,
-        screen_h,
-        scale_factor,
+        screen.width,
+        screen.height,
+        context.scale_factor.max(0.1),
         atlas_gen,
         no_cache,
     );
 
-    let w = screen_w.max(1);
-    let h = screen_h.max(1);
+    let w = screen.width.max(1);
+    let h = screen.height.max(1);
 
     match decision {
         DamageDecision::FullDirect => {
@@ -325,16 +320,13 @@ pub(super) fn execute_single_pass_with_damage<'a>(
                 &mut surface_pass,
                 batches,
                 None,
-                screen_w,
-                screen_h,
+                screen,
                 None,
                 pipelines,
                 &pipelines.dummy_solid_bind_group,
                 text_bind_group,
                 quad_buffer,
-                canvas_textures,
-                image_textures,
-                svg_textures,
+                textures,
                 blur_slots,
                 timer,
             );
@@ -369,16 +361,13 @@ pub(super) fn execute_single_pass_with_damage<'a>(
                     &mut scene_pass,
                     batches,
                     None,
-                    screen_w,
-                    screen_h,
+                    screen,
                     None,
                     pipelines,
                     &pipelines.dummy_solid_bind_group,
                     text_bind_group,
                     quad_buffer,
-                    canvas_textures,
-                    image_textures,
-                    svg_textures,
+                    textures,
                     blur_slots,
                     timer.as_deref_mut(),
                 );
@@ -443,16 +432,13 @@ pub(super) fn execute_single_pass_with_damage<'a>(
                         &mut scene_pass,
                         batches,
                         Some(batch_bounds),
-                        screen_w,
-                        screen_h,
+                        screen,
                         Some((dr.x, dr.y, dr.w, dr.h)),
                         pipelines,
                         &pipelines.dummy_solid_bind_group,
                         text_bind_group,
                         quad_buffer,
-                        canvas_textures,
-                        image_textures,
-                        svg_textures,
+                        textures,
                         blur_slots,
                         timer.as_deref_mut(),
                     );

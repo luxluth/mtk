@@ -229,12 +229,8 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
         });
         let cmds: Vec<_> = ctx.render_list().collect();
         let plan = content_blur::plan(ctx, &cmds, w, h).expect("two blurred groups");
-        let (texts, canvases, images, svgs) = (
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-            HashMap::new(),
-        );
+        let texts = HashMap::new();
+        let textures = Textures::default();
         let mut quads = Vec::new();
         let mut group_batches = Vec::new();
         content_blur.prepare(
@@ -251,9 +247,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             ctx,
             atlas.generation,
             false,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &mut content_blur,
         );
         for (g, group) in plan.groups.iter().enumerate() {
@@ -265,12 +259,9 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
                     &cmds,
                     Some(&plan),
                     &content_blur,
-                    w,
-                    h,
+                    PhysicalSize::new(w, h),
                     &texts,
-                    &canvases,
-                    &images,
-                    &svgs,
+                    &textures,
                     ctx,
                     &mut quads,
                     &mut batches,
@@ -285,12 +276,9 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             &cmds,
             Some(&plan),
             &content_blur,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             &texts,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             ctx,
             &mut quads,
             &mut batches,
@@ -319,14 +307,11 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             &mut encoder,
             &plan,
             &group_batches,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             &pipelines,
             &text_batch.bind_group,
             &quad_batch.buffer,
-            &canvases,
-            &images,
-            &svgs,
+            &textures,
             &mut content_blur,
             None,
         );
@@ -346,16 +331,13 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             execute_draw_batches(
                 &mut pass,
                 &batches,
-                w,
-                h,
+                PhysicalSize::new(w, h),
                 None,
                 &pipelines,
                 &pipelines.dummy_solid_bind_group,
                 &text_batch.bind_group,
                 &quad_batch.buffer,
-                &canvases,
-                &images,
-                &svgs,
+                &textures,
                 &content_blur.slots,
                 None,
             );
@@ -520,9 +502,7 @@ struct OffscreenReferencePipe {
     scene: SceneTarget,
     blur: BlurPipeline,
     scene_signature: Option<u64>,
-    canvas_textures: HashMap<Node, CanvasGpuResource>,
-    image_textures: HashMap<Node, ImageGpuResource>,
-    svg_textures: HashMap<Node, SvgGpuResource>,
+    textures: Textures,
     svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
     retained: RetainedScene,
     damage: DamageTracker,
@@ -608,9 +588,7 @@ impl OffscreenReferencePipe {
             scene,
             blur,
             scene_signature: None,
-            canvas_textures: HashMap::new(),
-            image_textures: HashMap::new(),
-            svg_textures: HashMap::new(),
+            textures: Textures::default(),
             svg_raster_cache: HashMap::new(),
             retained: RetainedScene::default(),
             damage: DamageTracker::default(),
@@ -630,7 +608,8 @@ impl OffscreenReferencePipe {
     }
 
     fn sync_svgs(&mut self, ctx: &Context, dirty_res: &mut std::collections::HashSet<Node>) {
-        self.svg_textures
+        self.textures
+            .svgs
             .retain(|node, _| ctx.svgs.borrow().contains_key(node));
         if self.no_cache {
             self.svg_raster_cache.clear();
@@ -645,7 +624,7 @@ impl OffscreenReferencePipe {
             };
             let tw = ((computed.w * scale).round() as u32).max(1);
             let th = ((computed.h * scale).round() as u32).max(1);
-            let needs = self.svg_textures.get(node).is_none_or(|r| {
+            let needs = self.textures.svgs.get(node).is_none_or(|r| {
                 r.svg_id != svg_data.id || r.fit != *fit || r.width != tw || r.height != th
             });
             if !needs {
@@ -657,7 +636,7 @@ impl OffscreenReferencePipe {
                     .get(&(svg_data.id, tw, th, *fit))
                     .cloned()
             {
-                self.svg_textures.insert(
+                self.textures.svgs.insert(
                     *node,
                     SvgGpuResource {
                         shared,
@@ -734,7 +713,7 @@ impl OffscreenReferencePipe {
                     self.svg_raster_cache
                         .insert((svg_data.id, tw, th, *fit), Arc::clone(&shared));
                 }
-                self.svg_textures.insert(
+                self.textures.svgs.insert(
                     *node,
                     SvgGpuResource {
                         shared,
@@ -786,7 +765,8 @@ impl OffscreenReferencePipe {
 
         let prev_rev = self.next_rev;
         let prev_canvas: HashMap<Node, u64> = self
-            .canvas_textures
+            .textures
+            .canvases
             .iter()
             .map(|(&n, r)| (n, r.revision))
             .collect();
@@ -795,7 +775,7 @@ impl OffscreenReferencePipe {
             &self.queue,
             &self.pipelines.texture_bind_group_layout,
             &self.pipelines.texture_sampler,
-            &mut self.canvas_textures,
+            &mut self.textures.canvases,
             &mut self.next_rev,
             self.no_cache,
             true,
@@ -803,7 +783,7 @@ impl OffscreenReferencePipe {
             &mut encoder,
         );
         let mut dirty_res = std::collections::HashSet::new();
-        for (&n, r) in &self.canvas_textures {
+        for (&n, r) in &self.textures.canvases {
             if prev_canvas.get(&n) != Some(&r.revision) {
                 dirty_res.insert(n);
             }
@@ -830,13 +810,10 @@ impl OffscreenReferencePipe {
             &cmds,
             &text_out,
             &self.text_batch.retained_ranges,
-            w,
-            h,
+            PhysicalSize::new(w, h),
             self.resource_topology_rev,
             self.no_cache,
-            &self.canvas_textures,
-            &self.image_textures,
-            &self.svg_textures,
+            &self.textures,
             &mut quads,
             &mut batches,
             &mut batch_bounds,
@@ -850,8 +827,7 @@ impl OffscreenReferencePipe {
                 &batches,
                 &quads,
                 &self.text_batch.scratch_instances,
-                w,
-                h,
+                PhysicalSize::new(w, h),
                 &mut batch_bounds,
             );
             let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
@@ -864,9 +840,7 @@ impl OffscreenReferencePipe {
                 &view,
                 &batches,
                 &batch_bounds,
-                w,
-                h,
-                ctx.scale_factor.max(0.1),
+                PhysicalSize::new(w, h),
                 self.atlas.generation,
                 self.no_cache,
                 ctx,
@@ -875,9 +849,7 @@ impl OffscreenReferencePipe {
                 &group_rects,
                 &self.text_batch.bind_group,
                 &self.quad_batch.buffer,
-                &self.canvas_textures,
-                &self.image_textures,
-                &self.svg_textures,
+                &self.textures,
                 &self.content_blur.slots,
                 None,
             );
@@ -915,9 +887,7 @@ impl OffscreenReferencePipe {
                     ctx,
                     self.atlas.generation,
                     self.no_cache,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &mut self.content_blur,
                 );
                 for (g, group) in plan.groups.iter().enumerate() {
@@ -929,12 +899,9 @@ impl OffscreenReferencePipe {
                             &cmds,
                             Some(plan),
                             &self.content_blur,
-                            w,
-                            h,
+                            PhysicalSize::new(w, h),
                             &self.text_batch.retained_ranges,
-                            &self.canvas_textures,
-                            &self.image_textures,
-                            &self.svg_textures,
+                            &self.textures,
                             ctx,
                             &mut quads,
                             &mut b,
@@ -959,12 +926,9 @@ impl OffscreenReferencePipe {
                         &cmds,
                         plan.as_ref(),
                         &self.content_blur,
-                        w,
-                        h,
+                        PhysicalSize::new(w, h),
                         &self.text_batch.retained_ranges,
-                        &self.canvas_textures,
-                        &self.image_textures,
-                        &self.svg_textures,
+                        &self.textures,
                         ctx,
                         &mut quads,
                         b,
@@ -983,14 +947,11 @@ impl OffscreenReferencePipe {
                         &mut encoder,
                         plan,
                         &group_batches,
-                        w,
-                        h,
+                        PhysicalSize::new(w, h),
                         &self.pipelines,
                         &self.text_batch.bind_group,
                         &self.quad_batch.buffer,
-                        &self.canvas_textures,
-                        &self.image_textures,
-                        &self.svg_textures,
+                        &self.textures,
                         &mut self.content_blur,
                         None,
                     );
@@ -1002,9 +963,7 @@ impl OffscreenReferencePipe {
                     &quads,
                     &self.text_batch.scratch_instances,
                     self.atlas.generation,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &self.content_blur.slots,
                 );
                 if !self.no_cache && self.scene_signature == Some(bg_sig) {
@@ -1026,16 +985,13 @@ impl OffscreenReferencePipe {
                         execute_draw_batches(
                             &mut sp,
                             &pass1,
-                            w,
-                            h,
+                            PhysicalSize::new(w, h),
                             None,
                             &self.pipelines,
                             &self.pipelines.dummy_solid_bind_group,
                             &self.text_batch.bind_group,
                             &self.quad_batch.buffer,
-                            &self.canvas_textures,
-                            &self.image_textures,
-                            &self.svg_textures,
+                            &self.textures,
                             &self.content_blur.slots,
                             None,
                         );
@@ -1069,16 +1025,13 @@ impl OffscreenReferencePipe {
                 execute_draw_batches(
                     &mut fp,
                     &pass3,
-                    w,
-                    h,
+                    PhysicalSize::new(w, h),
                     None,
                     &self.pipelines,
                     blurred_bg,
                     &self.text_batch.bind_group,
                     &self.quad_batch.buffer,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &self.content_blur.slots,
                     None,
                 );
@@ -1092,12 +1045,9 @@ impl OffscreenReferencePipe {
                     &cmds,
                     plan.as_ref(),
                     &self.content_blur,
-                    w,
-                    h,
+                    PhysicalSize::new(w, h),
                     &self.text_batch.retained_ranges,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     ctx,
                     &mut quads,
                     &mut batches,
@@ -1116,22 +1066,23 @@ impl OffscreenReferencePipe {
                         &mut encoder,
                         plan,
                         &group_batches,
-                        w,
-                        h,
+                        PhysicalSize::new(w, h),
                         &self.pipelines,
                         &self.text_batch.bind_group,
                         &self.quad_batch.buffer,
-                        &self.canvas_textures,
-                        &self.image_textures,
-                        &self.svg_textures,
+                        &self.textures,
                         &mut self.content_blur,
                         None,
                     );
                 }
                 let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
                 if !self.no_cache {
-                    self.retained
-                        .finish_build(ctx, plan, w, h, self.resource_topology_rev);
+                    self.retained.finish_build(
+                        ctx,
+                        plan,
+                        PhysicalSize::new(w, h),
+                        self.resource_topology_rev,
+                    );
                 } else {
                     self.retained.valid = false;
                 }
@@ -1139,8 +1090,7 @@ impl OffscreenReferencePipe {
                     &batches,
                     &quads,
                     &self.text_batch.scratch_instances,
-                    w,
-                    h,
+                    PhysicalSize::new(w, h),
                     &mut batch_bounds,
                 );
                 let (dmg_pct, _) = execute_single_pass_with_damage(
@@ -1152,9 +1102,7 @@ impl OffscreenReferencePipe {
                     &view,
                     &batches,
                     &batch_bounds,
-                    w,
-                    h,
-                    ctx.scale_factor.max(0.1),
+                    PhysicalSize::new(w, h),
                     self.atlas.generation,
                     self.no_cache,
                     ctx,
@@ -1163,9 +1111,7 @@ impl OffscreenReferencePipe {
                     &group_rects,
                     &self.text_batch.bind_group,
                     &self.quad_batch.buffer,
-                    &self.canvas_textures,
-                    &self.image_textures,
-                    &self.svg_textures,
+                    &self.textures,
                     &self.content_blur.slots,
                     None,
                 );
