@@ -1,0 +1,471 @@
+//! The scene kept from one frame to the next, patched in place when little changed.
+
+use super::commands::{DrawBatch, prepare_commands};
+use super::content_blur;
+use super::content_blur::{BlurPlan, ContentBlur, Item};
+use super::quad_batch::{QuadBatch, QuadInstance};
+use super::text_batch::RenderTextData;
+use super::textures::{CanvasGpuResource, ImageGpuResource, SvgGpuResource};
+use super::visibility::compute_effective_opacity;
+use crate::effects::Filter;
+use crate::render::RenderCommandKind;
+use std::collections::HashMap;
+
+#[derive(Default)]
+pub(super) struct RetainedScene {
+    pub(super) valid: bool,
+    pub(super) render_list_gen: u64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) scale_factor: f32,
+    pub(super) focused_node: Option<crate::Node>,
+    pub(super) highlight_node: Option<crate::Node>,
+    pub(super) morph_suppressed_count: usize,
+    pub(super) has_backdrop_blur: bool,
+    pub(super) resource_topology_rev: u64,
+    pub(super) blur_plan: Option<BlurPlan>,
+    /// `node -> (cmd_index, quad_start, quad_count, batch_idx)` for `DrawQuad` in `top`.
+    quad_slots: HashMap<crate::Node, (usize, usize, usize, usize)>,
+    /// `node -> (cmd_index, batch_idx)` for textured `DrawQuad` in `top`.
+    tex_slots: HashMap<crate::Node, (usize, usize)>,
+    /// Cached effective opacity per node, to detect ancestor opacity changes.
+    node_opacity: HashMap<crate::Node, f32>,
+    /// Cached `BackgroundClip::Text` flag per node.
+    node_clip_text: HashMap<crate::Node, bool>,
+    /// Nodes with `blur > 0.0` at the time `blur_plan` was built.
+    blur_roots: std::collections::HashSet<crate::Node>,
+    /// Nodes inside any `ContentBlur` group.
+    blurred_members: std::collections::HashSet<crate::Node>,
+    /// Nodes that emitted `ScrollbarV` or `ScrollbarH` in `top`.
+    scrollbar_nodes: std::collections::HashSet<crate::Node>,
+}
+
+pub(super) struct RetainPatchResult {
+    pub(super) blur_cached: u32,
+}
+
+pub(super) fn prepare_items_retained(
+    items: &[Item],
+    unclip: Option<crate::Node>,
+    cmds: &[crate::render::RenderCommand<'_>],
+    plan: Option<&BlurPlan>,
+    content_blur: &ContentBlur,
+    screen_width: u32,
+    screen_height: u32,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    context: &crate::Context,
+    quad_instances: &mut Vec<QuadInstance>,
+    draw_batches: &mut Vec<DrawBatch>,
+    mut retained: Option<&mut RetainedScene>,
+) {
+    if let Some(ret) = retained.as_deref_mut() {
+        ret.quad_slots.clear();
+        ret.tex_slots.clear();
+        ret.node_opacity.clear();
+        ret.node_clip_text.clear();
+        ret.blur_roots.clear();
+        ret.blurred_members.clear();
+        ret.scrollbar_nodes.clear();
+    }
+
+    let mut k = 0;
+    while k < items.len() {
+        let start = k;
+        while k < items.len() && matches!(items[k], Item::Cmd(_)) {
+            k += 1;
+        }
+        if k > start {
+            if let Some(ret) = retained.as_deref_mut() {
+                for item in &items[start..k] {
+                    let Item::Cmd(i) = *item else { continue };
+                    let cmd = cmds[i].clone();
+                    let node = cmd.node();
+                    let eff_alpha = compute_effective_opacity(context, node);
+                    ret.node_opacity.insert(node, eff_alpha);
+                    let is_clip_text = context
+                        .effects
+                        .get(&node)
+                        .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text);
+                    ret.node_clip_text.insert(node, is_clip_text);
+
+                    let q_start = quad_instances.len();
+                    let b_start = draw_batches.len();
+                    prepare_commands(
+                        std::iter::once((i, cmd)),
+                        unclip,
+                        screen_width,
+                        screen_height,
+                        text_ranges,
+                        canvas_textures,
+                        image_textures,
+                        svg_textures,
+                        context,
+                        quad_instances,
+                        draw_batches,
+                    );
+                    let q_end = quad_instances.len();
+                    let b_end = draw_batches.len();
+                    if cmds[i].kind() == RenderCommandKind::DrawQuad {
+                        if q_end > q_start {
+                            ret.quad_slots
+                                .insert(node, (i, q_start, q_end - q_start, b_start));
+                        } else if b_end > b_start
+                            && matches!(
+                                draw_batches[b_start],
+                                DrawBatch::CanvasTexture { .. }
+                                    | DrawBatch::ImageTexture { .. }
+                                    | DrawBatch::SvgTexture { .. }
+                            )
+                        {
+                            ret.tex_slots.insert(node, (i, b_start));
+                        } else {
+                            // Empty DrawQuad (e.g. transparent container): still track it.
+                            ret.quad_slots.insert(node, (i, q_start, 0, b_start));
+                        }
+                    } else if matches!(
+                        cmds[i].kind(),
+                        RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH
+                    ) {
+                        ret.scrollbar_nodes.insert(node);
+                    }
+                }
+            } else {
+                let run = items[start..k].iter().filter_map(|item| match *item {
+                    Item::Cmd(i) => Some((i, cmds[i].clone())),
+                    Item::Group(_) => None,
+                });
+                prepare_commands(
+                    run,
+                    unclip,
+                    screen_width,
+                    screen_height,
+                    text_ranges,
+                    canvas_textures,
+                    image_textures,
+                    svg_textures,
+                    context,
+                    quad_instances,
+                    draw_batches,
+                );
+            }
+        }
+        if let Some(Item::Group(g)) = items.get(k).copied() {
+            if let Some(group) = plan.map(|p| &p.groups[g])
+                && group.is_visible()
+                && let Some((slot_idx, slot)) = content_blur.group_slot(g)
+            {
+                draw_batches.push(DrawBatch::BlurredGroup {
+                    slot: slot_idx,
+                    immediate: content_blur::composite_immediate(
+                        group,
+                        slot,
+                        screen_width,
+                        screen_height,
+                    ),
+                    clip: group.clip,
+                });
+            }
+            k += 1;
+        }
+    }
+}
+
+impl RetainedScene {
+    pub(super) fn finish_build(
+        &mut self,
+        context: &crate::Context,
+        plan: Option<BlurPlan>,
+        width: u32,
+        height: u32,
+        resource_topology_rev: u64,
+    ) {
+        self.valid = true;
+        self.render_list_gen = context.layout.render_list_generation;
+        self.width = width;
+        self.height = height;
+        self.scale_factor = context.scale_factor.max(0.1);
+        self.focused_node = context.focused_node();
+        self.highlight_node = context.highlight_node;
+        self.morph_suppressed_count = context.morph_suppressed_nodes.len();
+        self.has_backdrop_blur = false;
+        self.resource_topology_rev = resource_topology_rev;
+        if let Some(ref p) = plan {
+            for g in &p.groups {
+                self.blur_roots.insert(g.root);
+                for item in &g.items {
+                    if let Item::Cmd(ci) = *item
+                        && let Some(cmd) = context.render_command(ci)
+                    {
+                        self.blurred_members.insert(cmd.node());
+                    }
+                }
+            }
+        }
+        self.blur_plan = plan;
+    }
+}
+
+pub(super) fn collect_descendants(
+    context: &crate::Context,
+    root: crate::Node,
+    out: &mut Vec<crate::Node>,
+) {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        out.push(n);
+        let mut child = n.first_child(context);
+        while let Some(c) = child {
+            stack.push(c);
+            child = c.next_sibling(context);
+        }
+    }
+}
+
+pub(super) fn upload_quads_diff(
+    quad_batch: &mut QuadBatch,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    quads: &[QuadInstance],
+    prev: &mut Vec<QuadInstance>,
+    no_cache: bool,
+) -> usize {
+    if quads.len() > quad_batch.capacity {
+        quad_batch.ensure_capacity(device, quads.len());
+        prev.clear();
+    }
+    if !no_cache && quads.len() == prev.len() {
+        let mut first = None;
+        let mut last = 0usize;
+        for (i, (a, b)) in quads.iter().zip(prev.iter()).enumerate() {
+            if bytemuck::bytes_of(a) != bytemuck::bytes_of(b) {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = i;
+            }
+        }
+        let Some(lo) = first else {
+            return 0;
+        };
+        quad_batch.upload_range(queue, lo, &quads[lo..=last]);
+        prev[lo..=last].copy_from_slice(&quads[lo..=last]);
+        (last - lo + 1) * std::mem::size_of::<QuadInstance>()
+    } else {
+        quad_batch.upload(queue, quads);
+        prev.clear();
+        prev.extend_from_slice(quads);
+        std::mem::size_of_val(quads)
+    }
+}
+
+/// Whether a change of `node`'s effects shows on its descendants: its opacity or
+/// its `BackgroundClip::Text` changed since the retained scene. A node that draws
+/// nothing itself is not in that scene, so its old opacity is unknown: it counts
+/// as changed.
+pub(super) fn subtree_looks_changed(
+    retained: &RetainedScene,
+    context: &crate::Context,
+    node: crate::Node,
+) -> bool {
+    let (Some(&opacity), Some(&clip_text)) = (
+        retained.node_opacity.get(&node),
+        retained.node_clip_text.get(&node),
+    ) else {
+        return true;
+    };
+    (opacity - compute_effective_opacity(context, node)).abs() > 1e-6
+        || clip_text
+            != context
+                .effects
+                .get(&node)
+                .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_retain_and_patch_scene(
+    retained: &mut RetainedScene,
+    context: &crate::Context,
+    cmds: &[crate::render::RenderCommand<'_>],
+    text_out: &super::text_batch::TextPrepareOutput,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    screen_w: u32,
+    screen_h: u32,
+    resource_topology_rev: u64,
+    no_cache: bool,
+    canvas_textures: &HashMap<crate::Node, CanvasGpuResource>,
+    image_textures: &HashMap<crate::Node, ImageGpuResource>,
+    svg_textures: &HashMap<crate::Node, SvgGpuResource>,
+    quad_instances: &mut [QuadInstance],
+    batches: &mut [DrawBatch],
+    _batch_bounds: &mut [[f32; 4]],
+    quad_batch: &QuadBatch,
+    last_uploaded_quads: &mut [QuadInstance],
+    queue: &wgpu::Queue,
+) -> Option<RetainPatchResult> {
+    let scale = context.scale_factor.max(0.1);
+    if no_cache
+        || !retained.valid
+        || retained.render_list_gen != context.layout.render_list_generation
+        || retained.width != screen_w
+        || retained.height != screen_h
+        || (retained.scale_factor - scale).abs() > 1e-6
+        || retained.focused_node != context.focused_node()
+        || retained.highlight_node != context.highlight_node
+        || retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
+        || retained.has_backdrop_blur
+        || retained.resource_topology_rev != resource_topology_rev
+        || text_out.decorations_changed
+        || text_out.full_rebuild
+    {
+        return None;
+    }
+
+    // If any node in dirty_effects has blur or backdrop_blur (vibrancy), fall back to full rebuild.
+    for &n in &context.dirty_effects {
+        let eff = context.effects.get(&n);
+        let has_blur = eff.is_some_and(|e| e.blur > 0.0);
+        let has_vibrancy = eff.is_some_and(|e| {
+            e.filters.iter().any(|f| {
+                let Filter::Blur { vibrancy, .. } = *f;
+                vibrancy > 0.0
+            })
+        });
+        if has_blur || has_vibrancy || retained.blur_roots.contains(&n) {
+            return None;
+        }
+    }
+
+    // Expand dirty_effects to descendants if opacity or BackgroundClip::Text changed.
+    let mut affected: std::collections::HashSet<crate::Node> =
+        std::collections::HashSet::with_capacity(context.dirty_effects.len());
+    let mut desc = Vec::new();
+    for &n in &context.dirty_effects {
+        affected.insert(n);
+        if subtree_looks_changed(retained, context, n) {
+            desc.clear();
+            collect_descendants(context, n, &mut desc);
+            affected.extend(desc.iter().copied());
+        }
+    }
+
+    // If any affected node or dirty text command is inside a ContentBlur group,
+    // or has scrollbar quads (whose quad slots are not tracked per-node), fall back.
+    if affected
+        .iter()
+        .any(|n| retained.blurred_members.contains(n) || retained.scrollbar_nodes.contains(n))
+        || text_out.dirty_cmds.iter().any(|&ci| {
+            cmds.get(ci)
+                .is_some_and(|c| retained.blurred_members.contains(&c.node()))
+        })
+    {
+        return None;
+    }
+
+    let mut patch_quads = Vec::new();
+    let mut patch_batches = Vec::new();
+    let mut dirty_quad_ranges: Vec<(usize, usize)> = Vec::new();
+
+    for &node in &affected {
+        if let Some(&(cmd_idx, q_start, q_count, _b_idx)) = retained.quad_slots.get(&node) {
+            let cmd = cmds.get(cmd_idx)?;
+            patch_quads.clear();
+            patch_batches.clear();
+            prepare_commands(
+                std::iter::once((cmd_idx, cmd.clone())),
+                None,
+                screen_w,
+                screen_h,
+                text_ranges,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                context,
+                &mut patch_quads,
+                &mut patch_batches,
+            );
+            if patch_quads.len() != q_count {
+                return None;
+            }
+            if q_count > 0 {
+                quad_instances[q_start..q_start + q_count].copy_from_slice(&patch_quads);
+                dirty_quad_ranges.push((q_start, q_count));
+            }
+            retained
+                .node_opacity
+                .insert(node, compute_effective_opacity(context, node));
+            retained.node_clip_text.insert(
+                node,
+                context
+                    .effects
+                    .get(&node)
+                    .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text),
+            );
+        } else if let Some(&(cmd_idx, b_idx)) = retained.tex_slots.get(&node) {
+            let cmd = cmds.get(cmd_idx)?;
+            patch_quads.clear();
+            patch_batches.clear();
+            prepare_commands(
+                std::iter::once((cmd_idx, cmd.clone())),
+                None,
+                screen_w,
+                screen_h,
+                text_ranges,
+                canvas_textures,
+                image_textures,
+                svg_textures,
+                context,
+                &mut patch_quads,
+                &mut patch_batches,
+            );
+            if patch_batches.len() != 1 || !patch_quads.is_empty() {
+                return None;
+            }
+            batches[b_idx] = patch_batches.pop().unwrap();
+            retained
+                .node_opacity
+                .insert(node, compute_effective_opacity(context, node));
+        }
+    }
+
+    if !dirty_quad_ranges.is_empty() {
+        let can_diff = last_uploaded_quads.len() == quad_instances.len();
+        let mut upload_spans: Vec<(usize, usize)> = Vec::with_capacity(dirty_quad_ranges.len());
+        for (start, count) in dirty_quad_ranges {
+            let end = start + count;
+            if can_diff
+                && bytemuck::cast_slice::<QuadInstance, u8>(&quad_instances[start..end])
+                    == bytemuck::cast_slice::<QuadInstance, u8>(&last_uploaded_quads[start..end])
+            {
+                continue;
+            }
+            upload_spans.push((start, end));
+        }
+        if !upload_spans.is_empty() {
+            upload_spans.sort_unstable_by_key(|&(start, _)| start);
+            let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(upload_spans.len());
+            for (start, end) in upload_spans {
+                if let Some(last) = coalesced.last_mut()
+                    && start <= last.1 + 4
+                {
+                    last.1 = last.1.max(end);
+                } else {
+                    coalesced.push((start, end));
+                }
+            }
+            for (start, end) in coalesced {
+                quad_batch.upload_range(queue, start, &quad_instances[start..end]);
+                if can_diff {
+                    last_uploaded_quads[start..end].copy_from_slice(&quad_instances[start..end]);
+                }
+            }
+        }
+    }
+
+    let blur_cached = retained.blur_plan.as_ref().map_or(0, |p| {
+        p.groups.iter().filter(|g| g.is_visible()).count() as u32
+    });
+    Some(RetainPatchResult { blur_cached })
+}

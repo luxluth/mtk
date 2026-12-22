@@ -3,8 +3,8 @@
 use super::clip::{clip_pixels, pack_clip_radii, rounded_clip_radii};
 use super::content_blur::{BlurPlan, ContentBlur, Item};
 use super::pipelines::ImmediateData;
-use super::prepare_items_retained;
 use super::quad_batch::QuadInstance;
+use super::retained::prepare_items_retained;
 use super::text_batch::RenderTextData;
 use super::textures::{
     CanvasGpuResource, ImageGpuResource, SvgGpuResource, canvas_premultiplied_mode,

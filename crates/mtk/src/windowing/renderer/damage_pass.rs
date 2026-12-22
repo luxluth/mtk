@@ -1,14 +1,15 @@
 //! Redraws only the parts of the window that changed.
 
 use super::commands::DrawBatch;
+use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur};
 use super::damage::{DamageDecision, DamageTracker};
 use super::execute::execute_draw_batches_inner;
 use super::pipelines::{ImmediateData, Pipelines};
 use super::quad_batch::QuadInstance;
+use super::retained::{RetainedScene, collect_descendants, subtree_looks_changed};
 use super::scene::SceneTarget;
 use super::textures::{CanvasGpuResource, ImageGpuResource, SvgGpuResource};
-use super::{RetainedScene, collect_descendants, content_blur, subtree_looks_changed};
 use std::collections::HashMap;
 
 #[inline]
