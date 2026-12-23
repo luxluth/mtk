@@ -183,6 +183,17 @@ impl<Msg: 'static + Send> Command<Msg> {
         })
     }
 
+    /// Convenience command to set the window title.
+    pub fn set_title<S: ToString>(new_title: S) -> Self {
+        let title = new_title.to_string();
+        Self::perform(move |ctx| {
+            if let Some(win) = ctx.window().as_ref() {
+                win.set_title(&title);
+            }
+            None
+        })
+    }
+
     /// Extracts the internal action vectors from this command.
     pub fn into_actions(self) -> (Vec<SyncAction<Msg>>, Vec<AsyncAction<Msg>>) {
         (self.sync_actions, self.async_actions)
