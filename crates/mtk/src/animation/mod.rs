@@ -514,6 +514,7 @@ impl Animatable for Effects {
     fn interpolate(start: &Self, end: &Self, t: f64) -> Self {
         let t_f = t as f32;
         Effects {
+            focus_ring: end.focus_ring,
             background: Background::interpolate(&start.background, &end.background, t),
             background_clip: if t >= 0.5 {
                 end.background_clip

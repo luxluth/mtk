@@ -1239,3 +1239,48 @@ fn test_styled_keyframed_view_rebuild_after_finish_is_noop() {
     View::<()>::teardown(&view3, &mut ctx, &mut el3);
     assert_eq!(ctx.style_layer_count(node3), 0);
 }
+
+#[test]
+fn a_focus_ring_can_be_recolored() {
+    use crate::effects::FocusRing;
+
+    let grey = crate::rgb!(90, 90, 90);
+    let view = crate::ui::widgets::input_text().style(Style::new().focus_ring(1.0, grey));
+    let mut ctx = Context::new();
+    let el = view.build(&mut ctx);
+    let ring = |ctx: &Context| view.get_node(&el).get_effects(ctx).unwrap().focus_ring;
+    assert_eq!(ring(&ctx), FocusRing::new(1.0, grey));
+
+    let ring = |style: Style| style.base_effects.focus_ring;
+    let own = || Style::new().focus_ring(0.0, grey);
+    assert_eq!(ring(Style::new()), FocusRing::DEFAULT);
+    assert_eq!(ring(own().merge(Style::new().opacity(0.5))).width, 0.0);
+    // Going back to the default is a choice like another.
+    let blue = FocusRing::DEFAULT;
+    let back = Style::new().focus_ring(blue.width, blue.color);
+    assert_eq!(ring(own().merge(back)), blue);
+}
+
+/// Its padding is counted once: a wrapped text has nothing to the side, and
+/// one that is short has nothing below.
+#[test]
+fn a_padded_text_area_scrolls_no_further_than_its_text() {
+    let view = crate::ui::widgets::text_area().style(
+        Style::new()
+            .width(Size::px(200.0))
+            .height(Size::px(100.0))
+            .padding(Edges::all(12.0))
+            .set_text_style(crate::TextStyle::new().wrap(true)),
+    );
+    for (text, overflows) in [("words to wrap ".repeat(40), true), ("Short".into(), false)] {
+        let mut ctx = Context::new();
+        let mut el = view.build(&mut ctx);
+        let node = view.get_node(&el);
+        ctx.root_attach(node);
+        view.handle_event(&mut el, &text, Event::FocusLost { node }, &mut ctx);
+        ctx.compute_layout(400.0, 400.0);
+        let computed = node.get_computed(&ctx).unwrap();
+        assert_eq!(computed.content_w, computed.w);
+        assert_eq!(computed.content_h > computed.h, overflows);
+    }
+}

@@ -353,7 +353,11 @@ pub(super) fn group_local_signature(
                                 }
                             }
                         }
-                        focus_ring_visible(context, node).hash(&mut h);
+                        let ring = effects.map(|e| e.focus_ring).unwrap_or_default();
+                        if ring.width > 0.0 && focus_ring_visible(context, node) {
+                            ring.width.to_bits().hash(&mut h);
+                            hash_color(&mut h, ring.color);
+                        }
                         if let Some(r) = textures.canvases.get(&node) {
                             1u8.hash(&mut h);
                             (r.revision, r.width, r.height).hash(&mut h);

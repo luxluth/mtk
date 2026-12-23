@@ -449,8 +449,44 @@ impl TransformParts {
     }
 }
 
+/// The outline drawn around the node that holds the focus, just outside its
+/// box: 2 logical pixels of blue unless told otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FocusRing {
+    /// In logical pixels. 0 draws none.
+    pub width: f32,
+    pub color: Color,
+}
+
+impl FocusRing {
+    pub const DEFAULT: Self = Self {
+        width: 2.0,
+        color: Color {
+            r: 0.0,
+            g: 0.47,
+            b: 1.0,
+            a: 1.0,
+        },
+    };
+
+    pub fn new(width: f32, color: Color) -> Self {
+        Self {
+            width: width.max(0.0),
+            color,
+        }
+    }
+}
+
+impl Default for FocusRing {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Effects {
+    /// The outline drawn around the box while it holds the focus.
+    pub focus_ring: FocusRing,
     pub background: Background,
     pub background_clip: BackgroundClip,
     pub border: Border,
@@ -472,6 +508,7 @@ pub struct Effects {
 impl Default for Effects {
     fn default() -> Self {
         Self {
+            focus_ring: FocusRing::DEFAULT,
             background: Background::Color(Color::transparent),
             background_clip: BackgroundClip::BorderBox,
             opacity: 1.,
@@ -491,7 +528,8 @@ impl Effects {
     /// Returns whether two `Effects` produce identical rendering, ignoring
     /// style-merge metadata (`explicit_opacity`, `transform_parts`).
     pub fn visually_eq(&self, other: &Self) -> bool {
-        self.background == other.background
+        self.focus_ring == other.focus_ring
+            && self.background == other.background
             && self.background_clip == other.background_clip
             && self.border == other.border
             && self.box_shadow == other.box_shadow
@@ -516,6 +554,12 @@ impl Effects {
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
         self.explicit_opacity = true;
+        self
+    }
+
+    /// Sets the outline of the focused node (see [`FocusRing`]).
+    pub fn focus_ring(mut self, width: f32, color: Color) -> Self {
+        self.focus_ring = FocusRing::new(width, color);
         self
     }
 

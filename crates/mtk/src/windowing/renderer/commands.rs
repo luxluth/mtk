@@ -395,14 +395,14 @@ impl Painter<'_> {
             self.draw_background(quad, &effects, &computed, &place.world);
         }
 
-        if focus_ring_visible(context, node) {
-            let ring = 2.0 * scale;
+        let ring = effects.focus_ring.width * scale;
+        if ring > 0.0 && focus_ring_visible(context, node) {
             let quad = QuadInstance::solid(
                 [place.pos[0] - ring, place.pos[1] - ring],
                 [place.size[0] + ring * 2.0, place.size[1] + ring * 2.0],
                 [0.0; 4],
                 border_radii.map(|r| r + ring),
-                [0.0, 0.47, 1.0, 1.0],
+                effects.focus_ring.color.into(),
                 [ring; 4],
                 [0.0; 4],
                 [0.0; 4],

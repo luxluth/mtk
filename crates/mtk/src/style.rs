@@ -13,7 +13,7 @@ use crate::animation::Curve;
 use crate::clr;
 use crate::colors::{Background, Color};
 pub use crate::effects::{
-    BackgroundClip, BoxShadow, Effects, Filter, Radius, Transform, TransformParts,
+    BackgroundClip, BoxShadow, Effects, Filter, FocusRing, Radius, Transform, TransformParts,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -201,6 +201,9 @@ impl Effects {
         }
         if other.blur > 0.0 {
             self.blur = other.blur;
+        }
+        if other.focus_ring != FocusRing::DEFAULT {
+            self.focus_ring = other.focus_ring;
         }
         if other.explicit_opacity || (other.opacity - 1.0).abs() > 1e-4 {
             self.opacity = other.opacity;
@@ -543,6 +546,7 @@ impl StyleFlags {
     /// The content blur ([`Style::blur`]).
     pub const BLUR: Self = Self(1 << 59);
     pub const ELLIPSIS: Self = Self(1 << 60);
+    pub const FOCUS_RING: Self = Self(1 << 61);
 
     /// All flags describing individual parts of a [`GridTemplate`].
     pub const GRID_TEMPLATE_PARTS: Self = Self(
@@ -832,6 +836,9 @@ impl Style {
             }
             if other.flags.contains(StyleFlags::BLUR) {
                 self.base_effects.blur = other.base_effects.blur;
+            }
+            if other.flags.contains(StyleFlags::FOCUS_RING) {
+                self.base_effects.focus_ring = other.base_effects.focus_ring;
             }
 
             if other.flags.contains(StyleFlags::FONT_SIZE) {
@@ -1186,6 +1193,18 @@ impl Style {
             passes: 4.0,
         });
         self.flags.insert(StyleFlags::FILTERS);
+        self
+    }
+
+    /// The outline drawn around the box while it holds the focus, in place of
+    /// the usual 2 pixels of blue. It follows the box's corners, and jumps
+    /// rather than eases.
+    ///
+    /// A width of 0 draws none: show the focus some other way then, as with
+    /// [`Style::on_focus`], or those who move with the keyboard are lost.
+    pub fn focus_ring(mut self, width: f32, color: Color) -> Self {
+        self.base_effects.focus_ring = FocusRing::new(width, color);
+        self.flags.insert(StyleFlags::FOCUS_RING);
         self
     }
 

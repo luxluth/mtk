@@ -913,8 +913,9 @@ impl LayoutEngine {
                     avail_h,
                     &mut measure_text,
                 );
-                max_w = text_metrics.width + off_w;
-                max_h = text_metrics.height + off_h;
+                // The far padding is added below, for texts and children alike.
+                max_w = text_metrics.width + off_w - comp.padding.right;
+                max_h = text_metrics.height + off_h - comp.padding.bottom;
             } else {
                 let mut curr = self.first_child(node);
                 while let Some(child) = curr {
