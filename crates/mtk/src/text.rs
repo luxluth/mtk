@@ -3,9 +3,7 @@ mod elide;
 use crate::colors::Color;
 use crate::style::{Ellipsis, TextStyle};
 use parley::style::{FontStyle, LineHeight, StyleProperty};
-use parley::{
-    AlignmentOptions, BreakReason, Cluster, ClusterSide, Cursor, FontContext, LayoutContext,
-};
+use parley::{BreakReason, Cluster, ClusterSide, Cursor, FontContext, LayoutContext};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -272,6 +270,7 @@ use hashbrown::Equivalent;
 pub struct TextLayoutCacheKey {
     pub text: String,
     pub font_size_bits: u32,
+    pub line_height_bits: u32,
     pub font_family: String,
     pub font_weight_bits: u32,
     pub font_style: u8,
@@ -290,6 +289,7 @@ pub struct TextLayoutCacheKey {
 pub struct TextLayoutLookupKey<'a> {
     pub text: &'a str,
     pub font_size_bits: u32,
+    pub line_height_bits: u32,
     pub font_family: &'a str,
     pub font_weight_bits: u32,
     pub font_style: u8,
@@ -308,6 +308,7 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.text.hash(state);
         self.font_size_bits.hash(state);
+        self.line_height_bits.hash(state);
         self.font_family.hash(state);
         self.font_weight_bits.hash(state);
         self.font_style.hash(state);
@@ -327,6 +328,7 @@ impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
     fn equivalent(&self, key: &TextLayoutCacheKey) -> bool {
         self.text == key.text
             && self.font_size_bits == key.font_size_bits
+            && self.line_height_bits == key.line_height_bits
             && self.font_family == key.font_family
             && self.font_weight_bits == key.font_weight_bits
             && self.font_style == key.font_style
@@ -347,6 +349,7 @@ impl<'a> TextLayoutLookupKey<'a> {
         TextLayoutCacheKey {
             text: self.text.to_string(),
             font_size_bits: self.font_size_bits,
+            line_height_bits: self.line_height_bits,
             font_family: self.font_family.to_string(),
             font_weight_bits: self.font_weight_bits,
             font_style: self.font_style,
@@ -505,6 +508,7 @@ impl TextContext {
             text,
             // The size in pixels: a change of units shapes the text anew.
             font_size_bits: text_style.font_px(&self.units).to_bits(),
+            line_height_bits: text_style.line_height.resolve().to_bits(),
             font_family: &text_style.font_family,
             font_weight_bits: text_style.font_weight.value().to_bits(),
             font_style: font_style_u8,
@@ -849,44 +853,11 @@ pub fn get_cursor_geometry(
     cursor_index: usize,
     shared_ctx: &SharedTextContext,
 ) -> (f32, f32, f32) {
-    let mut text_context = shared_ctx.lock().unwrap();
-    let TextContext {
-        font_cx,
-        layout_cx,
-        units,
-        ..
-    } = &mut *text_context;
-
-    let mut builder = layout_cx.ranged_builder(font_cx, text, 1.0, true);
-
-    builder.push_default(StyleProperty::FontSize(text_style.font_px(units)));
-    builder.push_default(parley::style::FontFamily::from(
-        text_style.font_family.as_ref(),
-    ));
-    builder.push_default(StyleProperty::FontWeight(text_style.font_weight));
-    builder.push_default(StyleProperty::FontStyle(text_style.font_style));
-
-    if text_style.wrap {
-        builder.push_default(StyleProperty::OverflowWrap(text_style.overflow_wrap));
-    }
-
-    if text_style.strikethrough {
-        builder.push_default(StyleProperty::Strikethrough(true));
-    }
-
-    if text_style.underline {
-        builder.push_default(StyleProperty::Underline(true));
-    }
-
-    let mut layout = builder.build(text);
-    let max_advance = if text_style.wrap && avail_w.is_finite() && avail_w > 0.0 {
-        Some(avail_w)
-    } else {
-        None
-    };
-
-    layout.break_all_lines(max_advance);
-    layout.set_alignment(text_style.alignment, AlignmentOptions::default());
+    // The very layout that is drawn and clicked on: laid out in any other way,
+    // the caret would be told to be on another line.
+    let mut ctx_guard = shared_ctx.lock().unwrap();
+    let entry = ctx_guard.get_or_create_layout(text, text_style, avail_w, None, None, &[]);
+    let layout = &entry.layout;
 
     let actual_text_width = layout.width();
     let horizontal_offset = match text_style.alignment {
@@ -906,8 +877,8 @@ pub fn get_cursor_geometry(
     };
 
     let cursor_layout =
-        Cursor::from_byte_index(&layout, cursor_index, parley::layout::Affinity::Downstream);
-    let geom = cursor_layout.geometry(&layout, 1.0);
+        Cursor::from_byte_index(layout, cursor_index, parley::layout::Affinity::Downstream);
+    let geom = cursor_layout.geometry(layout, 1.0);
     let h = (geom.y1 - geom.y0) as f32;
     (geom.x0 as f32 + horizontal_offset, geom.y0 as f32, h)
 }
@@ -1071,5 +1042,21 @@ mod tests {
         );
         // But "Item 1" survived into previous_cache because it was promoted!
         assert!(text_cx.previous_cache.keys().any(|k| k.text == "Item 1"));
+    }
+
+    /// Two texts that differ only by their line height are laid out apart, and
+    /// the caret is where the line is drawn.
+    #[test]
+    fn line_height_counts() {
+        use crate::style::LineHeight;
+        let cx: SharedTextContext = Arc::default();
+        let tall = |ratio| TextStyle::new().line_height(LineHeight::Relative(ratio));
+        let height = |ratio| measure_text("a\nb\nc", &tall(ratio), 100., 100., &cx, &[]);
+        let (one, two) = (height(1.0).computed_height, height(2.0).computed_height);
+        assert_eq!(two, one * 2.0);
+
+        let (_, y, _) = get_cursor_geometry("a\nb\nc", &tall(2.0), 100., 4, &cx);
+        let index = hit_test_text("a\nb\nc", &tall(2.0), 100., 100., 0., y + 1., &cx, &[]);
+        assert_eq!(index, 4);
     }
 }

@@ -186,6 +186,10 @@ pub struct Context {
     /// The node whose `on_wheel` listener took the current wheel event,
     /// reset for each event: no scroll view scrolls with it then.
     pub(crate) wheel_claimed_by: Option<Node>,
+    /// The current mouse press starts a drag that a view keeps for itself, as
+    /// one that selects text; reset for each event. No scroll view then takes
+    /// it for a drag of its content.
+    pub(crate) drag_claimed: bool,
     pub theme: Option<Theme>,
     pub(crate) reactive: Arc<crate::ui::reactive::ReactiveRuntime>,
     pub(crate) close_requested: bool,
@@ -288,6 +292,7 @@ impl Context {
             event_handled_node: None,
             press_claimed_by: None,
             wheel_claimed_by: None,
+            drag_claimed: false,
             theme: None,
             reactive: Arc::new(crate::ui::reactive::ReactiveRuntime::new()),
             close_requested: false,

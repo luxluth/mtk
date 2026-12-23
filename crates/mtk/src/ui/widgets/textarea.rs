@@ -129,7 +129,8 @@ pub struct TextAreaInner {
     node: Node,
     editor: Editor,
     caret: Node,
-    is_dragging_text: bool,
+    /// Where the pointer is while it selects, in the window.
+    drag: Option<(f32, f32)>,
     last_click: Option<Instant>,
     click_count: u8,
 }
@@ -140,10 +141,110 @@ impl TextAreaInner {
             node,
             editor,
             caret,
-            is_dragging_text: false,
+            drag: None,
             last_click: None,
             click_count: 0,
         }
+    }
+}
+
+impl TextAreaInner {
+    /// The room for the text, in the window: left, top, width and height.
+    fn viewport(&self, ctx: &Context) -> Option<[f32; 4]> {
+        let c = self.node.get_computed(ctx)?;
+        Some([
+            c.x + c.padding.left,
+            c.y + c.padding.top,
+            (c.w - c.padding.left - c.padding.right).max(0.0),
+            (c.h - c.padding.top - c.padding.bottom).max(0.0),
+        ])
+    }
+
+    fn text_style(&self, ctx: &Context) -> TextStyle {
+        if let Some(info) = self.node.get_text_userdata::<TextRenderInfo>(ctx) {
+            info.style.clone()
+        } else if let Some(style) = self.node.get_text_userdata::<TextStyle>(ctx) {
+            style.clone()
+        } else {
+            TextStyle::default()
+        }
+    }
+
+    /// The place in the text under a point of the window.
+    fn index_at(&self, x: f32, y: f32, ctx: &Context) -> Option<usize> {
+        let [left, top, w, h] = self.viewport(ctx)?;
+        let scroll = self.node.get_constraints(ctx)?.scroll;
+        Some(crate::text::hit_test_text(
+            &self.editor.display_text(),
+            &self.text_style(ctx),
+            w,
+            h,
+            x - left + scroll.x,
+            y - top + scroll.y,
+            &ctx.text_context,
+            &[],
+        ))
+    }
+
+    /// Selects up to the pointer, or up to the edge it went past: what is
+    /// hidden is reached by scrolling to it.
+    fn select_to_pointer(&mut self, ctx: &Context) {
+        let (Some((x, y)), Some([left, top, w, h])) = (self.drag, self.viewport(ctx)) else {
+            return;
+        };
+        // Of the last pixel: the edge itself is already the next line's.
+        let x = x.clamp(left, left + w);
+        let y = y.clamp(top, top + (h - 1.0).max(0.0));
+        let Some(index) = self.index_at(x, y, ctx) else {
+            return;
+        };
+        if self.editor.selection_anchor().is_none() {
+            self.editor.set_selection_anchor(Some(self.editor.cursor()));
+        }
+        self.editor.set_cursor(index);
+    }
+
+    /// Scrolls toward a pointer held past an edge, faster the further it is.
+    /// Whether it moved.
+    fn scroll_to_pointer(&mut self, dt: f32, ctx: &mut Context) -> bool {
+        /// How much of the distance past the edge is scrolled in a second.
+        const SPEED: f32 = 10.0;
+        const FASTEST: f32 = 3000.0;
+        let (Some((x, y)), Some([left, top, w, h])) = (self.drag, self.viewport(ctx)) else {
+            return false;
+        };
+        let Some(scroll) = self.node.get_constraints(ctx).map(|c| c.scroll) else {
+            return false;
+        };
+        let measured = crate::text::measure_text(
+            &self.editor.display_text(),
+            &self.text_style(ctx),
+            w,
+            h,
+            &ctx.text_context,
+            &[],
+        );
+        // The first tick after a rest counts the rest too.
+        let dt = dt.min(0.05);
+        let step = |at: f32, from: f32, room: f32, held: f32, held_in: f32| {
+            let past = (at - from).min(0.0) + (at - from - room).max(0.0);
+            let speed = (past * SPEED).clamp(-FASTEST, FASTEST);
+            if past == 0.0 {
+                held
+            } else {
+                (held + speed * dt).clamp(0.0, (held_in - room).max(0.0))
+            }
+        };
+        let to_x = step(x, left, w, scroll.x, measured.computed_width);
+        let to_y = step(y, top, h, scroll.y, measured.computed_height);
+        if to_x == scroll.x && to_y == scroll.y {
+            return false;
+        }
+        self.node.update_constraints(ctx, |c| {
+            c.scroll.x = to_x;
+            c.scroll.y = to_y;
+        });
+        true
     }
 }
 
@@ -226,50 +327,17 @@ impl View<String> for TextArea {
                 hit_nodes,
                 ..
             } => {
-                let is_hit = hit_nodes.contains(&element.node);
+                // Its scrollbar is over the text, and selects nothing.
+                let is_hit = hit_nodes.contains(&element.node)
+                    && ctx.scrollbar_at(element.node, x, y).is_none();
 
                 if pressed {
                     if is_hit {
                         ctx.request_focus(element.node);
                         handled = EventResult::Handled;
 
-                        if let Some(computed) = element.node.get_computed(ctx) {
-                            let constraints = element.node.get_constraints(ctx).unwrap_or_default();
-                            let rel_x =
-                                x - computed.x - computed.padding.left + constraints.scroll.x;
-                            let rel_y =
-                                y - computed.y - computed.padding.top + constraints.scroll.y;
+                        if let Some(index) = element.index_at(x, y, ctx) {
                             let shift = ctx.modifiers().shift_key();
-
-                            let inner_w =
-                                (computed.w - computed.padding.left - computed.padding.right)
-                                    .max(0.0);
-                            let inner_h =
-                                (computed.h - computed.padding.top - computed.padding.bottom)
-                                    .max(0.0);
-
-                            let mut text_style = TextStyle::default();
-                            if let Some(info) =
-                                element.node.get_text_userdata::<TextRenderInfo>(ctx)
-                            {
-                                text_style = info.style.clone();
-                            } else if let Some(style) =
-                                element.node.get_text_userdata::<TextStyle>(ctx)
-                            {
-                                text_style = style.clone();
-                            }
-
-                            let index = crate::text::hit_test_text(
-                                &element.editor.display_text(),
-                                &text_style,
-                                inner_w,
-                                inner_h,
-                                rel_x,
-                                rel_y,
-                                &ctx.text_context,
-                                &[],
-                            );
-
                             let now = Instant::now();
                             let mut click_count = 1;
                             if let Some(last_click) = element.last_click
@@ -306,49 +374,21 @@ impl View<String> for TextArea {
                             }
                             ctx.request_frame();
                         }
-                        element.is_dragging_text = true;
+                        element.drag = Some((x, y));
+                        ctx.drag_claimed = true;
                     }
                 } else {
-                    element.is_dragging_text = false;
+                    element.drag = None;
                 }
             }
-            Event::CursorMoved { x, y, .. } => {
-                if element.is_dragging_text
-                    && let Some(computed) = element.node.get_computed(ctx)
-                {
-                    let constraints = element.node.get_constraints(ctx).unwrap_or_default();
-                    let rel_x = x - computed.x - computed.padding.left + constraints.scroll.x;
-                    let rel_y = y - computed.y - computed.padding.top + constraints.scroll.y;
-
-                    let inner_w =
-                        (computed.w - computed.padding.left - computed.padding.right).max(0.0);
-                    let inner_h =
-                        (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
-
-                    let mut text_style = TextStyle::default();
-                    if let Some(info) = element.node.get_text_userdata::<TextRenderInfo>(ctx) {
-                        text_style = info.style.clone();
-                    } else if let Some(style) = element.node.get_text_userdata::<TextStyle>(ctx) {
-                        text_style = style.clone();
-                    }
-
-                    let index = crate::text::hit_test_text(
-                        &element.editor.display_text(),
-                        &text_style,
-                        inner_w,
-                        inner_h,
-                        rel_x,
-                        rel_y,
-                        &ctx.text_context,
-                        &[],
-                    );
-
-                    if element.editor.selection_anchor().is_none() {
-                        element
-                            .editor
-                            .set_selection_anchor(Some(element.editor.cursor()));
-                    }
-                    element.editor.set_cursor(index);
+            Event::CursorMoved { x, y, .. } if element.drag.is_some() => {
+                element.drag = Some((x, y));
+                element.select_to_pointer(ctx);
+                ctx.request_frame();
+            }
+            Event::Tick { dt } if element.drag.is_some() => {
+                if element.scroll_to_pointer(dt, ctx) {
+                    element.select_to_pointer(ctx);
                     ctx.request_frame();
                 }
             }
@@ -580,7 +620,7 @@ impl View<String> for TextArea {
                         ctx.clear_focus();
                     }
                     element.editor.set_selection_anchor(None);
-                    element.is_dragging_text = false;
+                    element.drag = None;
                     self.apply_custom_style(ctx, element.node);
                     ctx.request_frame();
                     handled = EventResult::Handled;
@@ -607,7 +647,9 @@ impl View<String> for TextArea {
         self.sync_render_nodes(ctx, element);
 
         let cursor_after = element.editor.cursor();
-        if (cursor_before != cursor_after || emitted_msg.is_some())
+        // While the pointer selects, it alone says where to scroll.
+        if element.drag.is_none()
+            && (cursor_before != cursor_after || emitted_msg.is_some())
             && let Some(computed) = element.node.get_computed(ctx)
             && computed.w > 0.0
         {
@@ -615,12 +657,7 @@ impl View<String> for TextArea {
             let inner_w = (computed.w - computed.padding.left - computed.padding.right).max(0.0);
             let inner_h = (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
-            let mut text_style_for_scroll = TextStyle::default();
-            if let Some(info) = element.node.get_text_userdata::<TextRenderInfo>(ctx) {
-                text_style_for_scroll = info.style.clone();
-            } else if let Some(style) = element.node.get_text_userdata::<TextStyle>(ctx) {
-                text_style_for_scroll = style.clone();
-            }
+            let text_style_for_scroll = element.text_style(ctx);
 
             let (cx, cy, ch) = crate::text::get_cursor_geometry(
                 &element.editor.display_text(),
@@ -675,5 +712,142 @@ impl View<String> for TextArea {
         self.sync_render_nodes(ctx, element);
 
         (handled, emitted_msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::{Edges, LineHeight, Size, Style};
+
+    const HEIGHT: f32 = 120.0;
+    const PAD: f32 = 10.0;
+
+    struct Area {
+        view: TextArea,
+        element: TextAreaInner,
+        text: String,
+        ctx: Context,
+    }
+
+    impl Area {
+        /// Forty lines, scrolled to the middle.
+        fn new(line_height: LineHeight) -> Area {
+            let text_style = TextStyle::new().line_height(line_height).wrap(true);
+            let view = text_area().style(
+                Style::new()
+                    .width(Size::px(300.0))
+                    .height(Size::px(HEIGHT))
+                    .padding(Edges::all(PAD))
+                    .set_text_style(text_style),
+            );
+            let text: String = (0..40).map(|i| format!("Line number {i}\n")).collect();
+            let mut ctx = Context::new();
+            let element = view.build(&mut ctx);
+            ctx.root_attach(element.node);
+            let mut area = Area {
+                view,
+                element,
+                text,
+                ctx,
+            };
+            area.send(Event::Tick { dt: 0.01 });
+            area.element
+                .node
+                .update_constraints(&mut area.ctx, |c| c.scroll.y = 300.0);
+            area.layout();
+            area
+        }
+
+        fn layout(&mut self) {
+            self.ctx.compute_layout(400.0, 400.0);
+        }
+
+        fn send(&mut self, event: Event) {
+            let (view, element) = (&self.view, &mut self.element);
+            view.handle_event(element, &self.text, event, &mut self.ctx);
+            self.layout();
+        }
+
+        fn press(&mut self, y: f32) {
+            self.send(Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed: true,
+                x: 60.0,
+                y,
+                hit_nodes: vec![self.element.node],
+            });
+        }
+
+        fn drag_to(&mut self, y: f32) {
+            self.send(Event::CursorMoved {
+                x: 60.0,
+                y,
+                delta_x: 0.0,
+                delta_y: 0.0,
+                hit_nodes: vec![self.element.node],
+            });
+        }
+
+        fn scroll(&self) -> f32 {
+            let constraints = self.element.node.get_constraints(&self.ctx);
+            constraints.unwrap().scroll.y
+        }
+    }
+
+    #[test]
+    fn a_drag_inside_does_not_scroll() {
+        for line_height in [LineHeight::Auto, LineHeight::Relative(1.8)] {
+            let mut area = Area::new(line_height);
+            area.press(60.0);
+            let start = area.scroll();
+            for y in [50.0, 40.0, 70.0, 45.0, PAD + 1.0, 80.0] {
+                area.drag_to(y);
+                assert_eq!(area.scroll(), start, "{line_height:?} at {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_past_an_edge_scrolls_steadily() {
+        for line_height in [LineHeight::Auto, LineHeight::Relative(1.8)] {
+            let mut area = Area::new(line_height);
+            area.press(60.0);
+            let start = area.scroll();
+            // The time it is held there counts, not how much it moves.
+            for y in [-20.0, -21.0, -20.0, -22.0] {
+                area.drag_to(y);
+            }
+            assert_eq!(area.scroll(), start);
+
+            let mut steps = Vec::new();
+            let mut last = start;
+            for _ in 0..10 {
+                area.send(Event::Tick { dt: 0.016 });
+                steps.push(last - area.scroll());
+                last = area.scroll();
+            }
+            assert!(steps[0] > 0.0, "{steps:?}");
+            assert!(
+                steps.iter().all(|s| (s - steps[0]).abs() < 0.01),
+                "{steps:?}"
+            );
+            let up = area.element.editor.cursor();
+
+            // As far as the text goes, both ways.
+            for _ in 0..400 {
+                area.send(Event::Tick { dt: 0.05 });
+            }
+            assert_eq!(area.scroll(), 0.0);
+            assert!(area.element.editor.cursor() < up);
+            area.drag_to(HEIGHT + 40.0);
+            for _ in 0..400 {
+                area.send(Event::Tick { dt: 0.05 });
+            }
+            let computed = area.element.node.get_computed(&area.ctx).unwrap();
+            let end = computed.content_h - computed.h;
+            assert!((area.scroll() - end).abs() < 1.5, "{} {end}", area.scroll());
+            assert_eq!(area.element.editor.cursor(), area.text.len());
+        }
     }
 }

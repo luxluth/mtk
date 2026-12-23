@@ -1275,3 +1275,103 @@ fn test_wheel_glides_along_the_axis_that_scrolls() {
     assert!((x - 187.5).abs() < 0.1, "{x}");
     assert_eq!(y, 0.0);
 }
+
+/// A window whose text area, in a page that scrolls, shows the middle of a
+/// long text.
+fn long_text_window() -> (Window<String, impl View<String, Message = String>>, Node) {
+    use crate::style::{Edges, LineHeight, Size, Style, TextStyle};
+    use crate::ui::style::ViewStyleExt;
+    use crate::ui::widgets::{column, scroll_view, spacer, text_area};
+
+    let text: String = (0..40).map(|i| format!("Line number {i}\n")).collect();
+    let mut window = Window::with(
+        text,
+        |state: &mut String, text: String| *state = text,
+        |_: &String| {
+            let area = text_area().style(
+                Style::new()
+                    .width(Size::px(300.0))
+                    .height(Size::px(120.0))
+                    .padding(Edges::all(10.0))
+                    .set_text_style(
+                        TextStyle::new()
+                            .line_height(LineHeight::Relative(1.5))
+                            .wrap(true),
+                    ),
+            );
+            let below = spacer().style(Style::new().height(Size::px(900.0)).flex_shrink(0.0));
+            scroll_view(column((area, below)))
+                .style(Style::new().width(Size::px(400.0)).height(Size::px(300.0)))
+        },
+    );
+    window.dispatch_and_rebuild(Event::Tick { dt: 0.01 });
+    draw(&mut window);
+    let hits = window.context.pick(50.0, 50.0).to_vec();
+    let is_area = |n: &&Node| {
+        let computed = n.get_computed(&window.context);
+        computed.is_some_and(|c| c.h == 120.0)
+    };
+    let area = *hits.iter().find(is_area).unwrap();
+    area.update_constraints(&mut window.context, |c| c.scroll.y = 300.0);
+    draw(&mut window);
+    (window, area)
+}
+
+fn draw<S: 'static, V: View<S> + 'static>(window: &mut Window<S, V>)
+where
+    V::Message: 'static + Send,
+{
+    window.context.compute_layout(400.0, 300.0);
+    window.context.build_render_list(crate::style::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 400.0,
+        h: 300.0,
+    });
+}
+
+/// Selecting text is all that a drag over it does: neither the text nor the
+/// page is dragged along with the pointer.
+#[test]
+fn a_drag_that_selects_drags_no_content() {
+    let (mut window, area) = long_text_window();
+    let scroll = |w: &Window<String, _>, n: Node| n.get_constraints(&w.context).unwrap().scroll.y;
+    let page = window.context.layout.root.map(Node).unwrap();
+    let hits = window.context.pick(50.0, 100.0).to_vec();
+    let mouse = |pressed, y, hit_nodes: &[Node]| Event::MouseInput {
+        button: winit::event::MouseButton::Left,
+        pressed,
+        x: 50.0,
+        y,
+        hit_nodes: hit_nodes.to_vec(),
+    };
+    window.dispatch_and_rebuild(mouse(true, 100.0, &hits));
+    let drag = |window: &mut Window<_, _>, y| {
+        window.dispatch_and_rebuild(Event::CursorMoved {
+            x: 50.0,
+            y,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            hit_nodes: hits.clone(),
+        });
+        draw(window);
+    };
+    for y in [90.0, 70.0, 40.0, 20.0, 60.0, 30.0] {
+        drag(&mut window, y);
+        assert_eq!(scroll(&window, area), 300.0, "at {y}");
+    }
+    // Past the top, moving or not, it only ever goes up.
+    let mut last = 300.0;
+    for y in [-20.0, -24.0, -20.0, -30.0, -22.0] {
+        drag(&mut window, y);
+        window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+        draw(&mut window);
+        let now = scroll(&window, area);
+        assert!(now < last, "{now} after {last}");
+        last = now;
+    }
+    window.dispatch_and_rebuild(mouse(false, -22.0, &hits));
+    window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+    assert_eq!(scroll(&window, area), last, "let go, it stays");
+    assert_eq!(scroll(&window, page), 0.0);
+}

@@ -358,6 +358,13 @@ impl ScrollState {
         }
     }
 
+    /// The press that was just taken is a view's to drag with.
+    pub(super) fn leave_content(&mut self) {
+        if let Some(drag) = self.content_drag.take() {
+            self.glides.remove(&drag.node);
+        }
+    }
+
     fn release(&mut self, ctx: &Context, out: &mut Scrolled) {
         if let Some(mut drag) = self.content_drag.take()
             && drag.moved

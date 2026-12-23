@@ -390,6 +390,7 @@ impl View<String> for InputText {
                     }
                     if is_hit {
                         element.is_dragging = true;
+                        ctx.drag_claimed = true;
                     }
                 } else {
                     element.is_dragging = false;

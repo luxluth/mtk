@@ -53,6 +53,9 @@ where
         // An `on_wheel` listener that took the wheel keeps it from the
         // scroll views (read now: later passes reset the claim).
         let wheel_claimed = self.context.wheel_claimed_by.is_some();
+        if self.context.drag_claimed {
+            self.scroll.leave_content();
+        }
         if dragged_content {
             pending_msgs.clear();
         }
@@ -251,6 +254,7 @@ where
     ctx.event_handled_node = None;
     ctx.press_claimed_by = None;
     ctx.wheel_claimed_by = None;
+    ctx.drag_claimed = false;
     ctx.clear_extra_messages();
     let (result, msg) = view.handle_event(element, state, event, ctx);
     let mut msgs: Vec<V::Message> = msg.into_iter().collect();
