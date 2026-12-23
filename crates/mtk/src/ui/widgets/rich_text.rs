@@ -6,6 +6,7 @@ use crate::text::{TextRenderInfo, TextSpan};
 use crate::ui::event::EventResult;
 use crate::ui::{Event, View};
 use crate::{Context, Node};
+use winit::event::MouseButton;
 
 /// Geometric bounding box information for an interactive text span.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -446,6 +447,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                 (EventResult::Ignored, None)
             }
             Event::MouseInput {
+                button: MouseButton::Left,
                 pressed: false,
                 hit_nodes,
                 ..

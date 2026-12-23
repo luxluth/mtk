@@ -217,3 +217,33 @@ fn test_rich_text_hover_style_lifecycle() {
     assert!(!info_restored.spans[0].style.underline);
     assert_eq!(info_restored.spans[0].style.color, Some(clr!(blue)));
 }
+
+#[test]
+fn only_the_left_button_clicks_a_span() {
+    use winit::event::MouseButton;
+    let mut ctx = Context::new();
+    let widget = rich_text("open me")
+        .spans(vec![TextSpan::new(0..4).id("open")])
+        .on_span_click(|id, _| Some(id));
+    let mut element = View::<()>::build(&widget, &mut ctx);
+    element.hovered_span = Some("open");
+    element.hovered_span_geom = Some(SpanGeometry::default());
+
+    let mut let_go = |button| {
+        let event = Event::MouseInput {
+            button,
+            pressed: false,
+            hit_nodes: vec![element.node],
+            x: 0.,
+            y: 0.,
+        };
+        widget.handle_event(&mut element, &(), event, &mut ctx)
+    };
+    // Left to the view around it, for its menu.
+    assert_eq!(let_go(MouseButton::Right), (EventResult::Ignored, None));
+    assert_eq!(let_go(MouseButton::Middle), (EventResult::Ignored, None));
+    assert_eq!(
+        let_go(MouseButton::Left),
+        (EventResult::Handled, Some("open"))
+    );
+}
