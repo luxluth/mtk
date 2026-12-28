@@ -1,6 +1,8 @@
 use mtk::style::{AlignItems, Edges, JustifyContent, Size, Style, TextStyle};
 use mtk::text_property::FontWeight;
-use mtk::ui::widgets::{action_buttons, button, column, csd_frame, row, spacer, text};
+use mtk::ui::widgets::{
+    ActionButtonsStyle, action_buttons, button, column, csd_frame, row, spacer, text,
+};
 use mtk::ui::{OsDraggableExt, View, ViewStyleExt};
 use mtk::windowing::{Window, WindowAttributes};
 use mtk::{Command, clr, rgb, rgba};
@@ -36,6 +38,14 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
     let text_primary = rgb!(24, 24, 24);
     let text_secondary = rgb!(148, 163, 184);
 
+    // Windows caption buttons touch the edge of the window; the circles keep
+    // some space around them.
+    let (button_style, right_padding) = if cfg!(windows) {
+        (ActionButtonsStyle::Windows, 0.0)
+    } else {
+        (ActionButtonsStyle::Circles, 14.0)
+    };
+
     // 1. Top custom header with draggable region and ActionButtons placed on the right
     let header = row((
         // Leading logo and title
@@ -59,13 +69,15 @@ fn app(state: &DemoState) -> impl View<DemoState, Message = DemoMsg> + use<> {
         .style(Style::new().align_items(AlignItems::Center)),
         // Flexible center spacer (also draggable to move window)
         spacer(),
-        action_buttons().dominant_color(clr!(black)),
+        action_buttons()
+            .button_style(button_style)
+            .dominant_color(clr!(black)),
     ))
     .style(
         Style::new()
             .width(Size::percent(1.0))
             .height(Size::px(44.0))
-            .padding(Edges::symmetric(14.0, 0.0))
+            .padding(Edges::all(0.0).left(14.0).right(right_padding))
             .align_items(AlignItems::Center)
             .justify_content(JustifyContent::SpaceBetween)
             .border_bottom(1.0, rgba!(255, 255, 255, 15)),
