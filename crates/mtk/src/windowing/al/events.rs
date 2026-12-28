@@ -381,6 +381,13 @@ where
                     window.request_redraw();
                 }
             }
+            // Windows forgets the part of a window that goes off screen, and
+            // it comes back empty: show the frame again, even if unchanged.
+            #[cfg(target_os = "windows")]
+            WindowEvent::Moved(_) => {
+                self.force_redraw = true;
+                window.request_redraw();
+            }
             WindowEvent::ThemeChanged(theme) => {
                 self.force_redraw = true;
                 self.context.theme = Some(theme);
