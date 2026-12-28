@@ -1375,3 +1375,112 @@ fn a_drag_that_selects_drags_no_content() {
     assert_eq!(scroll(&window, area), last, "let go, it stays");
     assert_eq!(scroll(&window, page), 0.0);
 }
+
+/// A window filled by a view that is red while hovered, says when the pointer
+/// comes and goes, and holds the pointer while dragged.
+fn hover_window() -> Window<Vec<&'static str>, impl View<Vec<&'static str>, Message = &'static str>>
+{
+    use crate::style::{Size, Style};
+    use crate::ui::event::EventKind;
+    use crate::ui::{ViewEventExt, ViewStyleExt};
+
+    let mut window = Window::with(
+        Vec::new(),
+        |state: &mut Vec<&'static str>, msg| state.push(msg),
+        |_: &Vec<&'static str>| {
+            text("")
+                .style(
+                    Style::new()
+                        .width(Size::px(100.0))
+                        .height(Size::px(100.0))
+                        .bg_color(crate::clr!(white))
+                        .on_hover(|s| s.bg_color(crate::clr!(red))),
+                )
+                .on_drag(|_, _| None)
+                .on_event(EventKind::HoverIn, |_| Some("in"))
+                .on_event(EventKind::HoverOut, |_| Some("out"))
+        },
+    );
+    window.context.compute_layout(100.0, 100.0);
+    window
+}
+
+fn is_red<S: 'static, V: View<S> + 'static>(window: &Window<S, V>) -> bool
+where
+    V::Message: 'static + Send,
+{
+    let node = window.view.get_node(&window.element);
+    let effects = node.get_effects(&window.context).unwrap();
+    effects.background == crate::clr!(red).into()
+}
+
+fn left_button(pressed: bool, hit_nodes: Vec<Node>) -> Event {
+    Event::MouseInput {
+        button: winit::event::MouseButton::Left,
+        pressed,
+        x: 50.0,
+        y: 50.0,
+        hit_nodes,
+    }
+}
+
+fn pointer_at(hit_nodes: Vec<Node>) -> Event {
+    Event::CursorMoved {
+        x: 50.0,
+        y: 50.0,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        hit_nodes,
+    }
+}
+
+/// Nothing stays hovered once the pointer left the window.
+#[test]
+fn leaving_the_window_ends_the_hover() {
+    let mut window = hover_window();
+    let node = window.view.get_node(&window.element);
+
+    window.dispatch_and_rebuild(pointer_at(vec![node]));
+    assert!(is_red(&window));
+    window.pointer_left();
+    assert!(!is_red(&window));
+    assert_eq!(window.state, ["in", "out"]);
+
+    // Leaving twice says it once.
+    window.pointer_left();
+    assert_eq!(window.state, ["in", "out"]);
+}
+
+/// A view dragged out of the window keeps its hover until the button is let go.
+#[test]
+fn a_drag_out_of_the_window_ends_the_hover_on_release() {
+    let mut window = hover_window();
+    let node = window.view.get_node(&window.element);
+
+    window.dispatch_and_rebuild(pointer_at(vec![node]));
+    window.dispatch_and_rebuild(left_button(true, vec![node]));
+    assert!(window.context.has_pointer_capture());
+
+    window.pointer_left();
+    assert!(is_red(&window));
+    assert_eq!(window.state, ["in"]);
+
+    window.dispatch_and_rebuild(left_button(false, vec![node]));
+    window.end_hover_outside();
+    assert!(!is_red(&window));
+    assert_eq!(window.state, ["in", "out"]);
+}
+
+/// Letting go of a drag inside the window leaves the hover alone.
+#[test]
+fn a_release_inside_the_window_keeps_the_hover() {
+    let mut window = hover_window();
+    let node = window.view.get_node(&window.element);
+
+    window.dispatch_and_rebuild(pointer_at(vec![node]));
+    window.dispatch_and_rebuild(left_button(true, vec![node]));
+    window.dispatch_and_rebuild(left_button(false, vec![node]));
+    window.end_hover_outside();
+    assert!(is_red(&window));
+    assert_eq!(window.state, ["in"]);
+}

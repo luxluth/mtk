@@ -1137,3 +1137,87 @@ fn test_mouse_button_chording() {
     );
     assert_eq!(msg, Some((winit::event::MouseButton::Right, false)));
 }
+
+/// Moves the pointer over `hit_nodes`, and returns every message this sends.
+fn hover_messages<V: View<(), Message = &'static str>>(
+    view: &V,
+    element: &mut V::Element,
+    ctx: &mut Context,
+    hit_nodes: Vec<Node>,
+) -> Vec<&'static str> {
+    ctx.event_handled_node = None;
+    let event = Event::CursorMoved {
+        x: 0.0,
+        y: 0.0,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        hit_nodes,
+    };
+    let (_, msg) = view.handle_event(element, &(), event, ctx);
+    let mut msgs: Vec<_> = msg.into_iter().collect();
+    msgs.extend(ctx.drain_extra_messages::<&'static str>());
+    msgs
+}
+
+/// `HoverIn` and `HoverOut` on one view both fire, in whichever order they are
+/// attached, even when the pointer stays for a single move.
+#[test]
+fn test_chained_hover_in_and_out() {
+    fn check<V: View<(), Message = &'static str>>(view: V) {
+        let mut ctx = Context::new();
+        let mut el = view.build(&mut ctx);
+        let node = view.get_node(&el);
+        for _ in 0..2 {
+            assert_eq!(hover_messages(&view, &mut el, &mut ctx, vec![node]), ["in"]);
+            assert!(hover_messages(&view, &mut el, &mut ctx, vec![node]).is_empty());
+            assert_eq!(hover_messages(&view, &mut el, &mut ctx, vec![]), ["out"]);
+            // A single move inside.
+            assert_eq!(hover_messages(&view, &mut el, &mut ctx, vec![node]), ["in"]);
+            assert_eq!(hover_messages(&view, &mut el, &mut ctx, vec![]), ["out"]);
+        }
+    }
+
+    let label = || text::<_, &'static str>("Hover");
+    check(
+        label()
+            .on_event(EventKind::HoverIn, |_| Some("in"))
+            .on_event(EventKind::HoverOut, |_| Some("out")),
+    );
+    check(
+        label()
+            .on_event(EventKind::HoverOut, |_| Some("out"))
+            .on_event(EventKind::HoverIn, |_| Some("in")),
+    );
+}
+
+/// One move may cross the edges of nested views: each is told.
+#[test]
+fn test_nested_hover_crossed_in_one_move() {
+    let mut ctx = Context::new();
+    let child = text::<_, &'static str>("Child")
+        .on_event(EventKind::HoverIn, |_| Some("child in"))
+        .on_event(EventKind::HoverOut, |_| Some("child out"));
+    let view = row((child,))
+        .on_event(EventKind::HoverIn, |_| Some("parent in"))
+        .on_event(EventKind::HoverOut, |_| Some("parent out"));
+    let mut el = View::<()>::build(&view, &mut ctx);
+    let parent = View::<()>::get_node(&view, &el);
+    let child = parent.children(&ctx)[0];
+
+    assert_eq!(
+        hover_messages(&view, &mut el, &mut ctx, vec![child, parent]),
+        ["child in", "parent in"]
+    );
+    assert_eq!(
+        hover_messages(&view, &mut el, &mut ctx, vec![parent]),
+        ["child out"]
+    );
+    assert_eq!(
+        hover_messages(&view, &mut el, &mut ctx, vec![child, parent]),
+        ["child in"]
+    );
+    assert_eq!(
+        hover_messages(&view, &mut el, &mut ctx, vec![]),
+        ["child out", "parent out"]
+    );
+}

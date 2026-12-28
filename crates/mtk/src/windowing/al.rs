@@ -87,6 +87,9 @@ where
     /// The nodes under the pointer (topmost first), empty while it is
     /// outside the window: what the pointer's shape is resolved against.
     pointer_hits: Vec<Node>,
+    /// Whether the pointer left the window. It still moves out there while a
+    /// button holds it.
+    pointer_outside: bool,
 
     #[cfg(feature = "accessibility")]
     a11y_adapter: Option<crate::accessibility::adapter::A11yAdapter>,
@@ -180,6 +183,7 @@ where
             debug_rx_cmd: None,
             hovered_node: None,
             pointer_hits: Vec::new(),
+            pointer_outside: false,
 
             #[cfg(feature = "accessibility")]
             a11y_adapter: None,

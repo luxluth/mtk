@@ -72,7 +72,8 @@ pub enum Event {
     ThemeChanged(::winit::window::Theme),
     /// Dispatched when the window's tiling state changes.
     WindowTiled(::winit::window::TiledEdges),
-    /// Dispatched when the mouse cursor moves across the viewport.
+    /// Dispatched when the mouse cursor moves across the viewport, and with no
+    /// `hit_nodes` when it leaves the window.
     CursorMoved {
         /// Absolute horizontal pixel position.
         x: f32,

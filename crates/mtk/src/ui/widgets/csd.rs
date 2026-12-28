@@ -898,14 +898,26 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
         let is_max_or_fullscreen = ctx.is_window_maximized() || ctx.is_window_fullscreen();
         if !is_max_or_fullscreen && !element.tiled_edges.is_all() && self.resizable {
             match event {
-                Event::CursorMoved { x, y, .. } => {
-                    let resize_dir = self.detect_resize_direction(
-                        ctx,
-                        element.frame_node,
-                        element.tiled_edges,
-                        x,
-                        y,
-                    );
+                Event::CursorMoved {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                    ref hit_nodes,
+                } => {
+                    // With nothing under it, the pointer is outside the window.
+                    let resize_dir = if hit_nodes.is_empty() {
+                        None
+                    } else {
+                        self.detect_resize_direction(
+                            ctx,
+                            element.frame_node,
+                            element.tiled_edges,
+                            x,
+                            y,
+                        )
+                    };
+                    let enters_edge = resize_dir.is_some() && element.hovered_resize.is_none();
 
                     if element.hovered_resize != resize_dir {
                         element.hovered_resize = resize_dir;
@@ -914,6 +926,20 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
                         ctx.set_cursor_icon(resize_dir.map(Into::into));
                     }
 
+                    if enters_edge {
+                        // The edge is over the content: the pointer leaves it.
+                        let left = Event::CursorMoved {
+                            x,
+                            y,
+                            delta_x,
+                            delta_y,
+                            hit_nodes: Vec::new(),
+                        };
+                        let (_, msg) =
+                            self.inner
+                                .handle_event(&mut element.inner_element, state, left, ctx);
+                        return (EventResult::Handled, msg);
+                    }
                     if resize_dir.is_some() {
                         return (EventResult::Handled, None);
                     }

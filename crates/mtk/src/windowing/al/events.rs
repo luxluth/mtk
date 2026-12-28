@@ -59,6 +59,31 @@ where
         nodes
     }
 
+    /// The pointer left the window: nothing is under it anymore.
+    pub(super) fn pointer_left(&mut self) {
+        self.pointer_outside = true;
+        self.hovered_node = None;
+        self.pointer_hits.clear();
+        self.tell_debugger(DebugEvent::HoveredNode(None));
+        self.end_hover_outside();
+    }
+
+    /// Tells the views that the pointer is over none of them, if it is outside
+    /// the window. A view that captured it keeps its hover until it lets go.
+    pub(super) fn end_hover_outside(&mut self) {
+        if !self.pointer_outside || self.context.has_pointer_capture() {
+            return;
+        }
+        self.pointer_hits.clear();
+        self.dispatch_and_rebuild(Event::CursorMoved {
+            x: self.cursor_pos.0,
+            y: self.cursor_pos.1,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            hit_nodes: Vec::new(),
+        });
+    }
+
     /// Sends a pen's input. `pressed` is its button's new state, or `None`
     /// for a move, during which the pen is pressed if it feels a pressure.
     fn dispatch_stylus(
@@ -498,13 +523,15 @@ where
                         hit_nodes,
                     };
                     self.dispatch_and_rebuild(mtk_event);
+                    if !pressed {
+                        self.end_hover_outside();
+                    }
                 }
             }
-            WindowEvent::PointerLeft { .. } => {
-                self.hovered_node = None;
-                self.pointer_hits.clear();
-                self.tell_debugger(DebugEvent::HoveredNode(None));
+            WindowEvent::PointerEntered { primary: true, .. } => {
+                self.pointer_outside = false;
             }
+            WindowEvent::PointerLeft { primary: true, .. } => self.pointer_left(),
             WindowEvent::MouseWheel {
                 delta,
                 phase,

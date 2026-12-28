@@ -208,7 +208,10 @@ where
                 | Event::FocusLost { .. }
         );
         let is_taken = inner.0 == EventResult::Handled && !ends_something;
-        if is_taken || answered_inside(&inner.1, node, ctx) {
+        // A move is never over: the pointer enters or leaves every view whose
+        // edge it crosses, and no later move may come to tell them.
+        let is_move = matches!(event, Event::CursorMoved { .. });
+        if !is_move && (is_taken || answered_inside(&inner.1, node, ctx)) {
             element.held.note_release(&event);
             return inner;
         }

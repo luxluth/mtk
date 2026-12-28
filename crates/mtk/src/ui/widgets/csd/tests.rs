@@ -429,3 +429,56 @@ fn test_csd_frame_tiled_and_maximized_rebuild() {
 
     View::<()>::teardown(&frame, &mut ctx, &mut element);
 }
+
+/// The resize edge covers the content under it: going onto it ends the hover
+/// there, and leaving the window from it forgets the edge.
+#[test]
+fn test_csd_frame_resize_edge_ends_hover() {
+    let mut ctx = Context::new();
+    let frame = csd_frame(
+        text::<&str, ()>("Content").style(
+            Style::new()
+                .width(Size::percent(1.0))
+                .height(Size::percent(1.0))
+                .on_hover(|s| s.bg_color(clr!(red))),
+        ),
+    );
+    let mut element = View::<()>::build(&frame, &mut ctx);
+    let root = View::<()>::get_node(&frame, &element);
+    ctx.root_attach(root);
+    ctx.compute_layout(200.0, 100.0);
+    // Hit-testing goes by what was drawn.
+    ctx.build_render_list(crate::style::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 100.0,
+    });
+
+    let mut move_to = |element: &mut _, x: f32, y: f32, inside: bool| {
+        let hit_nodes = if inside { ctx.pick(x, y) } else { Vec::new() };
+        assert_eq!(hit_nodes.is_empty(), !inside);
+        let event = Event::CursorMoved {
+            x,
+            y,
+            delta_x: 0.0,
+            delta_y: 0.0,
+            hit_nodes,
+        };
+        let _ = View::<()>::handle_event(&frame, element, &(), event, &mut ctx);
+    };
+
+    move_to(&mut element, 150.0, 50.0, true);
+    assert!(element.inner_element.1.is_hovered);
+
+    move_to(&mut element, 197.0, 50.0, true);
+    assert_eq!(element.hovered_resize, Some(ResizeDirection::East));
+    assert!(!element.inner_element.1.is_hovered);
+
+    move_to(&mut element, 197.0, 50.0, false);
+    assert_eq!(element.hovered_resize, None);
+
+    move_to(&mut element, 150.0, 50.0, true);
+    assert!(element.inner_element.1.is_hovered);
+    View::<()>::teardown(&frame, &mut ctx, &mut element);
+}
