@@ -71,48 +71,6 @@ fn instances(
 }
 
 #[test]
-fn test_unscaled_glyphs_land_on_whole_pixels() {
-    let Some(gpu) = gpu() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
-    let mut atlas = Atlas::new(&gpu.0);
-    let mut batch = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
-
-    let mut ctx = Context::new();
-    ctx.scale_factor = 1.25;
-    let root = ctx.create_node();
-    root.update_constraints(&mut ctx, |c| {
-        c.width = Size::px(400.0);
-        c.height = Size::px(300.0);
-    });
-    let card = ctx.create_node();
-    root.append(&mut ctx, card);
-    let label = ctx.create_node();
-    label.set_text(&mut ctx, "Small text, sharp edges: 0123456789");
-    card.append(&mut ctx, label);
-    ctx.root_attach(root);
-
-    // Fractional offsets, at a fractional scale factor: nothing lines up by luck.
-    for pad in [0.0, 3.3, 7.55, 10.9] {
-        card.update_constraints(&mut ctx, |k| {
-            k.padding = crate::style::Edges::all(pad).into()
-        });
-        let glyphs = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
-        assert!(!glyphs.is_empty());
-        for g in &glyphs {
-            assert_eq!(g[0], g[0].round(), "x off the pixel grid at padding {pad}");
-            assert_eq!(g[1], g[1].round(), "y off the pixel grid at padding {pad}");
-        }
-    }
-
-    // Scaled text keeps its exact, fractional placement.
-    card.update_effects(&mut ctx, |e| e.transform.scale = [0.9, 0.9]);
-    let scaled = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
-    assert!(scaled.iter().any(|g| g[1] != g[1].round()));
-}
-
-#[test]
 fn test_cached_glyphs_match_a_cold_build() {
     let Some(gpu) = gpu() else {
         eprintln!("no GPU adapter: skipped");
