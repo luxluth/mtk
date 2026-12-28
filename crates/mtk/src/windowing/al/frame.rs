@@ -25,6 +25,15 @@ where
         let frame_start = Instant::now();
         self.run_debugger_commands(window);
 
+        // Windows does not say when it snaps a window: look at each frame.
+        #[cfg(target_os = "windows")]
+        if self.context.window_tiled_override.is_none() {
+            let edges = super::snap::snapped_edges(window);
+            if edges != self.context.window_tiled_edges {
+                self.set_tiled_edges(edges);
+            }
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_time).as_secs_f32();
         self.last_frame_time = now;

@@ -1484,3 +1484,32 @@ fn a_release_inside_the_window_keeps_the_hover() {
     assert!(is_red(&window));
     assert_eq!(window.state, ["in"]);
 }
+
+/// The frame of a window follows its tiling, without waiting for a resize.
+#[test]
+fn a_tiled_window_gets_square_corners() {
+    use crate::TiledEdges;
+    use crate::ui::widgets::csd_frame;
+
+    let mut window = Window::with((), |_: &mut (), _: ()| {}, |_: &()| csd_frame(text("App")));
+    fn radii<V: View<(), Message = ()> + 'static>(w: &Window<(), V>) -> String {
+        let frame = w.view.get_node(&w.element).children(&w.context)[0];
+        format!("{:?}", frame.get_effects(&w.context).unwrap().border.radius)
+    }
+
+    let floating = radii(&window);
+
+    window.set_tiled_edges(TiledEdges::LEFT | TiledEdges::TOP | TiledEdges::BOTTOM);
+    let half = radii(&window);
+    assert_ne!(half, floating);
+    assert!(window.context.is_window_tiled());
+
+    // A quarter keeps the corner that meets neither edge, but on Windows.
+    window.set_tiled_edges(TiledEdges::LEFT | TiledEdges::TOP);
+    assert_eq!(radii(&window) == half, cfg!(windows));
+    assert_ne!(radii(&window), floating);
+
+    window.set_tiled_edges(TiledEdges::empty());
+    assert_eq!(radii(&window), floating);
+    assert!(!window.context.is_window_tiled());
+}

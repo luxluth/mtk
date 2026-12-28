@@ -687,6 +687,9 @@ impl<V> CsdFrame<V> {
         let (radius, border_edges, shadow) = if is_max_or_fullscreen || tiled.is_all() {
             (Radius::all(0.0), Edges::all(0.0), BoxShadow::default())
         } else if !tiled.is_empty() {
+            // Windows squares every corner of a snapped window, even those
+            // that meet no edge of the screen.
+            let base_radius = if cfg!(windows) { 0.0 } else { base_radius };
             let r: Radius = Corners {
                 tl: if tiled.contains(TiledEdges::TOP) || tiled.contains(TiledEdges::LEFT) {
                     0.0

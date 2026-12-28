@@ -1,0 +1,141 @@
+//! Tells which edges of a window Windows has snapped to the screen.
+
+use crate::TiledEdges;
+
+/// A box on the screen, in physical pixels.
+#[derive(Clone, Copy)]
+struct Bounds {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// The edges of `window` that reach those of the `screen` it is snapped to.
+/// Rounding may leave them a pixel short.
+fn edges_at(window: Bounds, screen: Bounds) -> TiledEdges {
+    let mut edges = TiledEdges::empty();
+    edges.set(TiledEdges::LEFT, window.left <= screen.left + 1);
+    edges.set(TiledEdges::TOP, window.top <= screen.top + 1);
+    edges.set(TiledEdges::RIGHT, window.right >= screen.right - 1);
+    edges.set(TiledEdges::BOTTOM, window.bottom >= screen.bottom - 1);
+    edges
+}
+
+/// The edges on which `window` is snapped to the screen, less its taskbar.
+#[cfg(target_os = "windows")]
+pub(super) fn snapped_edges(window: &dyn winit::window::Window) -> TiledEdges {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+        },
+        UI::WindowsAndMessaging::GetWindowRect,
+    };
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
+        return TiledEdges::empty();
+    };
+    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    if !is_arranged(hwnd) {
+        return TiledEdges::empty();
+    }
+
+    let empty = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut rect = empty;
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: empty,
+        rcWork: empty,
+        dwFlags: 0,
+    };
+    // SAFETY: the handle is that of a live window, and both outputs are valid
+    // for writes, with `cbSize` set.
+    let known = unsafe {
+        GetWindowRect(hwnd, &mut rect) != 0
+            && GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+    };
+    if !known {
+        return TiledEdges::empty();
+    }
+    let bounds = |r: RECT| Bounds {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    };
+    edges_at(bounds(rect), bounds(info.rcWork))
+}
+
+/// Whether Windows arranged the window: snapped it, to a side or a corner.
+#[cfg(target_os = "windows")]
+fn is_arranged(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::{
+        Win32::{
+            Foundation::HWND,
+            System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        },
+        core::BOOL,
+        s, w,
+    };
+
+    type IsWindowArranged = unsafe extern "system" fn(HWND) -> BOOL;
+    // Windows 10 has it since version 1903: linking to it would keep the
+    // program from starting on an older one.
+    static FUNCTION: OnceLock<Option<IsWindowArranged>> = OnceLock::new();
+    let function = FUNCTION.get_or_init(|| {
+        // SAFETY: `user32.dll` stays loaded, and this is the signature that
+        // its documentation gives for the function.
+        unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll"));
+            GetProcAddress(user32, s!("IsWindowArranged"))
+                .map(|f| std::mem::transmute::<_, IsWindowArranged>(f))
+        }
+    });
+    // SAFETY: the handle is that of a live window.
+    function.is_some_and(|f| unsafe { f(hwnd) } != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edges(left: i32, top: i32, right: i32, bottom: i32) -> TiledEdges {
+        // A second screen on the left, with a taskbar at the bottom.
+        let screen = Bounds {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+        };
+        edges_at(
+            Bounds {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            screen,
+        )
+    }
+
+    #[test]
+    fn a_snapped_window_is_tiled_where_it_meets_the_screen() {
+        use TiledEdges as E;
+        // Halves, a quarter, the middle of three columns.
+        assert_eq!(edges(-1920, 0, -960, 1040), E::LEFT | E::TOP | E::BOTTOM);
+        assert_eq!(edges(-960, 0, 0, 1040), E::RIGHT | E::TOP | E::BOTTOM);
+        assert_eq!(edges(-1920, 0, -960, 520), E::LEFT | E::TOP);
+        assert_eq!(edges(-1280, 0, -640, 1040), E::TOP | E::BOTTOM);
+        // A pixel short, and a few past.
+        assert_eq!(edges(-1919, 1, -960, 1039), E::LEFT | E::TOP | E::BOTTOM);
+        assert_eq!(edges(-1927, 0, -953, 1047), E::LEFT | E::TOP | E::BOTTOM);
+    }
+}

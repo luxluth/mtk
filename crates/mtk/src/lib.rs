@@ -1064,7 +1064,7 @@ impl Context {
                 TiledEdges::empty()
             }
         } else if let Some(window) = self.window.as_ref() {
-            window.tiled_edges().unwrap_or(TiledEdges::empty())
+            window.tiled_edges().unwrap_or(self.window_tiled_edges)
         } else {
             self.window_tiled_edges
         }
@@ -1075,14 +1075,9 @@ impl Context {
         if let Some(tiled) = self.window_tiled_override {
             return tiled;
         }
-        if let Some(window) = self.window.as_ref() {
-            if window.tiled_edges().is_some_and(|e| !e.is_empty()) {
-                return true;
-            }
-        } else if !self.window_tiled_edges.is_empty() {
-            return true;
-        }
-        self.is_window_maximized() || self.is_window_fullscreen()
+        !self.window_tiled_edges().is_empty()
+            || self.is_window_maximized()
+            || self.is_window_fullscreen()
     }
 
     /// Explicitly overrides the tiled state of the window.

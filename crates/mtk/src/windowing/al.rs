@@ -3,6 +3,8 @@ mod dispatch;
 mod events;
 mod frame;
 mod scroll;
+#[cfg(any(target_os = "windows", test))]
+mod snap;
 
 pub use attributes::{WindowAttributes, WindowDimension};
 

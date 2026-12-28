@@ -2,7 +2,7 @@
 
 use super::{Window, WindowDimension};
 use crate::{
-    Node,
+    Node, TiledEdges,
     debugger::DebugEvent,
     ui::{Event, View},
     windowing::renderer::Renderer,
@@ -32,6 +32,15 @@ where
         self.view
             .get_node(&self.element)
             .set_dirty(&mut self.context);
+    }
+
+    /// The window is now tiled on these `edges`.
+    pub(super) fn set_tiled_edges(&mut self, edges: TiledEdges) {
+        self.force_redraw = true;
+        self.context.window_tiled_edges = edges;
+        self.rebuild_from_root();
+        self.mark_root_dirty();
+        self.dispatch_and_rebuild(Event::WindowTiled(edges));
     }
 
     /// Closes the window.
@@ -397,11 +406,7 @@ where
                 window.request_redraw();
             }
             WindowEvent::Tiled(edges) => {
-                self.force_redraw = true;
-                self.context.window_tiled_edges = edges;
-                self.mark_root_dirty();
-                let mtk_event = Event::WindowTiled(edges);
-                self.dispatch_and_rebuild(mtk_event);
+                self.set_tiled_edges(edges);
                 window.request_redraw();
             }
             WindowEvent::SurfaceResized(size) => {
