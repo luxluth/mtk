@@ -29,6 +29,14 @@ pub const UPSIZE_ICON_SVG: &str = include_str!("internal_icons/upsizeIcon.svg");
 /// Raw SVG markup for the window restore / downsize icon.
 pub const DOWNSIZE_ICON_SVG: &str = include_str!("internal_icons/downsizeIcon.svg");
 
+const WINDOWS_CLOSE_ICON_SVG: &str = include_str!("internal_icons/windowsCloseIcon.svg");
+const WINDOWS_MINIMIZE_ICON_SVG: &str = include_str!("internal_icons/windowsMinimizeIcon.svg");
+const WINDOWS_MAXIMIZE_ICON_SVG: &str = include_str!("internal_icons/windowsMaximizeIcon.svg");
+const WINDOWS_RESTORE_ICON_SVG: &str = include_str!("internal_icons/windowsRestoreIcon.svg");
+
+/// Width of a Windows caption button.
+const WINDOWS_BUTTON_WIDTH: f32 = 46.0;
+
 /// An action button that can be displayed in an [`ActionButtons`] group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionButton {
@@ -40,17 +48,30 @@ pub enum ActionButton {
     Close,
 }
 
+/// The look of an [`ActionButtons`] group.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ActionButtonsStyle {
+    /// Circular frosted-glass buttons.
+    #[default]
+    Circles,
+    /// Windows caption buttons: square, 46px wide, as tall as the header and
+    /// touching each other, with a close button that turns red on hover.
+    Windows,
+}
+
 type ButtonView<Msg> = StyledView<Container<(StyledView<Svg<Msg>>,)>>;
 type ButtonElement = ((Node, ((SvgElement, StyledViewState),)), StyledViewState);
 
 /// A sleek, composable window action buttons widget matching modern desktop aesthetics.
 ///
 /// Consists of up to three circular frosted-glass buttons ([`ActionButton::Hide`],
-/// [`ActionButton::Expand`], and [`ActionButton::Close`]).
+/// [`ActionButton::Expand`], and [`ActionButton::Close`]), or of Windows caption
+/// buttons with [`ActionButtonsStyle::Windows`].
 ///
 /// Each button leverages [`StyledView`] for hardware-accelerated animated transitions on hover and active click.
 pub struct ActionButtons<Msg> {
     pub(crate) buttons: Vec<ActionButton>,
+    pub(crate) button_style: ActionButtonsStyle,
     pub(crate) circle_size: f32,
     pub(crate) icon_size: f32,
     pub(crate) stroke_width: f32,
@@ -71,6 +92,7 @@ impl<Msg> ActionButtons<Msg> {
                 ActionButton::Expand,
                 ActionButton::Close,
             ],
+            button_style: ActionButtonsStyle::default(),
             circle_size: 20.0,
             icon_size: 10.0,
             stroke_width: 1.0,
@@ -145,7 +167,34 @@ impl<Msg: Clone> ActionButtons<Msg> {
         self
     }
 
+    /// Sets the look of the buttons (defaults to [`ActionButtonsStyle::Circles`]).
+    ///
+    /// The Windows buttons fill the height of their parent: give the header a
+    /// height, and no right padding for them to touch the edge of the window.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use mtk::*;
+    /// # use mtk::ui::*;
+    /// # use mtk::ui::widgets::*;
+    /// # fn _doc() -> impl View<(), Message = ()> {
+    /// row((
+    ///     text("My app"),
+    ///     spacer(),
+    ///     action_buttons()
+    ///         .button_style(ActionButtonsStyle::Windows)
+    ///         .dominant_color(clr!(black)),
+    /// ))
+    /// .style(Style::new().width(Size::Fill).height(Size::px(32.0)))
+    /// # }
+    /// ```
+    pub fn button_style(mut self, style: ActionButtonsStyle) -> Self {
+        self.button_style = style;
+        self
+    }
+
     /// Sets the diameter of each circular button (defaults to 20px).
+    /// Windows buttons ignore it.
     pub fn circle_size(mut self, size: f32) -> Self {
         self.circle_size = size;
         self
@@ -164,6 +213,7 @@ impl<Msg: Clone> ActionButtons<Msg> {
     }
 
     /// Sets the horizontal spacing between circular buttons (defaults to 6px).
+    /// Windows buttons ignore it.
     pub fn gap(mut self, gap: f32) -> Self {
         self.gap = gap;
         self
@@ -195,15 +245,76 @@ impl<Msg: Clone> ActionButtons<Msg> {
     }
 
     fn apply_container_style(&self, ctx: &mut Context, node: Node) {
+        let (gap, height) = match self.button_style {
+            ActionButtonsStyle::Circles => (self.gap, Size::px(self.circle_size)),
+            ActionButtonsStyle::Windows => (0.0, Size::percent(1.0)),
+        };
         Style::new()
             .flex_direction(FlexDirection::Row)
             .align_items(AlignItems::Center)
-            .gap(self.gap)
-            .height(Size::px(self.circle_size))
+            .gap(gap)
+            .height(height)
             .apply_to_node(ctx, node);
     }
 
-    fn create_button_view(&self, kind: ActionButton, is_maximized: bool) -> ButtonView<Msg> {
+    fn create_button_view(
+        &self,
+        kind: ActionButton,
+        is_maximized: bool,
+        is_hovered: bool,
+    ) -> ButtonView<Msg> {
+        match self.button_style {
+            ActionButtonsStyle::Circles => self.create_circle_view(kind, is_maximized),
+            ActionButtonsStyle::Windows => self.create_windows_view(kind, is_maximized, is_hovered),
+        }
+    }
+
+    fn create_windows_view(
+        &self,
+        kind: ActionButton,
+        is_maximized: bool,
+        is_hovered: bool,
+    ) -> ButtonView<Msg> {
+        let svg_markup = match kind {
+            ActionButton::Hide => WINDOWS_MINIMIZE_ICON_SVG,
+            ActionButton::Expand if is_maximized => WINDOWS_RESTORE_ICON_SVG,
+            ActionButton::Expand => WINDOWS_MAXIMIZE_ICON_SVG,
+            ActionButton::Close => WINDOWS_CLOSE_ICON_SVG,
+        };
+        let color = self.colors.icon_color;
+        let (icon_color, hover_bg, active_bg) = match kind {
+            ActionButton::Close => (
+                if is_hovered { clr!(white) } else { color },
+                rgb!(196, 43, 28),
+                rgb!(200, 64, 49),
+            ),
+            _ => (color, color.with_alpha(15), color.with_alpha(30)),
+        };
+
+        let svg_data = SvgData::from_str(svg_markup).expect("Valid internal SVG");
+        // The icons are outlines: a fill would make a block of the square.
+        let icon_widget = svg::<Msg>(svg_data)
+            .color(icon_color)
+            .stroke_width(self.stroke_width)
+            .fit(ObjectFit::Contain)
+            .style(
+                Style::new()
+                    .width(Size::px(self.icon_size))
+                    .height(Size::px(self.icon_size)),
+            );
+
+        container((icon_widget,)).style(
+            Style::new()
+                .width(Size::px(WINDOWS_BUTTON_WIDTH))
+                .height(Size::percent(1.0))
+                .justify_content(JustifyContent::Center)
+                .align_items(AlignItems::Center)
+                .on_hover(|s| s.bg_color(hover_bg))
+                .on_active(|s| s.bg_color(active_bg)),
+        )
+    }
+
+    fn create_circle_view(&self, kind: ActionButton, is_maximized: bool) -> ButtonView<Msg> {
         let svg_markup = match kind {
             ActionButton::Hide => HIDE_ICON_SVG,
             ActionButton::Expand => {
@@ -281,7 +392,7 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
         let mut slots = Vec::with_capacity(self.buttons.len());
 
         for &kind in &self.buttons {
-            let view = self.create_button_view(kind, is_maximized);
+            let view = self.create_button_view(kind, is_maximized, false);
             let element = View::<State>::build(&view, ctx);
             let btn_node = View::<State>::get_node(&view, &element);
             container_node.append(ctx, btn_node);
@@ -301,14 +412,16 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
-        if self.gap != prev.gap || self.circle_size != prev.circle_size {
+        let style_changed = self.button_style != prev.button_style;
+        if style_changed || self.gap != prev.gap || self.circle_size != prev.circle_size {
             self.apply_container_style(ctx, element.container_node);
         }
 
         let current_max = ctx.is_window_maximized();
         element.is_maximized = current_max;
 
-        let buttons_changed = element.slots.len() != self.buttons.len()
+        let buttons_changed = style_changed
+            || element.slots.len() != self.buttons.len()
             || element
                 .slots
                 .iter()
@@ -321,7 +434,7 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
             }
 
             for &kind in &self.buttons {
-                let view = self.create_button_view(kind, current_max);
+                let view = self.create_button_view(kind, current_max, false);
                 let btn_element = View::<State>::build(&view, ctx);
                 let btn_node = View::<State>::get_node(&view, &btn_element);
                 element.container_node.append(ctx, btn_node);
@@ -334,7 +447,8 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
             }
         } else {
             for slot in &mut element.slots {
-                let new_view = self.create_button_view(slot.kind, current_max);
+                let is_hovered = slot.element.1.is_hovered;
+                let new_view = self.create_button_view(slot.kind, current_max, is_hovered);
                 View::<State>::rebuild(&new_view, &slot.view, ctx, &mut slot.element);
                 slot.view = new_view;
             }
@@ -363,6 +477,7 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
         for slot in &mut element.slots {
             let slot_node = View::<State>::get_node(&slot.view, &slot.element);
             let was_active = slot.element.1.is_active;
+            let was_hovered = slot.element.1.is_hovered;
 
             let (res, msg) = View::<State>::handle_event(
                 &slot.view,
@@ -373,6 +488,18 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
             );
             if msg.is_some() {
                 return (res, msg);
+            }
+
+            // A hover style reaches the button, not the icon inside it.
+            let is_hovered = slot.element.1.is_hovered;
+            if is_hovered != was_hovered
+                && slot.kind == ActionButton::Close
+                && self.button_style == ActionButtonsStyle::Windows
+            {
+                let new_view =
+                    self.create_button_view(slot.kind, ctx.is_window_maximized(), is_hovered);
+                View::<State>::rebuild(&new_view, &slot.view, ctx, &mut slot.element);
+                slot.view = new_view;
             }
 
             if let Event::MouseInput {
@@ -405,7 +532,12 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
                                 element.is_maximized = current_max;
                                 for s in &mut element.slots {
                                     if s.kind == ActionButton::Expand {
-                                        let new_view = self.create_button_view(s.kind, current_max);
+                                        let is_hovered = s.element.1.is_hovered;
+                                        let new_view = self.create_button_view(
+                                            s.kind,
+                                            current_max,
+                                            is_hovered,
+                                        );
                                         View::<State>::rebuild(
                                             &new_view,
                                             &s.view,

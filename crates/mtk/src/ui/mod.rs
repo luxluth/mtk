@@ -60,9 +60,9 @@ pub use router::{Router, router};
 pub use style::ViewStyleExt;
 pub use transition::{Motion, MotionOffset, PageTransition, Transition, TransitionOrder};
 pub use widgets::{
-    ActionButton, ActionButtons, ActionButtonsElement, CsdFrame, CsdFrameElement, CsdFrameExt,
-    OsDraggable, OsDraggableElement, OsDraggableExt, WindowControls, WindowControlsElement,
-    action_buttons, csd_frame, os_draggable, window_controls,
+    ActionButton, ActionButtons, ActionButtonsElement, ActionButtonsStyle, CsdFrame,
+    CsdFrameElement, CsdFrameExt, OsDraggable, OsDraggableElement, OsDraggableExt, WindowControls,
+    WindowControlsElement, action_buttons, csd_frame, os_draggable, window_controls,
 };
 
 /// Represents user interaction, layout lifecycle, and system input events dispatched down the view tree.

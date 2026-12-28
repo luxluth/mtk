@@ -222,6 +222,174 @@ fn test_action_buttons_default_blend_in() {
     View::<()>::teardown(&buttons, &mut ctx, &mut element);
 }
 
+fn move_over(
+    buttons: &ActionButtons<TestMsg>,
+    ctx: &mut Context,
+    element: &mut ActionButtonsElement<TestMsg>,
+    hit_nodes: Vec<Node>,
+) {
+    let event = Event::CursorMoved {
+        x: 0.0,
+        y: 0.0,
+        delta_x: 0.0,
+        delta_y: 0.0,
+        hit_nodes,
+    };
+    let _ = View::<()>::handle_event(buttons, element, &(), event, ctx);
+}
+
+fn slot_nodes(element: &ActionButtonsElement<TestMsg>) -> Vec<Node> {
+    element
+        .slots
+        .iter()
+        .map(|s| View::<()>::get_node(&s.view, &s.element))
+        .collect()
+}
+
+fn icon_color(slot: &ButtonSlot<TestMsg>) -> Option<Color> {
+    slot.view.inner.children.0.inner.style_opts.color
+}
+
+#[test]
+fn test_windows_buttons_fill_header_and_touch() {
+    let mut ctx = Context::new();
+    // The circle size and the gap are not for these buttons.
+    let buttons = action_buttons::<TestMsg>()
+        .button_style(ActionButtonsStyle::Windows)
+        .circle_size(12.0)
+        .gap(9.0);
+    let mut element = View::<()>::build(&buttons, &mut ctx);
+
+    let header = ctx.create_node();
+    Style::new()
+        .width(Size::px(400.0))
+        .height(Size::px(32.0))
+        .apply_to_node(&mut ctx, header);
+    header.append(&mut ctx, element.container_node);
+    ctx.root_attach(header);
+    ctx.compute_layout(400.0, 32.0);
+
+    let boxes: Vec<_> = slot_nodes(&element)
+        .iter()
+        .map(|n| n.get_computed(&ctx).unwrap())
+        .collect();
+    assert_eq!(boxes.len(), 3);
+    for (i, b) in boxes.iter().enumerate() {
+        assert_eq!((b.w, b.h), (46.0, 32.0));
+        assert_eq!(b.x - boxes[0].x, 46.0 * i as f32);
+    }
+
+    View::<()>::teardown(&buttons, &mut ctx, &mut element);
+}
+
+#[test]
+fn test_windows_close_icon_turns_white_only_while_hovered() {
+    let mut ctx = Context::new();
+    let dark = rgb!(24, 24, 24);
+    let make = || {
+        action_buttons::<TestMsg>()
+            .button_style(ActionButtonsStyle::Windows)
+            .dominant_color(dark)
+            .on_close(TestMsg::Close)
+    };
+    let buttons = make();
+    let mut element = View::<()>::build(&buttons, &mut ctx);
+    let nodes = slot_nodes(&element);
+    let red: crate::Background = rgb!(196, 43, 28).into();
+    let background = |ctx: &Context, node: Node| node.get_effects(ctx).unwrap().background.clone();
+
+    assert_eq!(icon_color(&element.slots[2]), Some(dark));
+
+    move_over(&buttons, &mut ctx, &mut element, vec![nodes[2]]);
+    assert_eq!(icon_color(&element.slots[2]), Some(clr!(white)));
+    assert_eq!(background(&ctx, nodes[2]), red);
+
+    // A rebuild under the pointer keeps the hovered look.
+    let rebuilt = make();
+    View::<()>::rebuild(&rebuilt, &buttons, &mut ctx, &mut element);
+    assert_eq!(icon_color(&element.slots[2]), Some(clr!(white)));
+
+    // One move straight to the next button is enough to leave.
+    move_over(&rebuilt, &mut ctx, &mut element, vec![nodes[1]]);
+    assert_eq!(icon_color(&element.slots[2]), Some(dark));
+    assert_ne!(background(&ctx, nodes[2]), red);
+    assert_eq!(icon_color(&element.slots[1]), Some(dark));
+    assert_ne!(background(&ctx, nodes[1]), red);
+
+    View::<()>::teardown(&rebuilt, &mut ctx, &mut element);
+}
+
+#[test]
+fn test_windows_buttons_click() {
+    let mut ctx = Context::new();
+    let buttons = action_buttons::<TestMsg>()
+        .button_style(ActionButtonsStyle::Windows)
+        .on_close(TestMsg::Close)
+        .on_minimize(TestMsg::Minimize)
+        .on_maximize(TestMsg::Maximize);
+    let mut element = View::<()>::build(&buttons, &mut ctx);
+
+    let expected = [TestMsg::Minimize, TestMsg::Maximize, TestMsg::Close];
+    for (node, expected) in slot_nodes(&element).into_iter().zip(expected) {
+        move_over(&buttons, &mut ctx, &mut element, vec![node]);
+        let mut last = None;
+        for pressed in [true, false] {
+            let event = Event::MouseInput {
+                button: winit::event::MouseButton::Left,
+                pressed,
+                x: 0.0,
+                y: 0.0,
+                hit_nodes: vec![node],
+            };
+            last = View::<()>::handle_event(&buttons, &mut element, &(), event, &mut ctx).1;
+        }
+        assert_eq!(last, Some(expected));
+    }
+
+    View::<()>::teardown(&buttons, &mut ctx, &mut element);
+}
+
+#[test]
+fn test_windows_expand_icon_follows_maximized() {
+    let buttons = action_buttons::<TestMsg>().button_style(ActionButtonsStyle::Windows);
+    let icon = |is_maximized| {
+        let view = buttons.create_button_view(ActionButton::Expand, is_maximized, false);
+        view.inner.children.0.inner.data.id
+    };
+    assert_eq!(
+        icon(false),
+        SvgData::from_str(WINDOWS_MAXIMIZE_ICON_SVG).unwrap().id
+    );
+    assert_eq!(
+        icon(true),
+        SvgData::from_str(WINDOWS_RESTORE_ICON_SVG).unwrap().id
+    );
+}
+
+#[test]
+fn test_button_style_defaults_to_circles_and_can_change() {
+    let mut ctx = Context::new();
+    let circles = action_buttons::<TestMsg>();
+    assert_eq!(circles.button_style, ActionButtonsStyle::Circles);
+    let windows = action_buttons::<TestMsg>().button_style(ActionButtonsStyle::Windows);
+
+    let mut element = View::<()>::build(&circles, &mut ctx);
+    ctx.root_attach(element.container_node);
+    let size = |ctx: &mut Context, element: &ActionButtonsElement<TestMsg>| {
+        ctx.compute_layout(400.0, 40.0);
+        let b = slot_nodes(element)[0].get_computed(ctx).unwrap();
+        (b.w, b.h)
+    };
+    assert_eq!(size(&mut ctx, &element), (20.0, 20.0));
+
+    View::<()>::rebuild(&windows, &circles, &mut ctx, &mut element);
+    assert_eq!(size(&mut ctx, &element), (46.0, 40.0));
+
+    View::<()>::rebuild(&circles, &windows, &mut ctx, &mut element);
+    assert_eq!(size(&mut ctx, &element), (20.0, 20.0));
+
+    View::<()>::teardown(&circles, &mut ctx, &mut element);
+}
 #[test]
 fn test_csd_frame_build_and_style() {
     let mut ctx = Context::new();
