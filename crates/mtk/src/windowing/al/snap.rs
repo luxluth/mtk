@@ -1,5 +1,5 @@
 //! What mtk asks of Windows itself: which edges of a window it has snapped to
-//! the screen, and to round its corners.
+//! the screen, and to draw its frame.
 
 use crate::TiledEdges;
 
@@ -33,17 +33,34 @@ fn hwnd(window: &dyn winit::window::Window) -> Option<windows_sys::Win32::Founda
     }
 }
 
-/// Has Windows round the corners of `window`, with a border and a shadow.
-/// Returns `false` before Windows 11, which cannot.
+/// Has Windows draw a border and a shadow around `window`, and round its
+/// corners. Returns `false` before Windows 11, which leaves them square.
 #[cfg(target_os = "windows")]
-pub(super) fn round_corners(window: &dyn winit::window::Window) -> bool {
-    use windows_sys::Win32::Graphics::Dwm::{
-        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+pub(super) fn draw_system_frame(window: &dyn winit::window::Window) -> bool {
+    use windows_sys::Win32::{
+        Graphics::Dwm::{
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea,
+            DwmSetWindowAttribute,
+        },
+        UI::Controls::MARGINS,
     };
 
     let Some(hwnd) = hwnd(window) else {
         return false;
     };
+    // Round corners come with a border and a shadow, but a snapped window has
+    // none of the three. It keeps the last two if it has some system frame:
+    // one pixel of it, under what the app draws.
+    let margins = MARGINS {
+        cxLeftWidth: 0,
+        cxRightWidth: 0,
+        cyTopHeight: 0,
+        cyBottomHeight: 1,
+    };
+    // SAFETY: the handle is that of a live window. Without composition this
+    // fails, and leaves the window as it is.
+    unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+
     let corners = DWMWCP_ROUND;
     // SAFETY: the handle is that of a live window, and the attribute is read
     // from a value of its type and size.

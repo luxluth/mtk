@@ -237,7 +237,7 @@ where
 
         #[cfg(target_os = "windows")]
         if self.attr.csd && !self.attr.transparent {
-            self.context.window_frame = if super::snap::round_corners(&*window) {
+            self.context.window_frame = if super::snap::draw_system_frame(&*window) {
                 WindowFrame::System
             } else {
                 WindowFrame::Square
