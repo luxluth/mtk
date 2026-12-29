@@ -256,7 +256,33 @@ fn test_translucent_colors_blend_like_css() {
 /// Draws a 4×4 texture filled with `texel` through the texture pipeline,
 /// over transparent black, and reads back one pixel. `None` without a GPU.
 fn draw_texel(texel: [u8; 4], premultiplied: f32) -> Option<[u8; 4]> {
-    render_rgba(4, 4, |device, queue, pipelines, pass| {
+    let immediate = ImmediateData {
+        pos: [0.0, 0.0],
+        screen_size: [4.0, 4.0],
+        quad_size: [4.0, 4.0],
+        alpha: 1.0,
+        premultiplied,
+        border_radii: [0.0; 4],
+        border_color: [0.0; 4],
+        shadow_color: [0.0; 4],
+        border_widths: [0.0; 4],
+        shadow_offset: [0.0; 2],
+        shadow_blur: 0.0,
+        shadow_spread: 0.0,
+        shadow_inset: 0.0,
+        image_rect: [0.0; 4],
+        transform: [1.0, 0.0, 0.0, 1.0],
+        translate: [0.0; 2],
+        clip_rect: [0.0; 4],
+        clip_radii: [0.0; 4],
+    };
+    draw_texture(4, texel, immediate).map(|p| p[4 + 1])
+}
+
+/// Draws a 4×4 texture filled with `texel` as `immediate` says, on a square
+/// target of side `side`. `None` without a GPU.
+fn draw_texture(side: u32, texel: [u8; 4], immediate: ImmediateData) -> Option<Vec<[u8; 4]>> {
+    render_rgba(side, side, |device, queue, pipelines, pass| {
         let size = wgpu::Extent3d {
             width: 4,
             height: 4,
@@ -298,37 +324,11 @@ fn draw_texel(texel: [u8; 4], premultiplied: f32) -> Option<[u8; 4]> {
                 },
             ],
         });
-        let immediate = ImmediateData {
-            color: [1.0; 4],
-            pos: [0.0, 0.0],
-            screen_size: [4.0, 4.0],
-            quad_size: [4.0, 4.0],
-            alpha: 1.0,
-            premultiplied,
-            border_radii: [0.0; 4],
-            border_color: [0.0; 4],
-            shadow_color: [0.0; 4],
-            border_widths: [0.0; 4],
-            shadow_offset: [0.0; 2],
-            shadow_blur: 0.0,
-            shadow_spread: 0.0,
-            shadow_inset: 0.0,
-            vibrancy: 0.0,
-            vibrancy_darkness: 0.0,
-            passes: 0.0,
-            image_rect: [0.0; 4],
-            transform: [1.0, 0.0, 0.0, 1.0],
-            translate: [0.0; 2],
-            _pad1: [0.0; 2],
-            clip_rect: [0.0; 4],
-            clip_radii: [0.0; 4],
-        };
         pass.set_pipeline(&pipelines.texture);
         pass.set_bind_group(0, &bind_group, &[]);
-        pass.set_immediates(0, bytemuck::bytes_of(&immediate));
+        pass.set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(&immediate)));
         pass.draw(0..6, 0..1);
     })
-    .map(|p| p[4 + 1])
 }
 
 /// An SVG raster is premultiplied (resvg): its anti-aliased edges keep
@@ -379,4 +379,83 @@ fn test_premultiplied_gpu_canvas_divides_in_linear_light() {
         (43..=45).contains(&straight[0]),
         "straight texel: {straight:?}"
     );
+}
+
+/// Draws a white 20×20 texture over a 40×40 target with `change` made to how.
+fn draw_box(change: impl FnOnce(&mut ImmediateData)) -> Option<Vec<[u8; 4]>> {
+    let mut immediate = ImmediateData {
+        pos: [10.0, 10.0],
+        screen_size: [40.0, 40.0],
+        quad_size: [20.0, 20.0],
+        alpha: 1.0,
+        premultiplied: 0.0,
+        border_radii: [0.0; 4],
+        border_color: [0.0; 4],
+        shadow_color: [0.0; 4],
+        border_widths: [0.0; 4],
+        shadow_offset: [0.0; 2],
+        shadow_blur: 0.0,
+        shadow_spread: 0.0,
+        shadow_inset: 0.0,
+        image_rect: [0.0; 4],
+        transform: [1.0, 0.0, 0.0, 1.0],
+        translate: [0.0; 2],
+        clip_rect: [0.0; 4],
+        clip_radii: [0.0; 4],
+    };
+    change(&mut immediate);
+    draw_texture(40, [255; 4], immediate)
+}
+
+/// What is packed for the shader comes out whole: each corner and side its
+/// own, lengths of both signs, and colors.
+#[test]
+fn test_texture_constants_survive_packing() {
+    let at = |p: &[[u8; 4]], x: usize, y: usize| p[y * 40 + x];
+
+    // A huge radius means a round corner, and only the asked one is.
+    let Some(p) = draw_box(|d| d.border_radii = [0.0, 9999.0, 0.0, 0.0]) else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    assert_eq!(at(&p, 11, 11)[3], 255);
+    assert_eq!(at(&p, 28, 11)[3], 0);
+    assert_eq!(at(&p, 28, 28)[3], 255);
+
+    // Top 2, right 4, bottom 0, left 6, half-transparent blue.
+    let p = draw_box(|d| {
+        d.border_widths = [2.0, 4.0, 0.0, 6.0];
+        d.border_color = [0.0, 0.0, 1.0, 1.0];
+        d.alpha = 0.5;
+    })
+    .unwrap();
+    // Anti-aliasing leaves a little white next to the edge.
+    let blue = |x, y| at(&p, x, y)[0] < 32;
+    assert!(blue(20, 11) && !blue(20, 13));
+    assert!(blue(27, 20) && !blue(24, 20));
+    assert!(blue(14, 20) && !blue(17, 20));
+    assert!(!blue(20, 28));
+    assert!((127..=128).contains(&at(&p, 20, 20)[3]));
+
+    // A sharp red shadow, up and to the right, one pixel smaller all round.
+    let p = draw_box(|d| {
+        d.shadow_color = [1.0, 0.0, 0.0, 1.0];
+        d.shadow_offset = [6.0, -5.0];
+        d.shadow_spread = -1.0;
+    })
+    .unwrap();
+    assert_eq!(at(&p, 33, 15), [255, 0, 0, 255]);
+    assert_eq!(at(&p, 36, 15)[3], 0);
+    assert_eq!(at(&p, 25, 7), [255, 0, 0, 255]);
+    assert_eq!(at(&p, 25, 4)[3], 0);
+    assert_eq!(at(&p, 7, 20)[3], 0);
+
+    // A clip with one round corner.
+    let p = draw_box(|d| {
+        d.clip_rect = [10.0, 10.0, 20.0, 20.0];
+        d.clip_radii = [0.0, 0.0, 8.0, 0.0];
+    })
+    .unwrap();
+    assert_eq!(at(&p, 28, 28)[3], 0);
+    assert_eq!(at(&p, 11, 28)[3], 255);
 }

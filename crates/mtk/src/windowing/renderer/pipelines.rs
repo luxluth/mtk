@@ -1,12 +1,13 @@
+use super::clip::css_corner_radii;
 use super::quad_batch::{QuadInstance, SolidPushConstants};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 
-/// Immediate push constant data for solid and texture shader pipelines.
+/// How a texture is drawn: its box, and what goes around it. The shader gets
+/// it as [`TextureConstants`].
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ImmediateData {
-    pub color: [f32; 4],
     pub pos: [f32; 2],
     pub screen_size: [f32; 2],
     pub quad_size: [f32; 2],
@@ -26,9 +27,6 @@ pub struct ImmediateData {
     pub shadow_blur: f32,
     pub shadow_spread: f32,
     pub shadow_inset: f32,
-    pub vibrancy: f32,
-    pub vibrancy_darkness: f32,
-    pub passes: f32,
     /// Where the image lands inside the box (x, y, w, h from its top-left, in
     /// physical pixels), from its `ObjectFit`. Zero width: the whole box.
     pub image_rect: [f32; 4],
@@ -36,7 +34,6 @@ pub struct ImmediateData {
     /// coordinates to the screen.
     pub transform: [f32; 4],
     pub translate: [f32; 2],
-    pub _pad1: [f32; 2],
     /// The clip rectangle (x, y, w, h, physical screen pixels) when it has
     /// round corners; the scissor already clips to its box.
     pub clip_rect: [f32; 4],
@@ -54,8 +51,66 @@ impl ImmediateData {
     }
 }
 
-// The WGSL struct rounds up to a multiple of 16 bytes: keep the layouts equal.
-const _: () = assert!(std::mem::size_of::<ImmediateData>() == 224);
+/// [`ImmediateData`] as `shaders/texture.wgsl` reads it, packed into the 128
+/// bytes that DirectX 12 allows. Lengths take 16 bits, in sixteenths of a
+/// pixel, and so does each channel of a color.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TextureConstants {
+    transform: [f32; 4],
+    image_rect: [f32; 4],
+    clip_rect: [f32; 4],
+    border_radii: [u32; 2],
+    clip_radii: [u32; 2],
+    border_color: [u32; 2],
+    shadow_color: [u32; 2],
+    pos: [f32; 2],
+    quad_size: [f32; 2],
+    translate: [f32; 2],
+    border_widths: [u32; 2],
+    shadow_offset: u32,
+    /// Blur, then spread.
+    shadow_size: u32,
+    /// Whole pixels.
+    screen_size: u32,
+    /// Bits 0 and 1: `premultiplied`; bit 2: an inset shadow; the upper
+    /// half: `alpha`.
+    params: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<TextureConstants>() == 128);
+
+impl From<&ImmediateData> for TextureConstants {
+    fn from(d: &ImmediateData) -> Self {
+        let pair = |low: u16, high: u16| low as u32 | (high as u32) << 16;
+        let length = |v: f32| (v * 16.0).round() as u16;
+        let signed = |v: f32| (v * 16.0).round() as i16 as u16;
+        let unit = |v: f32| (v * 65535.0).round() as u16;
+        let four = |v: [u16; 4]| [pair(v[0], v[1]), pair(v[2], v[3])];
+        let [w, h] = d.quad_size;
+        Self {
+            transform: d.transform,
+            image_rect: d.image_rect,
+            clip_rect: d.clip_rect,
+            // A radius may be huge, to mean "round": it is cut to the box here.
+            border_radii: four(css_corner_radii(d.border_radii, w, h).map(length)),
+            clip_radii: four(d.clip_radii.map(length)),
+            border_color: four(d.border_color.map(unit)),
+            shadow_color: four(d.shadow_color.map(unit)),
+            pos: d.pos,
+            quad_size: d.quad_size,
+            translate: d.translate,
+            border_widths: four(d.border_widths.map(length)),
+            shadow_offset: pair(signed(d.shadow_offset[0]), signed(d.shadow_offset[1])),
+            shadow_size: pair(length(d.shadow_blur), signed(d.shadow_spread)),
+            screen_size: pair(d.screen_size[0] as u16, d.screen_size[1] as u16),
+            params: pair(
+                d.premultiplied as u16 | (u16::from(d.shadow_inset > 0.5) << 2),
+                unit(d.alpha),
+            ),
+        }
+    }
+}
 
 /// GPU Render Pipelines and associated Bind Group Layouts.
 pub struct Pipelines {
@@ -243,7 +298,7 @@ impl Pipelines {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Texture Pipeline Layout"),
                 bind_group_layouts: &[Some(&texture_bind_group_layout)],
-                immediate_size: std::mem::size_of::<ImmediateData>() as u32,
+                immediate_size: std::mem::size_of::<TextureConstants>() as u32,
             });
 
         let blit_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

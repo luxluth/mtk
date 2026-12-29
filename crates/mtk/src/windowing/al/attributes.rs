@@ -42,6 +42,8 @@ pub struct WindowAttributes {
     pub transparent: bool,
     pub blur: bool,
     pub decorations: bool,
+    /// The app draws the window's frame: see [`with_csd`](Self::with_csd).
+    pub csd: bool,
     pub size: WindowDimension,
     pub min_size: Option<WindowDimension>,
     pub max_size: Option<WindowDimension>,
@@ -90,9 +92,16 @@ impl WindowAttributes {
 
     /// Configures the window for client-side decorations (CSD): disables system
     /// decorations and enables per-pixel transparency for drop shadows and rounded corners.
+    ///
+    /// On Windows the window stays opaque, as a transparent one flickers while
+    /// it is resized: Windows 11 then draws its corners, border and shadow, and
+    /// Windows 10 leaves them square. Call
+    /// [`with_transparency(true)`](Self::with_transparency) after this to have
+    /// [`csd_frame`](crate::ui::widgets::csd_frame) draw them all the same.
     pub fn with_csd(mut self, csd: bool) -> Self {
+        self.csd = csd;
         self.decorations = !csd;
-        self.transparent = csd;
+        self.transparent = csd && !cfg!(target_os = "windows");
         self
     }
 
@@ -131,6 +140,7 @@ impl Default for WindowAttributes {
             transparent: false,
             blur: false,
             decorations: false,
+            csd: false,
 
             app_id: "".to_string(),
         }

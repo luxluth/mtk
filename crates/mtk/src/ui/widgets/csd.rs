@@ -18,7 +18,7 @@ use crate::ui::event::EventResult;
 use crate::ui::style::{StyledView, StyledViewState, ViewStyleExt};
 use crate::ui::widgets::{Container, Svg, SvgElement, container, svg};
 use crate::ui::{Event, View};
-use crate::{Context, Node, ResizeDirection, TiledEdges, clr, rgb, rgba};
+use crate::{Context, Node, ResizeDirection, TiledEdges, WindowFrame, clr, rgb, rgba};
 
 /// Raw SVG markup for the window close icon.
 pub const CLOSE_ICON_SVG: &str = include_str!("internal_icons/closeIcon.svg");
@@ -578,6 +578,10 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
 /// Automatically reserves transparent outer buffer margin when floating so analytical drop shadows
 /// are never clipped by the OS surface, and automatically collapses margin and corner radii to `0`
 /// when the window is maximized.
+///
+/// On Windows, the window is opaque unless asked otherwise: the frame is then a
+/// plain box, and Windows 11 draws the corners, the border and the shadow. See
+/// [`with_csd`](crate::windowing::WindowAttributes::with_csd).
 pub struct CsdFrame<V> {
     pub(crate) inner: V,
     pub(crate) shadow_margin: f32,
@@ -679,7 +683,20 @@ impl<V> CsdFrame<V> {
         self
     }
 
-    fn resolve_frame_style(&self, is_max_or_fullscreen: bool, tiled: TiledEdges) -> Style {
+    fn root_padding(&self, tiled_or_max: bool, frame: WindowFrame) -> Edges {
+        if tiled_or_max || self.shadow_margin <= 0.0 || frame != WindowFrame::Drawn {
+            Edges::all(0.0)
+        } else {
+            Edges::all(self.shadow_margin)
+        }
+    }
+
+    fn resolve_frame_style(
+        &self,
+        is_max_or_fullscreen: bool,
+        tiled: TiledEdges,
+        frame: WindowFrame,
+    ) -> Style {
         let base_radius = 12.0;
         let base_border_width = 1.0;
         let border_color = rgba!(0, 0, 0, 80);
@@ -773,6 +790,14 @@ impl<V> CsdFrame<V> {
             st.base_effects.additional_shadows.clear();
         }
 
+        // Nothing shows through an opaque window, around round corners.
+        if frame != WindowFrame::Drawn {
+            st = st.corner_radius(0.0);
+        }
+        if frame == WindowFrame::System {
+            st = st.border(0.0, Color::transparent);
+        }
+
         st
     }
 }
@@ -794,6 +819,7 @@ pub struct CsdFrameElement<VEl> {
     inner_element: VEl,
     is_max_or_fullscreen: bool,
     tiled_edges: TiledEdges,
+    window_frame: WindowFrame,
     hovered_resize: Option<ResizeDirection>,
 }
 
@@ -815,11 +841,8 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
         let is_max_or_fullscreen = ctx.is_window_maximized() || ctx.is_window_fullscreen();
         let tiled_edges = ctx.window_tiled_edges();
         let is_tiled_or_max = is_max_or_fullscreen || !tiled_edges.is_empty();
-        let root_padding = if is_tiled_or_max || self.shadow_margin <= 0.0 {
-            Edges::all(0.0)
-        } else {
-            Edges::all(self.shadow_margin)
-        };
+        let window_frame = ctx.window_frame;
+        let root_padding = self.root_padding(is_tiled_or_max, window_frame);
 
         Style::new()
             .width(Size::percent(1.0))
@@ -827,7 +850,8 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
             .padding(root_padding)
             .apply_to_node(ctx, root_node);
 
-        let active_style = self.resolve_frame_style(is_max_or_fullscreen, tiled_edges);
+        let active_style =
+            self.resolve_frame_style(is_max_or_fullscreen, tiled_edges, window_frame);
         active_style.apply_to_node(ctx, frame_node);
 
         frame_node.append(ctx, inner_node);
@@ -839,6 +863,7 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
             inner_element,
             is_max_or_fullscreen,
             tiled_edges,
+            window_frame,
             hovered_resize: None,
         }
     }
@@ -850,17 +875,15 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
 
         if is_max_or_fullscreen != element.is_max_or_fullscreen
             || current_tiled_edges != element.tiled_edges
+            || ctx.window_frame != element.window_frame
             || self.shadow_margin != prev.shadow_margin
             || self.custom_style != prev.custom_style
         {
             element.is_max_or_fullscreen = is_max_or_fullscreen;
             element.tiled_edges = current_tiled_edges;
+            element.window_frame = ctx.window_frame;
 
-            let root_padding = if current_tiled_or_max || self.shadow_margin <= 0.0 {
-                Edges::all(0.0)
-            } else {
-                Edges::all(self.shadow_margin)
-            };
+            let root_padding = self.root_padding(current_tiled_or_max, ctx.window_frame);
 
             Style::new()
                 .width(Size::percent(1.0))
@@ -868,7 +891,11 @@ impl<State, V: View<State>> View<State> for CsdFrame<V> {
                 .padding(root_padding)
                 .apply_to_node(ctx, element.root_node);
 
-            let active_style = self.resolve_frame_style(is_max_or_fullscreen, current_tiled_edges);
+            let active_style = self.resolve_frame_style(
+                is_max_or_fullscreen,
+                current_tiled_edges,
+                ctx.window_frame,
+            );
             active_style.apply_to_node(ctx, element.frame_node);
         }
 

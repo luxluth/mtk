@@ -405,7 +405,6 @@ pub(crate) fn composite_immediate(
     let [_, _, cw, ch] = slot.captured_bounds;
     let (w, h) = (cw as f32, ch as f32);
     ImmediateData {
-        color: [1.0; 4],
         pos: [x, y],
         screen_size: [screen_w as f32, screen_h as f32],
         quad_size: [w, h],
@@ -420,9 +419,6 @@ pub(crate) fn composite_immediate(
         shadow_blur: 0.0,
         shadow_spread: 0.0,
         shadow_inset: 0.0,
-        vibrancy: 0.0,
-        vibrancy_darkness: 0.0,
-        passes: 0.0,
         // The slot's texture may be larger than the group, and is reduced
         // by `downscale`: the box maps to its top-left `w` × `h` texels,
         // scaled up.
@@ -437,7 +433,6 @@ pub(crate) fn composite_immediate(
         },
         transform: [1.0, 0.0, 0.0, 1.0],
         translate: [0.0; 2],
-        _pad1: [0.0; 2],
         clip_rect: group.clip_rect,
         clip_radii: group.clip_radii,
     }

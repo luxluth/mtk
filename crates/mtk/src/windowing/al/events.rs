@@ -1,6 +1,8 @@
 //! Answers the event loop: the window's creation, its input, and its closing.
 
 use super::{Window, WindowDimension};
+#[cfg(target_os = "windows")]
+use crate::WindowFrame;
 use crate::{
     Node, TiledEdges,
     debugger::DebugEvent,
@@ -233,6 +235,17 @@ where
         self.window = Some(window.clone());
         self.context.window = Some(window.clone());
 
+        #[cfg(target_os = "windows")]
+        if self.attr.csd && !self.attr.transparent {
+            self.context.window_frame = if super::snap::round_corners(&*window) {
+                WindowFrame::System
+            } else {
+                WindowFrame::Square
+            };
+            self.rebuild_from_root();
+            self.context.compute_layout(logical_w, logical_h);
+        }
+
         let waker_window = window.clone();
         let waker_proxy = self.event_proxy.clone();
         self.context.reactive.set_waker(move || {
@@ -419,6 +432,10 @@ where
                     self.context.safe_area = content_insets(&*window, size, scale_factor);
                 }
 
+                // Resizing the surface drops the picture on screen, and on
+                // Windows the window then shows nothing until the next one:
+                // `draw_frame` does it there, once it has a frame to draw.
+                #[cfg(not(target_os = "windows"))]
                 if let Some(renderer) = &mut self.renderer {
                     renderer.resize(size);
                 }
@@ -443,6 +460,10 @@ where
                     width: logical_w,
                     height: logical_h,
                 }));
+
+                // Not left to the redraw request, which comes later.
+                #[cfg(target_os = "windows")]
+                self.draw_frame(&*window);
 
                 window.request_redraw();
             }

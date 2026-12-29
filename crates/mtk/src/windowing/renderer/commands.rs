@@ -362,17 +362,9 @@ impl Painter<'_> {
         let (shadow_offset, shadow_params, shadow_color) = shadow_data(&effects.box_shadow);
 
         let mut vibrancy = 0.0;
-        let mut passes = 0.0;
         for f in &effects.filters {
             match *f {
-                Filter::Blur {
-                    vibrancy: v,
-                    passes: p,
-                    ..
-                } => {
-                    vibrancy = v;
-                    passes = p;
-                }
+                Filter::Blur { vibrancy: v, .. } => vibrancy = v,
             }
         }
 
@@ -391,7 +383,7 @@ impl Painter<'_> {
             transform: [1.0, 0.0, 0.0, 1.0],
             ..QuadInstance::zeroed()
         };
-        if !self.draw_texture(node, &place, &quad, passes, clip) {
+        if !self.draw_texture(node, &place, &quad, clip) {
             self.draw_background(quad, &effects, &computed, &place.world);
         }
 
@@ -461,7 +453,6 @@ impl Painter<'_> {
         node: crate::Node,
         place: &BoxPlace,
         quad: &QuadInstance,
-        passes: f32,
         clip: &CommandClip,
     ) -> bool {
         enum Kind {
@@ -471,7 +462,6 @@ impl Painter<'_> {
         }
         let ([x, y], [w, h]) = (place.pos, place.size);
         let mut immediate = ImmediateData {
-            color: [1.0; 4],
             pos: place.pos,
             screen_size: self.screen,
             quad_size: place.size,
@@ -485,13 +475,9 @@ impl Painter<'_> {
             shadow_blur: quad.shadow_offset[2],
             shadow_spread: quad.shadow_offset[3],
             shadow_inset: quad.shadow_params[0],
-            vibrancy: quad.effects[0],
-            vibrancy_darkness: 0.0,
-            passes,
             image_rect: [0.0; 4],
             transform: [1.0, 0.0, 0.0, 1.0],
             translate: [0.0; 2],
-            _pad1: [0.0; 2],
             clip_rect: clip.rect,
             clip_radii: clip.radii,
         };

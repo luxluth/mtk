@@ -4,7 +4,7 @@ use super::clip::{compute_scissor_rect, intersect_scissor};
 use super::commands::DrawBatch;
 use super::content_blur;
 use super::damage::DamageRect;
-use super::pipelines::Pipelines;
+use super::pipelines::{Pipelines, TextureConstants};
 use super::quad_batch::SolidPushConstants;
 use super::textures::Textures;
 use winit::dpi::PhysicalSize;
@@ -152,7 +152,8 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, &canvas_res.bind_group, &[]);
-                    render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
+                    render_pass
+                        .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
                 }
             }
@@ -165,7 +166,8 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, &image_res.shared.bind_group, &[]);
-                    render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
+                    render_pass
+                        .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
                 }
             }
@@ -178,7 +180,8 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, svg_res.bind_group(), &[]);
-                    render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
+                    render_pass
+                        .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
                 }
             }
@@ -191,7 +194,8 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, &slot.out().bind_group, &[]);
-                    render_pass.set_immediates(0, bytemuck::bytes_of(immediate));
+                    render_pass
+                        .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
                 }
             }

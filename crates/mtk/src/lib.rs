@@ -91,6 +91,19 @@ pub(crate) enum ScrollbarAxis {
     Horizontal,
 }
 
+/// Who draws the frame of a window without system decorations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) enum WindowFrame {
+    /// The app, on a transparent window.
+    #[default]
+    Drawn,
+    /// The app, on an opaque window: its corners are square.
+    Square,
+    /// The system: round corners, border and shadow.
+    System,
+}
+
 /// The central coordinator and state container for the MTK user interface runtime.
 ///
 /// `Context` acts as the primary bridge between high-level Rust [`View`](crate::ui::View) declarations
@@ -196,6 +209,7 @@ pub struct Context {
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
     pub window_tiled_edges: TiledEdges,
+    pub(crate) window_frame: WindowFrame,
 
     // Shared element morph registry
     pub morph_registry: HashMap<Node, MorphInfo>,
@@ -299,6 +313,7 @@ impl Context {
             close_requested: false,
             window_tiled_override: None,
             window_tiled_edges: TiledEdges::empty(),
+            window_frame: WindowFrame::default(),
 
             morph_registry: HashMap::new(),
             morph_nodes_by_id: HashMap::new(),

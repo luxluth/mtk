@@ -1,4 +1,5 @@
-//! Tells which edges of a window Windows has snapped to the screen.
+//! What mtk asks of Windows itself: which edges of a window it has snapped to
+//! the screen, and to round its corners.
 
 use crate::TiledEdges;
 
@@ -22,6 +23,41 @@ fn edges_at(window: Bounds, screen: Bounds) -> TiledEdges {
     edges
 }
 
+#[cfg(target_os = "windows")]
+fn hwnd(window: &dyn winit::window::Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+/// Has Windows round the corners of `window`, with a border and a shadow.
+/// Returns `false` before Windows 11, which cannot.
+#[cfg(target_os = "windows")]
+pub(super) fn round_corners(window: &dyn winit::window::Window) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    };
+
+    let Some(hwnd) = hwnd(window) else {
+        return false;
+    };
+    let corners = DWMWCP_ROUND;
+    // SAFETY: the handle is that of a live window, and the attribute is read
+    // from a value of its type and size.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const corners).cast(),
+            size_of_val(&corners) as u32,
+        )
+    };
+    result >= 0
+}
+
 /// The edges on which `window` is snapped to the screen, less its taskbar.
 #[cfg(target_os = "windows")]
 pub(super) fn snapped_edges(window: &dyn winit::window::Window) -> TiledEdges {
@@ -32,15 +68,10 @@ pub(super) fn snapped_edges(window: &dyn winit::window::Window) -> TiledEdges {
         },
         UI::WindowsAndMessaging::GetWindowRect,
     };
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|h| h.as_raw()) else {
+    let Some(hwnd) = hwnd(window).filter(|&hwnd| is_arranged(hwnd)) else {
         return TiledEdges::empty();
     };
-    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
-    if !is_arranged(hwnd) {
-        return TiledEdges::empty();
-    }
 
     let empty = RECT {
         left: 0,

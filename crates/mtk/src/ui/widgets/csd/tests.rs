@@ -482,3 +482,36 @@ fn test_csd_frame_resize_edge_ends_hover() {
     assert!(element.inner_element.1.is_hovered);
     View::<()>::teardown(&frame, &mut ctx, &mut element);
 }
+
+/// On an opaque window the frame fills it, square: what is outside round
+/// corners or in a margin would show black. The border goes only when the
+/// system draws one.
+#[test]
+fn test_csd_frame_is_a_plain_box_on_an_opaque_window() {
+    let mut ctx = Context::new();
+    let frame = csd_frame(text::<&str, ()>("Content"))
+        .shadow_margin(14.0)
+        .corner_radius(10.0)
+        .border(2.0, rgb!(51, 65, 85));
+    let mut element = View::<()>::build(&frame, &mut ctx);
+    ctx.root_attach(View::<()>::get_node(&frame, &element));
+
+    for (window_frame, x, border, radius) in [
+        (WindowFrame::Drawn, 14.0, 2.0, 10.0),
+        (WindowFrame::Square, 0.0, 2.0, 0.0),
+        (WindowFrame::System, 0.0, 0.0, 0.0),
+    ] {
+        ctx.window_frame = window_frame;
+        View::<()>::rebuild(&frame, &frame, &mut ctx, &mut element);
+        ctx.compute_layout(200.0, 100.0);
+        let node = element.frame_node;
+        let computed = node.get_computed(&ctx).unwrap();
+        assert_eq!((computed.x, computed.border.left), (x, border));
+        let r = ctx.effects[&node]
+            .border
+            .radius
+            .resolve(computed.w, computed.h, &ctx.units());
+        assert_eq!(r.tl, radius, "{window_frame:?}");
+    }
+    View::<()>::teardown(&frame, &mut ctx, &mut element);
+}

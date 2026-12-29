@@ -156,6 +156,30 @@ fn choose_alpha_mode(
         .unwrap_or(wgpu::CompositeAlphaMode::Auto)
 }
 
+/// The surface of `window` on one of `backends`, the GPU that draws it, and
+/// the instance they come from.
+async fn open_surface(
+    backends: wgpu::Backends,
+    display: OwnedDisplayHandle,
+    window: &Arc<dyn Window>,
+) -> Option<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display))
+    });
+    let surface = instance.create_surface(Arc::clone(window)).ok()?;
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        })
+        .await
+        .ok()?;
+    Some((instance, surface, adapter))
+}
+
 impl Renderer {
     pub async fn new(
         display: OwnedDisplayHandle,
@@ -164,21 +188,21 @@ impl Renderer {
     ) -> Self {
         let size = window.surface_size();
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(display),
-        ));
-
-        let surface = instance.create_surface(Arc::clone(&window)).unwrap();
-
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            })
-            .await
-            .unwrap();
+        // On Windows, a Vulkan surface shows nothing from each new size to
+        // the next frame, so the window flickers while it is resized.
+        // DirectX 12 keeps the last frame, but cannot draw through the window.
+        let mut opened = None;
+        if cfg!(target_os = "windows") && !transparent {
+            opened = open_surface(wgpu::Backends::DX12, display.clone(), &window)
+                .await
+                .filter(|(_, _, adapter)| adapter.get_info().device_type != wgpu::DeviceType::Cpu);
+        }
+        let (instance, surface, adapter) = match opened {
+            Some(opened) => opened,
+            None => open_surface(wgpu::Backends::default(), display, &window)
+                .await
+                .expect("no GPU can draw in the window"),
+        };
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {

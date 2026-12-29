@@ -34,13 +34,14 @@ fn test_initial_size_respects_min_and_max() {
 }
 
 #[test]
-fn test_window_attributes_default_is_opaque_and_csd_enables_transparency() {
+fn test_window_attributes_default_is_opaque_and_csd_enables_transparency_off_windows() {
     let def = WindowAttributes::default();
     assert!(!def.transparent);
     assert!(!def.decorations);
 
     let csd = WindowAttributes::new().with_csd(true);
-    assert!(csd.transparent);
+    assert_eq!(csd.transparent, !cfg!(target_os = "windows"));
+    assert!(csd.csd);
     assert!(!csd.decorations);
 
     let ssd = csd.with_csd(false);

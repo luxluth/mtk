@@ -85,6 +85,8 @@ where
             }
             self.force_redraw = false;
             let t_render = Instant::now();
+            #[cfg(target_os = "windows")]
+            renderer.resize(window.surface_size());
             let focused_caret = renderer.render(&self.context);
             render_time = t_render.elapsed();
             render_timings = renderer.timings;

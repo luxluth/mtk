@@ -1,5 +1,23 @@
+// `ImmediateData`, packed: see `TextureConstants` in pipelines.rs.
+struct Packed {
+    transform: vec4<f32>,
+    image_rect: vec4<f32>,
+    clip_rect: vec4<f32>,
+    border_radii: vec2<u32>,
+    clip_radii: vec2<u32>,
+    border_color: vec2<u32>,
+    shadow_color: vec2<u32>,
+    pos: vec2<f32>,
+    quad_size: vec2<f32>,
+    translate: vec2<f32>,
+    border_widths: vec2<u32>,
+    shadow_offset: u32,
+    shadow_size: u32,
+    screen_size: u32,
+    params: u32,
+}
+
 struct ImmediateData {
-    color: vec4<f32>,
     pos: vec2<f32>,
     screen_size: vec2<f32>,
     quad_size: vec2<f32>,
@@ -16,16 +34,12 @@ struct ImmediateData {
     shadow_blur: f32,
     shadow_spread: f32,
     shadow_inset: f32,
-    vibrancy: f32,
-    vibrancy_darkness: f32,
-    passes: f32,
     // Where the image lands inside the box (x, y, w, h from the box's
     // top-left, in physical pixels), from its ObjectFit. w <= 0: the whole box.
     image_rect: vec4<f32>,
     // Layout-to-screen transform: linear part (a, b, c, d) and translation.
     transform: vec4<f32>,
     translate: vec2<f32>,
-    _pad1: vec2<f32>,
     // The clip rectangle (physical screen pixels) when it has round corners:
     // the scissor already clips to its box.
     clip_rect: vec4<f32>,
@@ -41,7 +55,51 @@ fn transform_lin() -> mat2x2<f32> {
 fn pixel_in_local() -> f32 {
     return 1.0 / sqrt(max(abs(determinant(transform_lin())), 1e-6));
 }
-var<immediate> imm: ImmediateData;
+var<immediate> packed_imm: Packed;
+// Set first thing by both entry points.
+var<private> imm: ImmediateData;
+
+fn low_high(v: u32) -> vec2<f32> {
+    return vec2<f32>(f32(v & 0xffffu), f32(v >> 16u));
+}
+
+fn lengths(v: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(low_high(v.x), low_high(v.y)) / 16.0;
+}
+
+fn color(v: vec2<u32>) -> vec4<f32> {
+    return vec4<f32>(low_high(v.x), low_high(v.y)) / 65535.0;
+}
+
+// Two signed lengths: the shifts extend the sign.
+fn signed_lengths(v: u32) -> vec2<f32> {
+    let i = bitcast<i32>(v);
+    return vec2<f32>(f32((i << 16u) >> 16u), f32(i >> 16u)) / 16.0;
+}
+
+fn unpack_imm() -> ImmediateData {
+    let p = packed_imm;
+    var d: ImmediateData;
+    d.pos = p.pos;
+    d.screen_size = low_high(p.screen_size);
+    d.quad_size = p.quad_size;
+    d.alpha = f32(p.params >> 16u) / 65535.0;
+    d.premultiplied = f32(p.params & 3u);
+    d.border_radii = lengths(p.border_radii);
+    d.border_color = color(p.border_color);
+    d.shadow_color = color(p.shadow_color);
+    d.border_widths = lengths(p.border_widths);
+    d.shadow_offset = signed_lengths(p.shadow_offset);
+    d.shadow_blur = low_high(p.shadow_size).x / 16.0;
+    d.shadow_spread = signed_lengths(p.shadow_size).y;
+    d.shadow_inset = f32((p.params >> 2u) & 1u);
+    d.image_rect = p.image_rect;
+    d.transform = p.transform;
+    d.translate = p.translate;
+    d.clip_rect = p.clip_rect;
+    d.clip_radii = lengths(p.clip_radii);
+    return d;
+}
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -57,6 +115,7 @@ struct VertexOutput {
 
 @vertex
 fn vs_main(@builtin(vertex_index) in_vertex_index: u32) -> VertexOutput {
+    imm = unpack_imm();
     var positions = array<vec2<f32>, 6>(
         vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0),
         vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), vec2<f32>(1.0, 1.0)
@@ -191,6 +250,7 @@ fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32,
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    imm = unpack_imm();
     var clip_alpha = 1.0;
     if any(imm.clip_radii > vec4<f32>(0.0)) {
         let half = imm.clip_rect.zw * 0.5;
@@ -235,7 +295,7 @@ fn shade(in: VertexOutput) -> vec4<f32> {
         sampled = vec4<f32>(sampled.rgb / sampled.a, sampled.a);
     }
     let inside = all(raw_uv >= vec2<f32>(0.0)) && all(raw_uv <= vec2<f32>(1.0));
-    sampled = sampled * imm.color * select(0.0, 1.0, inside);
+    sampled = sampled * select(0.0, 1.0, inside);
 
     let bw = imm.border_widths;
     let has_border = bw.x > 0.0 || bw.y > 0.0 || bw.z > 0.0 || bw.w > 0.0;
