@@ -1,5 +1,5 @@
 //! What mtk asks of Windows itself: which edges of a window it has snapped to
-//! the screen, and to draw its frame.
+//! the screen, to draw its frame, and to show the icon of the app.
 
 use crate::TiledEdges;
 
@@ -73,6 +73,42 @@ pub(super) fn draw_system_frame(window: &dyn winit::window::Window) -> bool {
         )
     };
     result >= 0
+}
+
+/// Gives `window` the icon of the program, if it has one. Without it, Windows
+/// shows a generic icon in the preview of the taskbar and in Alt+Tab.
+#[cfg(target_os = "windows")]
+pub(super) fn use_program_icon(window: &dyn winit::window::Window) {
+    use std::{os::windows::ffi::OsStrExt, sync::OnceLock};
+    use windows_sys::Win32::UI::{
+        Shell::ExtractIconExW,
+        WindowsAndMessaging::{ICON_BIG, ICON_SMALL, SendMessageW, WM_SETICON},
+    };
+
+    // Every window shares them, for as long as the program runs.
+    static ICONS: OnceLock<[isize; 2]> = OnceLock::new();
+    let [big, small] = *ICONS.get_or_init(|| {
+        let mut big = std::ptr::null_mut();
+        let mut small = std::ptr::null_mut();
+        if let Ok(path) = std::env::current_exe() {
+            let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+            // SAFETY: the path ends with a zero, and both outputs have room
+            // for the one icon asked for.
+            unsafe { ExtractIconExW(path.as_ptr(), 0, &mut big, &mut small, 1) };
+        }
+        [big as isize, small as isize]
+    });
+
+    let Some(hwnd) = hwnd(window) else {
+        return;
+    };
+    for (kind, icon) in [(ICON_BIG, big), (ICON_SMALL, small)] {
+        if icon != 0 {
+            // SAFETY: the handle is that of a live window, and the icon is
+            // never destroyed.
+            unsafe { SendMessageW(hwnd, WM_SETICON, kind as usize, icon) };
+        }
+    }
 }
 
 /// The edges on which `window` is snapped to the screen, less its taskbar.

@@ -236,6 +236,9 @@ where
         self.context.window = Some(window.clone());
 
         #[cfg(target_os = "windows")]
+        super::snap::use_program_icon(&*window);
+
+        #[cfg(target_os = "windows")]
         if self.attr.csd && !self.attr.transparent {
             self.context.window_frame = if super::snap::draw_system_frame(&*window) {
                 WindowFrame::System
