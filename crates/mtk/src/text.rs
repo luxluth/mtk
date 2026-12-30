@@ -2,6 +2,7 @@ mod elide;
 
 use crate::colors::Color;
 use crate::style::{Ellipsis, TextStyle};
+use parley::fontique::Blob;
 use parley::style::{FontStyle, LineHeight, StyleProperty};
 use parley::{BreakReason, Cluster, ClusterSide, Cursor, FontContext, LayoutContext};
 use std::ops::Range;
@@ -429,10 +430,13 @@ impl TextContext {
     }
 
     /// Registers raw font bytes (.ttf or .otf) into the Parley font collection.
-    pub fn register_fonts(&mut self, font_data: Vec<u8>) {
+    ///
+    /// The data is kept as it is given, never copied: `include_bytes!(...)`
+    /// stays in the binary, and a `Vec<u8>` or an `Arc<[u8]>` is held.
+    pub fn register_fonts(&mut self, font_data: impl AsRef<[u8]> + Send + Sync + 'static) {
         self.font_cx
             .collection
-            .register_fonts(font_data.into(), None);
+            .register_fonts(Blob::new(Arc::new(font_data)), None);
         self.clear_cache();
     }
 

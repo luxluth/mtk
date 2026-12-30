@@ -1491,7 +1491,7 @@ impl Context {
     }
 
     /// Registers raw font bytes (.ttf or .otf) into the shared text context.
-    pub fn register_fonts(&mut self, font_data: Vec<u8>) {
+    pub fn register_fonts(&mut self, font_data: impl AsRef<[u8]> + Send + Sync + 'static) {
         self.text_context.lock().unwrap().register_fonts(font_data);
     }
 

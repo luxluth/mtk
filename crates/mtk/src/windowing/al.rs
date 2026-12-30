@@ -279,8 +279,10 @@ where
     }
 
     /// Registers raw font bytes (e.g. from `include_bytes!(...)`) into the window's text context.
-    pub fn with_font_bytes(mut self, data: &[u8]) -> Self {
-        self.context.register_fonts(data.to_vec());
+    ///
+    /// The bytes are not copied: embedded fonts are read from the binary.
+    pub fn with_font_bytes(mut self, data: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
+        self.context.register_fonts(data);
         self
     }
 
