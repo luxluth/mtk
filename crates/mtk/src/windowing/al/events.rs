@@ -13,10 +13,11 @@ use winit::{
     application::ApplicationHandler,
     dpi::{PhysicalPosition, PhysicalSize},
     event::{
-        ButtonSource, DeviceEvent, ElementState, MouseScrollDelta, PointerSource, TabletToolData,
-        TabletToolKind, WindowEvent,
+        ButtonSource, DeviceEvent, ElementState, MouseButton, MouseScrollDelta, PointerSource,
+        TabletToolData, TabletToolKind, WindowEvent,
     },
     event_loop::ActiveEventLoop,
+    keyboard::{Key, NamedKey},
     window::{
         ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData,
         Window as WinitWindow, WindowAttributes as WinitWindowAttributes, WindowId,
@@ -50,7 +51,7 @@ where
     }
 
     /// Does what the debugger asked for, and lets it go once it has quit.
-    fn run_debugger_commands(&mut self) {
+    pub(super) fn run_debugger_commands(&mut self) {
         let Some(debug) = &mut self.debug else {
             return;
         };
@@ -63,6 +64,63 @@ where
         {
             window.request_redraw();
         }
+    }
+
+    /// Takes the input that chooses an element for the debugger. Returns `true`
+    /// if the views must not see it.
+    pub(super) fn pick_for_debugger(&mut self, event: &WindowEvent, scale_factor: f64) -> bool {
+        let Some(debug) = &mut self.debug else {
+            return false;
+        };
+        let highlighted = self.context.highlight_node;
+        let logical = |position: &PhysicalPosition<f64>| {
+            let position = position.to_logical::<f32>(scale_factor);
+            (position.x, position.y)
+        };
+        let taken = match event {
+            WindowEvent::PointerMoved { position, .. } if debug.is_picking() => {
+                self.cursor_pos = logical(position);
+                debug.aim(self.cursor_pos, &mut self.context);
+                true
+            }
+            WindowEvent::PointerButton {
+                state,
+                position,
+                button,
+                ..
+            } => {
+                if debug.is_picking() {
+                    self.cursor_pos = logical(position);
+                    if state.is_pressed()
+                        && button.clone().mouse_button() == Some(MouseButton::Left)
+                    {
+                        debug.choose(self.cursor_pos, &mut self.context);
+                    }
+                    true
+                } else {
+                    debug.takes_release(state.is_pressed())
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. }
+                if event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                if debug.is_picking() {
+                    if event.state.is_pressed() {
+                        debug.give_up(&mut self.context);
+                    }
+                    true
+                } else {
+                    debug.takes_release(event.state.is_pressed())
+                }
+            }
+            _ => false,
+        };
+        if self.context.highlight_node != highlighted
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
+        }
+        taken
     }
 
     /// The nodes the pointer acts on, topmost first: those under it, and the
@@ -358,6 +416,10 @@ where
             return;
         };
         if id != window.id() {
+            return;
+        }
+
+        if self.pick_for_debugger(&event, window.scale_factor()) {
             return;
         }
 

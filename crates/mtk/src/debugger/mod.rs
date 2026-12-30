@@ -159,6 +159,9 @@ pub enum DebugEvent {
     NodeInspected(Option<Box<NodeDetails>>),
     /// The node now under the pointer.
     HoveredNode(Option<Node>),
+    /// The element the user clicked after [`DebugCommand::PickNode`], in the
+    /// last tree sent; `None` when they gave up with Escape.
+    NodePicked(Option<Node>),
     /// The window is gone.
     Closed,
 }
@@ -173,6 +176,11 @@ pub enum DebugCommand {
     /// Send the tree, once: now if it changed since the last one sent, or else
     /// as soon as it does.
     RequestTree,
+    /// Let the user click an element of the window to choose it. The views do
+    /// not see the pointer meanwhile, only the wheel.
+    PickNode,
+    /// Stop what [`PickNode`](Self::PickNode) started.
+    CancelPick,
     /// The debugger quits.
     Detach,
 }

@@ -6,6 +6,18 @@ use crate::{
 };
 use std::sync::mpsc::TryRecvError;
 
+/// Whether the user is choosing an element of the window.
+#[derive(Clone, Copy, PartialEq)]
+enum Pick {
+    Off,
+    /// `before` is the node to highlight again if they give up.
+    Choosing {
+        before: Option<Node>,
+    },
+    /// Done by a press, whose release the views must not see either.
+    Releasing,
+}
+
 /// Answers a debugger, which runs on its own thread.
 ///
 /// The debugger asks for the tree once, and gets one answer: now if the tree
@@ -23,6 +35,7 @@ pub(super) struct DebugLink {
     /// The last details sent, or `None` if those of `inspected` never were.
     sent_details: Option<Option<Box<NodeDetails>>>,
     hovered: Option<Node>,
+    pick: Pick,
 }
 
 impl DebugLink {
@@ -34,6 +47,7 @@ impl DebugLink {
             inspected: None,
             sent_details: None,
             hovered: None,
+            pick: Pick::Off,
         }
     }
 
@@ -41,12 +55,27 @@ impl DebugLink {
     pub(super) fn run_commands(&mut self, ctx: &mut Context) -> bool {
         loop {
             match self.debugger.commands.try_recv() {
-                Ok(DebugCommand::HighlightNode(node)) => ctx.highlight_node = node,
+                Ok(DebugCommand::HighlightNode(node)) => {
+                    ctx.highlight_node = node;
+                    if let Pick::Choosing { before } = &mut self.pick {
+                        *before = node;
+                    }
+                }
                 Ok(DebugCommand::InspectNode(node)) => {
                     self.inspected = node;
                     self.sent_details = None;
                 }
                 Ok(DebugCommand::RequestTree) => self.tree_requested = true,
+                Ok(DebugCommand::PickNode) => {
+                    if !self.is_picking() {
+                        self.pick = Pick::Choosing {
+                            before: ctx.highlight_node,
+                        };
+                    }
+                }
+                Ok(DebugCommand::CancelPick) => {
+                    self.stop_picking(ctx);
+                }
                 Err(TryRecvError::Empty) => break,
                 Ok(DebugCommand::Detach) | Err(TryRecvError::Disconnected) => {
                     ctx.highlight_node = None;
@@ -60,14 +89,8 @@ impl DebugLink {
 
     /// Sends what the debugger waits for, if it changed.
     pub(super) fn publish(&mut self, ctx: &Context) {
-        // Every layout, scroll or change of the tree makes a new render list.
-        let generation = ctx.layout.render_list_generation;
-        if self.tree_requested && self.sent_generation != Some(generation) {
-            self.tree_requested = false;
-            self.sent_generation = Some(generation);
-            self.send(DebugEvent::TreeUpdated(Box::new(
-                ctx.build_debug_snapshot(),
-            )));
+        if self.tree_requested {
+            self.send_tree(ctx);
         }
 
         let details = self
@@ -78,6 +101,69 @@ impl DebugLink {
             self.send(DebugEvent::NodeInspected(details.clone()));
             self.sent_details = Some(details);
         }
+    }
+
+    /// Sends the tree, if it changed since the last one.
+    fn send_tree(&mut self, ctx: &Context) {
+        // Every layout, scroll or change of the tree makes a new render list.
+        let generation = ctx.layout.render_list_generation;
+        if self.sent_generation != Some(generation) {
+            self.tree_requested = false;
+            self.sent_generation = Some(generation);
+            self.send(DebugEvent::TreeUpdated(Box::new(
+                ctx.build_debug_snapshot(),
+            )));
+        }
+    }
+
+    pub(super) fn is_picking(&self) -> bool {
+        matches!(self.pick, Pick::Choosing { .. })
+    }
+
+    /// Highlights what a click at `pos` would choose.
+    pub(super) fn aim(&mut self, pos: (f32, f32), ctx: &mut Context) {
+        let node = ctx.pick(pos.0, pos.1).first().copied();
+        ctx.highlight_node = node;
+        self.hover(node);
+    }
+
+    /// Chooses the element at `pos`, if there is one.
+    pub(super) fn choose(&mut self, pos: (f32, f32), ctx: &mut Context) {
+        self.aim(pos, ctx);
+        if let Some(node) = ctx.highlight_node {
+            // The debugger must know the node to select it.
+            self.send_tree(ctx);
+            self.send(DebugEvent::NodePicked(Some(node)));
+            self.pick = Pick::Releasing;
+        }
+    }
+
+    /// Escape was pressed while choosing.
+    pub(super) fn give_up(&mut self, ctx: &mut Context) {
+        if self.stop_picking(ctx) {
+            self.send(DebugEvent::NodePicked(None));
+            self.pick = Pick::Releasing;
+        }
+    }
+
+    /// Returns `false` if nothing was being chosen.
+    fn stop_picking(&mut self, ctx: &mut Context) -> bool {
+        let Pick::Choosing { before } = self.pick else {
+            return false;
+        };
+        ctx.highlight_node = before;
+        self.pick = Pick::Off;
+        true
+    }
+
+    /// Whether a press (or a release) belongs to the end of a choice, and is
+    /// not for the views.
+    pub(super) fn takes_release(&mut self, pressed: bool) -> bool {
+        let releasing = self.pick == Pick::Releasing;
+        if releasing {
+            self.pick = Pick::Off;
+        }
+        releasing && !pressed
     }
 
     /// The pointer is now over `node`.
@@ -219,6 +305,67 @@ mod tests {
         ctx.destroy_node(first);
         link.publish(&ctx);
         assert_eq!(details(), [None]);
+    }
+
+    #[test]
+    fn test_picking_sends_the_tree_then_the_node() {
+        let mut ctx = Context::new();
+        let (first, second) = two_texts(&mut ctx);
+        let (mut link, commander, events) = link();
+        let center = |ctx: &Context, node: Node| {
+            let c = node.get_computed(ctx).unwrap();
+            (c.x + c.w / 2.0, c.y + c.h / 2.0)
+        };
+        let (on_first, on_second) = (center(&ctx, first), center(&ctx, second));
+
+        commander.send(DebugCommand::PickNode);
+        link.run_commands(&mut ctx);
+        assert!(link.is_picking());
+        link.aim(on_first, &mut ctx);
+        assert_eq!(ctx.highlight_node, Some(first));
+        while events.try_recv().is_ok() {}
+
+        link.choose(on_second, &mut ctx);
+        assert!(matches!(
+            events.try_iter().collect::<Vec<_>>()[..],
+            [
+                DebugEvent::HoveredNode(_),
+                DebugEvent::TreeUpdated(_),
+                DebugEvent::NodePicked(Some(n)),
+            ] if n == second
+        ));
+        assert_eq!(ctx.highlight_node, Some(second));
+
+        assert!(!link.is_picking());
+        assert!(link.takes_release(false), "the release of that click");
+        assert!(!link.takes_release(true));
+        assert!(!link.takes_release(false), "the next click is for the app");
+    }
+
+    #[test]
+    fn test_giving_up_a_pick_restores_the_highlight() {
+        let mut ctx = Context::new();
+        let (first, second) = two_texts(&mut ctx);
+        let (mut link, commander, events) = link();
+        let c = second.get_computed(&ctx).unwrap();
+
+        for by_debugger in [true, false] {
+            commander.send(DebugCommand::HighlightNode(Some(first)));
+            commander.send(DebugCommand::PickNode);
+            link.run_commands(&mut ctx);
+            link.aim((c.x + 1.0, c.y + 1.0), &mut ctx);
+            assert_eq!(ctx.highlight_node, Some(second));
+            if by_debugger {
+                commander.send(DebugCommand::CancelPick);
+                link.run_commands(&mut ctx);
+            } else {
+                link.give_up(&mut ctx);
+            }
+            assert!(!link.is_picking());
+            assert_eq!(ctx.highlight_node, Some(first));
+        }
+        let gave_up = |e: &DebugEvent| matches!(e, DebugEvent::NodePicked(None));
+        assert_eq!(events.try_iter().filter(gave_up).count(), 1);
     }
 
     #[test]

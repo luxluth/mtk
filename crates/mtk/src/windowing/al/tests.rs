@@ -1514,3 +1514,73 @@ fn a_tiled_window_gets_square_corners() {
     assert_eq!(radii(&window), floating);
     assert!(!window.context.is_window_tiled());
 }
+
+/// While the debugger chooses an element, the click belongs to it: the view
+/// sees neither its press nor its release, but does see the next one.
+#[test]
+fn test_picking_for_the_debugger_hides_the_click_from_the_views() {
+    use crate::debugger::{DebugCommand, DebugCommander, DebugEvent, DebuggerThread};
+    use crate::ui::ViewStyleExt as _;
+    use winit::event::{ButtonSource, ElementState, MouseButton, WindowEvent};
+
+    let mut window = Window::with(
+        (),
+        |_: &mut (), _: ()| {},
+        |_: &()| text::<_, ()>("a").style(crate::Style::new().width(crate::Size::px(100.0))),
+    );
+    window.context.compute_layout(200.0, 200.0);
+    window.context.build_render_list(crate::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 200.0,
+        h: 200.0,
+    });
+    let node = window.context.root_node().unwrap();
+    let c = node.get_computed(&window.context).unwrap();
+    // Events are in device pixels: the scale factor is 2 here.
+    let position = winit::dpi::PhysicalPosition::new((c.x + 1.0) * 2.0, (c.y + 1.0) * 2.0).cast();
+
+    let (events, rx_events) = std::sync::mpsc::channel();
+    let (tx_commands, commands) = std::sync::mpsc::channel();
+    let commander = DebugCommander::new(tx_commands, || {});
+    window.debug = Some(debug::DebugLink::new(DebuggerThread {
+        events,
+        commands,
+        thread: None,
+    }));
+
+    let button = |state, button| WindowEvent::PointerButton {
+        device_id: None,
+        event_time: None,
+        is_macos_activation_click: false,
+        state,
+        position,
+        primary: true,
+        button: ButtonSource::Mouse(button),
+    };
+    let (press, release) = (ElementState::Pressed, ElementState::Released);
+    let mut taken = |event| window.pick_for_debugger(&event, 2.0);
+
+    assert!(!taken(button(press, MouseButton::Left)), "not picking yet");
+    assert!(!taken(button(release, MouseButton::Left)));
+
+    commander.send(DebugCommand::PickNode);
+    window.run_debugger_commands();
+    let mut taken = |event| window.pick_for_debugger(&event, 2.0);
+    assert!(taken(button(press, MouseButton::Right)));
+    assert!(taken(button(release, MouseButton::Right)));
+    assert!(taken(button(press, MouseButton::Left)));
+    assert!(taken(button(release, MouseButton::Left)));
+    assert!(!taken(button(press, MouseButton::Left)), "for the view");
+    assert!(!taken(button(release, MouseButton::Left)));
+
+    let picked: Vec<_> = rx_events
+        .try_iter()
+        .filter_map(|event| match event {
+            DebugEvent::NodePicked(node) => Some(node),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(picked, [Some(node)]);
+    assert_eq!(window.context.highlight_node, Some(node));
+}

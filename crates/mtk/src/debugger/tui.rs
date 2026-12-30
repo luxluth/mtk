@@ -12,8 +12,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyModifiers, MouseButton,
-    MouseEventKind,
+    DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -75,6 +75,8 @@ struct FlatTreeItem {
     depth: usize,
     has_children: bool,
     is_collapsed: bool,
+    /// Matches the filter, rather than leading to a node that does.
+    is_match: bool,
     text_preview: Option<String>,
     width: f32,
     height: f32,
@@ -92,6 +94,8 @@ struct TuiAppState {
     scroll_offset: usize,
     filter_query: String,
     is_searching: bool,
+    /// The user is choosing an element in the window.
+    is_picking: bool,
     status_message: Option<String>,
     tree_area: Rect,
 }
@@ -109,7 +113,8 @@ impl TuiAppState {
             scroll_offset: 0,
             filter_query: String::new(),
             is_searching: false,
-            status_message: Some("Ready. Click a node or use ↑/↓ to inspect.".to_string()),
+            is_picking: false,
+            status_message: Some("Ready".to_string()),
             tree_area: Rect::default(),
         }
     }
@@ -129,51 +134,125 @@ impl TuiAppState {
         if let Some(snapshot) = &self.snapshot
             && let Some(root) = &snapshot.root
         {
-            let mut items = Vec::new();
-            flatten_node(root, 0, &self.collapsed_nodes, &mut items);
-
-            if !self.filter_query.is_empty() {
+            if self.filter_query.is_empty() {
+                flatten_node(root, 0, &self.collapsed_nodes, &mut self.flat_items);
+            } else {
                 let query = self.filter_query.to_lowercase();
-                items.retain(|item| {
-                    item.name.to_lowercase().contains(&query)
-                        || item
-                            .text_preview
-                            .as_ref()
-                            .map(|t| t.to_lowercase().contains(&query))
-                            .unwrap_or(false)
-                });
+                flatten_matches(root, 0, &query, &mut self.flat_items);
             }
-
-            self.flat_items = items;
         }
 
-        // The selected node was destroyed: what took its row is selected.
-        if self.selected_node_id.is_some() && self.find_selected_node().is_none() {
-            self.selected_node_id = self
+        let Some(selected) = self.selected_node_id else {
+            self.selected_index = 0;
+            return;
+        };
+        let row_of = |id: Node| self.flat_items.iter().position(|item| item.id == id);
+        let row = row_of(selected).or_else(|| match self.path_to(selected) {
+            // Hidden in a collapsed node: that node.
+            Some(path) if self.filter_query.is_empty() => {
+                path.iter().rev().find_map(|&ancestor| row_of(ancestor))
+            }
+            Some(_) => self.flat_items.iter().position(|item| item.is_match),
+            // Destroyed: what took its row.
+            None => self
                 .flat_items
-                .get(self.selected_index)
-                .or(self.flat_items.last())
-                .map(|item| item.id);
-        }
-
-        // Adjust selected index
-        if let Some(selected_id) = self.selected_node_id
-            && let Some(idx) = self.flat_items.iter().position(|i| i.id == selected_id)
-        {
-            self.selected_index = idx;
-        }
-        if self.selected_index >= self.flat_items.len() && !self.flat_items.is_empty() {
-            self.selected_index = self.flat_items.len() - 1;
-            self.selected_node_id = Some(self.flat_items[self.selected_index].id);
+                .len()
+                .checked_sub(1)
+                .map(|last| self.selected_index.min(last)),
+        });
+        if let Some(row) = row {
+            self.selected_index = row;
+            self.selected_node_id = Some(self.flat_items[row].id);
         }
     }
 
-    fn select_node(&mut self, id: Node, commander: &DebugCommander) {
-        self.selected_node_id = Some(id);
-        if let Some(idx) = self.flat_items.iter().position(|i| i.id == id) {
-            self.selected_index = idx;
+    /// The nodes from the root to `id`, which comes last.
+    fn path_to(&self, id: Node) -> Option<Vec<Node>> {
+        fn find(node: &NodeDebugInfo, id: Node, path: &mut Vec<Node>) -> bool {
+            path.push(node.id);
+            if node.id == id || node.children.iter().any(|child| find(child, id, path)) {
+                return true;
+            }
+            path.pop();
+            false
         }
+        let root = self.snapshot.as_ref()?.root.as_ref()?;
+        let mut path = Vec::new();
+        find(root, id, &mut path).then_some(path)
+    }
+
+    /// Selects `id` in the whole tree, unfolding what hides it. Returns `false`
+    /// if it is not there.
+    fn reveal(&mut self, id: Node) -> bool {
+        let Some(path) = self.path_to(id) else {
+            return false;
+        };
+        for ancestor in &path[..path.len() - 1] {
+            self.collapsed_nodes.remove(ancestor);
+        }
+        self.filter_query.clear();
+        self.is_searching = false;
+        self.selected_node_id = Some(id);
+        self.rebuild_flat_tree();
+        true
+    }
+
+    /// Shows the whole tree again, still at the selected node.
+    fn clear_filter(&mut self) {
+        if !self.selected_node_id.is_some_and(|id| self.reveal(id)) {
+            self.filter_query.clear();
+            self.is_searching = false;
+            self.rebuild_flat_tree();
+        }
+    }
+
+    /// The filter was typed: goes to its first match, unless at one already.
+    fn filter_changed(&mut self, commander: &DebugCommander) {
+        self.rebuild_flat_tree();
+        if self.filter_query.is_empty() {
+            return;
+        }
+        let at_match = self
+            .flat_items
+            .get(self.selected_index)
+            .is_some_and(|item| item.is_match);
+        if at_match {
+            self.select_row(self.selected_index, commander);
+        } else if let Some(row) = self.flat_items.iter().position(|item| item.is_match) {
+            self.select_row(row, commander);
+        }
+    }
+
+    /// Goes to the next match of the filter, or the previous one.
+    fn move_to_match(&mut self, forward: bool, commander: &DebugCommander) {
+        let is_match = |row: &usize| self.flat_items[*row].is_match;
+        let row = if forward {
+            (self.selected_index + 1..self.flat_items.len()).find(is_match)
+        } else {
+            (0..self.selected_index.min(self.flat_items.len()))
+                .rev()
+                .find(is_match)
+        };
+        if let Some(row) = row {
+            self.select_row(row, commander);
+        }
+    }
+
+    fn select_row(&mut self, row: usize, commander: &DebugCommander) {
+        let id = self.flat_items[row].id;
+        self.selected_index = row;
+        self.selected_node_id = Some(id);
         commander.send(DebugCommand::HighlightNode(Some(id)));
+    }
+
+    /// The user chose `node` in the window, or gave up.
+    fn node_picked(&mut self, node: Option<Node>) {
+        self.is_picking = false;
+        self.status_message = Some(match node {
+            Some(node) if self.reveal(node) => "Selected from the window".to_string(),
+            Some(_) => "That element is gone".to_string(),
+            None => "Ready".to_string(),
+        });
     }
 
     fn toggle_collapse(&mut self, id: Node) {
@@ -191,10 +270,7 @@ impl TuiAppState {
         }
         let new_idx = (self.selected_index as isize + delta)
             .clamp(0, (self.flat_items.len() - 1) as isize) as usize;
-        self.selected_index = new_idx;
-        let id = self.flat_items[new_idx].id;
-        self.selected_node_id = Some(id);
-        commander.send(DebugCommand::HighlightNode(Some(id)));
+        self.select_row(new_idx, commander);
     }
 
     fn copy_selected_location(&mut self) {
@@ -215,6 +291,94 @@ impl TuiAppState {
         let root = self.snapshot.as_ref()?.root.as_ref()?;
         find_node_by_id(root, id)
     }
+
+    /// Returns `false` to quit.
+    fn on_key(&mut self, key: KeyEvent, commander: &DebugCommander) -> bool {
+        // Some systems, Windows among them, also tell of releases.
+        if key.kind == KeyEventKind::Release {
+            return true;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return key.code != KeyCode::Char('c');
+        }
+
+        if self.is_searching {
+            match key.code {
+                KeyCode::Enter => self.is_searching = false,
+                KeyCode::Esc => self.clear_filter(),
+                KeyCode::Up => self.move_to_match(false, commander),
+                KeyCode::Down => self.move_to_match(true, commander),
+                KeyCode::Backspace => {
+                    self.filter_query.pop();
+                    self.filter_changed(commander);
+                }
+                KeyCode::Char(c) => {
+                    self.filter_query.push(c);
+                    self.filter_changed(commander);
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        let is_filtered = !self.filter_query.is_empty();
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => return false,
+            KeyCode::Char('p') if !self.is_picking => {
+                self.is_picking = true;
+                commander.send(DebugCommand::PickNode);
+            }
+            KeyCode::Char('p') | KeyCode::Esc if self.is_picking => {
+                self.is_picking = false;
+                commander.send(DebugCommand::CancelPick);
+            }
+            KeyCode::Char('c') => self.copy_selected_location(),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1, commander),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1, commander),
+            KeyCode::PageUp => self.move_selection(-10, commander),
+            KeyCode::PageDown => self.move_selection(10, commander),
+            KeyCode::Char('n') if is_filtered => self.move_to_match(true, commander),
+            KeyCode::Char('N') if is_filtered => self.move_to_match(false, commander),
+            KeyCode::Enter | KeyCode::Char(' ') if is_filtered => self.clear_filter(),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if let Some(selected_id) = self.selected_node_id {
+                    self.toggle_collapse(selected_id);
+                }
+            }
+            KeyCode::Char('/') => {
+                self.clear_filter();
+                self.is_searching = true;
+            }
+            KeyCode::Esc if is_filtered => self.clear_filter(),
+            KeyCode::Esc => {
+                self.selected_node_id = None;
+                commander.send(DebugCommand::HighlightNode(None));
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn on_mouse(&mut self, mouse: MouseEvent, commander: &DebugCommander) {
+        let area = self.tree_area;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if mouse.column >= area.left()
+                    && mouse.column < area.right()
+                    && mouse.row > area.top()
+                    && mouse.row + 1 < area.bottom()
+                {
+                    let row = self.scroll_offset + (mouse.row - area.top() - 1) as usize;
+                    if row < self.flat_items.len() {
+                        self.select_row(row, commander);
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => self.move_selection(-1, commander),
+            MouseEventKind::ScrollDown => self.move_selection(1, commander),
+            _ => {}
+        }
+    }
 }
 
 fn flatten_node(
@@ -232,6 +396,7 @@ fn flatten_node(
         depth,
         has_children,
         is_collapsed,
+        is_match: true,
         text_preview: node.text.clone(),
         width: node.w,
         height: node.h,
@@ -242,6 +407,41 @@ fn flatten_node(
             flatten_node(child, depth + 1, collapsed, out);
         }
     }
+}
+
+/// The nodes that match `query` (in lowercase), folded or not, and those that
+/// lead to them. Returns whether there are any.
+fn flatten_matches(
+    node: &NodeDebugInfo,
+    depth: usize,
+    query: &str,
+    out: &mut Vec<FlatTreeItem>,
+) -> bool {
+    let contains = |text: &str| text.to_lowercase().contains(query);
+    let is_match = contains(&node.name)
+        || node.text.as_deref().is_some_and(contains)
+        || node.source.is_some_and(|source| contains(&source.link()));
+
+    let row = out.len();
+    out.push(FlatTreeItem {
+        id: node.id,
+        name: node.name.clone(),
+        depth,
+        has_children: !node.children.is_empty(),
+        is_collapsed: false,
+        is_match,
+        text_preview: node.text.clone(),
+        width: node.w,
+        height: node.h,
+    });
+    let mut found = is_match;
+    for child in &node.children {
+        found |= flatten_matches(child, depth + 1, query, out);
+    }
+    if !found {
+        out.truncate(row);
+    }
+    found
 }
 
 fn find_node_by_id(root: &NodeDebugInfo, id: Node) -> Option<&NodeDebugInfo> {
@@ -292,6 +492,7 @@ fn run_tui_app(
                 }
                 Ok(DebugEvent::NodeInspected(details)) => state.details = details,
                 Ok(DebugEvent::HoveredNode(node_id)) => state.hovered_node_id = node_id,
+                Ok(DebugEvent::NodePicked(node)) => state.node_picked(node),
                 Ok(DebugEvent::Closed) | Err(TryRecvError::Disconnected) => return Ok(()),
                 Err(TryRecvError::Empty) => break,
             }
@@ -317,103 +518,15 @@ fn run_tui_app(
             needs_draw = true;
             match crossterm::event::read()? {
                 CEvent::Key(key) => {
-                    if state.is_searching {
-                        match key.code {
-                            KeyCode::Enter | KeyCode::Esc => {
-                                state.is_searching = false;
-                            }
-                            KeyCode::Backspace => {
-                                state.filter_query.pop();
-                                state.rebuild_flat_tree();
-                            }
-                            KeyCode::Char(c) => {
-                                state.filter_query.push(c);
-                                state.rebuild_flat_tree();
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Char('Q') => {
-                            commander.send(DebugCommand::HighlightNode(None));
-                            break;
-                        }
-                        KeyCode::Char('c') => {
-                            if key.modifiers.contains(KeyModifiers::CONTROL) {
-                                commander.send(DebugCommand::HighlightNode(None));
-                                break;
-                            } else {
-                                state.copy_selected_location();
-                            }
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            state.move_selection(-1, commander);
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            state.move_selection(1, commander);
-                        }
-                        KeyCode::PageUp => {
-                            state.move_selection(-10, commander);
-                        }
-                        KeyCode::PageDown => {
-                            state.move_selection(10, commander);
-                        }
-                        KeyCode::Enter | KeyCode::Char(' ') => {
-                            if let Some(selected_id) = state.selected_node_id {
-                                state.toggle_collapse(selected_id);
-                            }
-                        }
-                        KeyCode::Char('/') => {
-                            state.is_searching = true;
-                            state.filter_query.clear();
-                            state.rebuild_flat_tree();
-                        }
-                        KeyCode::Esc => {
-                            if !state.filter_query.is_empty() {
-                                state.filter_query.clear();
-                                state.rebuild_flat_tree();
-                            } else {
-                                state.selected_node_id = None;
-                                commander.send(DebugCommand::HighlightNode(None));
-                            }
-                        }
-                        _ => {}
+                    if !state.on_key(key, commander) {
+                        return Ok(());
                     }
                 }
-                CEvent::Mouse(mouse) => {
-                    let tree_area = state.tree_area;
-                    match mouse.kind {
-                        MouseEventKind::Down(MouseButton::Left) => {
-                            if mouse.column >= tree_area.left()
-                                && mouse.column < tree_area.right()
-                                && mouse.row > tree_area.top()
-                                && mouse.row < tree_area.bottom() - 1
-                            {
-                                let click_row = (mouse.row - (tree_area.top() + 1)) as usize;
-                                let clicked_idx = state.scroll_offset + click_row;
-                                if clicked_idx < state.flat_items.len() {
-                                    let node_id = state.flat_items[clicked_idx].id;
-                                    state.select_node(node_id, commander);
-                                }
-                            }
-                        }
-                        MouseEventKind::ScrollUp => {
-                            state.move_selection(-1, commander);
-                        }
-                        MouseEventKind::ScrollDown => {
-                            state.move_selection(1, commander);
-                        }
-                        _ => {}
-                    }
-                }
+                CEvent::Mouse(mouse) => state.on_mouse(mouse, commander),
                 _ => {}
             }
         }
     }
-
-    Ok(())
 }
 
 fn render_ui(f: &mut ratatui::Frame, state: &mut TuiAppState) {
@@ -496,7 +609,11 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
 
     if state.flat_items.is_empty() {
         lines.push(Line::from(vec![Span::styled(
-            "  Waiting for MTK UI layout tree...",
+            if state.snapshot.is_some() {
+                "  No match"
+            } else {
+                "  Waiting for MTK UI layout tree..."
+            },
             Style::default().fg(Color::DarkGray),
         )]));
     } else {
@@ -539,6 +656,8 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
                     item.name.as_ref(),
                     if is_selected {
                         Style::default().add_modifier(Modifier::BOLD)
+                    } else if !item.is_match {
+                        Style::default().fg(Color::DarkGray)
                     } else {
                         Style::default()
                     },
@@ -570,7 +689,13 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
     }
 
     let title = if state.is_searching || !state.filter_query.is_empty() {
-        format!(" Hierarchy Outliner [Filter: {}] ", state.filter_query)
+        let matches = state.flat_items.iter().filter(|item| item.is_match);
+        format!(
+            " Hierarchy Outliner [Filter: {}{}] {} found ",
+            state.filter_query,
+            if state.is_searching { "▏" } else { "" },
+            matches.count()
+        )
     } else {
         " Hierarchy Outliner (Click / ↑↓) ".to_string()
     };
@@ -818,29 +943,57 @@ fn render_metrics_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDet
 }
 
 fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
-    let status_text = state
-        .status_message
-        .clone()
-        .unwrap_or_else(|| "Navigate with ↑/↓ or click any node to inspect.".to_string());
+    let (status, shortcuts): (&str, &[(&str, &str)]) = if state.is_picking {
+        (
+            "Click an element in the window to select it",
+            &[("Esc", "Cancel")],
+        )
+    } else if state.is_searching {
+        (
+            "Type a name, a text or a file",
+            &[
+                ("↑/↓", "Matches"),
+                ("Enter", "Keep filter"),
+                ("Esc", "Clear"),
+            ],
+        )
+    } else {
+        let shortcuts: &[_] = if state.filter_query.is_empty() {
+            &[
+                ("↑/↓", "Navigate"),
+                ("Enter", "Fold/Expand"),
+                ("p", "Pick in window"),
+                ("/", "Search"),
+                ("c", "Copy location"),
+                ("q", "Quit"),
+            ]
+        } else {
+            &[
+                ("n/N", "Next/Previous match"),
+                ("Enter", "Show in tree"),
+                ("/", "New search"),
+                ("Esc", "Clear"),
+                ("q", "Quit"),
+            ]
+        };
+        (
+            state.status_message.as_deref().unwrap_or("Ready"),
+            shortcuts,
+        )
+    };
 
-    let line = Line::from(vec![
-        Span::styled(
-            " Shortcuts: ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("[↑/↓] Navigate  ", Style::default()),
-        Span::styled("[Click] Inspect  ", Style::default()),
-        Span::styled("[Enter] Fold/Expand  ", Style::default()),
-        Span::styled("[c] Copy Location  ", Style::default()),
-        Span::styled("[/] Search  ", Style::default()),
-        Span::styled("[q] Quit", Style::default().fg(Color::Red)),
-        Span::raw("  │  "),
-        Span::styled(status_text, Style::default().fg(Color::DarkGray)),
-    ]);
+    let mut spans = Vec::new();
+    for (key, action) in shortcuts {
+        spans.push(Span::styled(
+            format!(" [{key}]"),
+            Style::default().fg(Color::Cyan),
+        ));
+        spans.push(Span::raw(format!(" {action} ")));
+    }
+    let line = Line::from(spans);
 
     let block = Block::default()
+        .title(format!(" {status} "))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded);
 
@@ -886,7 +1039,133 @@ fn copy_to_terminal_clipboard(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::text_snippet;
+    use super::*;
+    use crate::Context;
+    use std::sync::mpsc::channel;
+
+    /// A root, a folded row with the texts "Play" and "Pause", and a "Title".
+    fn state() -> (TuiAppState, [Node; 5]) {
+        let mut ctx = Context::new();
+        let nodes: [Node; 5] = std::array::from_fn(|_| ctx.create_node());
+        let info = |i: usize, name: &'static str, text: Option<&str>, children| NodeDebugInfo {
+            id: nodes[i],
+            name: name.into(),
+            source: None,
+            w: 0.0,
+            h: 0.0,
+            text: text.map(str::to_string),
+            children,
+        };
+        let row = info(
+            1,
+            "Row",
+            None,
+            vec![
+                info(2, "Button", Some("Play"), vec![]),
+                info(3, "Button", Some("Pause"), vec![]),
+            ],
+        );
+        let root = info(
+            0,
+            "Column",
+            None,
+            vec![row, info(4, "Text", Some("Title"), vec![])],
+        );
+        let mut state = TuiAppState::new();
+        state.collapsed_nodes.insert(nodes[1]);
+        state.update_snapshot(LayoutSnapshot {
+            root: Some(root),
+            total_nodes: 5,
+            viewport_w: 0.0,
+            viewport_h: 0.0,
+        });
+        (state, nodes)
+    }
+
+    fn rows(state: &TuiAppState) -> Vec<Node> {
+        state.flat_items.iter().map(|item| item.id).collect()
+    }
+
+    fn press(state: &mut TuiAppState, commander: &DebugCommander, codes: &[KeyCode]) {
+        for &code in codes {
+            assert!(state.on_key(KeyEvent::new(code, KeyModifiers::NONE), commander));
+        }
+    }
+
+    #[test]
+    fn test_search_finds_folded_nodes_and_shows_their_parents() {
+        let (mut state, [root, row, play, pause, title]) = state();
+        let (tx, _commands) = channel();
+        let commander = DebugCommander::new(tx, || {});
+        assert_eq!(rows(&state), [root, row, title]);
+
+        press(
+            &mut state,
+            &commander,
+            &[KeyCode::Char('/'), KeyCode::Char('P'), KeyCode::Char('a')],
+        );
+        assert_eq!(rows(&state), [root, row, pause]);
+        assert_eq!(state.selected_node_id, Some(pause));
+
+        press(&mut state, &commander, &[KeyCode::Backspace]);
+        assert_eq!(rows(&state), [root, row, play, pause]);
+        press(&mut state, &commander, &[KeyCode::Up]);
+        assert_eq!(state.selected_node_id, Some(play));
+        press(&mut state, &commander, &[KeyCode::Up]);
+        assert_eq!(state.selected_node_id, Some(play), "parents are skipped");
+
+        // Leaving the search stays at the match, and unfolds what hid it.
+        press(&mut state, &commander, &[KeyCode::Esc]);
+        assert_eq!(rows(&state), [root, row, play, pause, title]);
+        assert_eq!(state.selected_node_id, Some(play));
+    }
+
+    #[test]
+    fn test_folding_around_the_selection_selects_the_folded_node() {
+        let (mut state, [_, row, play, ..]) = state();
+        assert!(state.reveal(play));
+        state.toggle_collapse(row);
+        assert_eq!(state.selected_node_id, Some(row));
+        assert_eq!(state.flat_items[state.selected_index].id, row);
+    }
+
+    #[test]
+    fn test_pick_mode_selects_a_folded_node() {
+        let (mut state, [.., pause, _]) = state();
+        let (tx, commands) = channel();
+        let commander = DebugCommander::new(tx, || {});
+
+        press(&mut state, &commander, &[KeyCode::Char('p')]);
+        assert!(state.is_picking);
+        press(&mut state, &commander, &[KeyCode::Esc]);
+        assert!(!state.is_picking);
+        press(&mut state, &commander, &[KeyCode::Char('p')]);
+        assert_eq!(
+            commands.try_iter().collect::<Vec<_>>(),
+            [
+                DebugCommand::PickNode,
+                DebugCommand::CancelPick,
+                DebugCommand::PickNode
+            ]
+        );
+
+        state.node_picked(Some(pause));
+        assert!(!state.is_picking);
+        assert_eq!(state.selected_node_id, Some(pause));
+        assert_eq!(state.flat_items[state.selected_index].id, pause);
+    }
+
+    #[test]
+    fn test_key_releases_are_ignored() {
+        let (mut state, _) = state();
+        let (tx, _commands) = channel();
+        let commander = DebugCommander::new(tx, || {});
+        let mut key = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE);
+        key.kind = KeyEventKind::Release;
+        assert!(state.on_key(key, &commander));
+        key.kind = KeyEventKind::Press;
+        assert!(!state.on_key(key, &commander));
+    }
 
     #[test]
     fn test_text_snippet_cuts_between_characters() {
