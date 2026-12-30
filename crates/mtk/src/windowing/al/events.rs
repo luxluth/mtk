@@ -74,7 +74,9 @@ where
         if self.debug.as_ref().is_some_and(|d| d.watches_frames) != watched {
             self.measure_frames();
         }
-        if self.context.highlight_node != highlighted
+        // An edited style shows too.
+        let restyled = self.context.has_dirties() || !self.context.dirty_effects.is_empty();
+        if (restyled || self.context.highlight_node != highlighted)
             && let Some(window) = &self.window
         {
             window.request_redraw();

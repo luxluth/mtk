@@ -1,7 +1,8 @@
 //! Full-featured interactive Ratatui TUI Layout Debugger for MTK.
 //!
 //! Provides mouse clicking, keyboard navigation, collapsible tree hierarchy outliner,
-//! box model visualization, source location copying, and a performance view.
+//! box model visualization, live style editing, source location copying, and a
+//! performance view.
 //! Fully theme-agnostic (adapts automatically to both Light and Dark terminal palettes).
 
 use std::borrow::Cow;
@@ -28,7 +29,11 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::Node;
 
-use super::{DebugCommand, DebugCommander, DebugEvent, LayoutSnapshot, NodeDebugInfo, NodeDetails};
+use super::{
+    DebugCommand, DebugCommander, DebugEvent, LayoutSnapshot, NodeDebugInfo, NodeDetails,
+    SourceLocation,
+};
+use editor::{Editor, Outcome};
 
 /// The shortest time between two trees: a window that never rests would
 /// otherwise copy its tree at every frame.
@@ -36,6 +41,7 @@ const TREE_INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait for a key before looking for news of the window.
 const INPUT_WAIT: Duration = Duration::from_millis(30);
 
+mod editor;
 mod frames;
 mod inspector;
 
@@ -103,6 +109,8 @@ struct TuiAppState {
     properties_area: Rect,
     /// The first line shown of the properties.
     properties_scroll: usize,
+    /// Open while the style of the selected element is edited.
+    editor: Option<Editor>,
     frames: frames::FramesView,
     /// The performance view is open, rather than the tree.
     shows_frames: bool,
@@ -126,6 +134,7 @@ impl TuiAppState {
             tree_area: Rect::default(),
             properties_area: Rect::default(),
             properties_scroll: 0,
+            editor: None,
             frames: Default::default(),
             shows_frames: false,
         }
@@ -261,6 +270,9 @@ impl TuiAppState {
         let id = |details: &Option<Box<NodeDetails>>| details.as_ref().map(|d| d.id);
         if id(&details) != id(&self.details) {
             self.properties_scroll = 0;
+            if let Some(editor) = &mut self.editor {
+                editor.stop_typing();
+            }
         }
         self.details = details;
     }
@@ -350,7 +362,8 @@ impl TuiAppState {
             return true;
         }
 
-        if key.code == KeyCode::Tab && !self.is_picking {
+        let is_typing = self.editor.as_ref().is_some_and(Editor::is_typing);
+        if key.code == KeyCode::Tab && !self.is_picking && !is_typing {
             self.shows_frames = !self.shows_frames;
             commander.send(DebugCommand::WatchFrames(self.shows_frames));
             return true;
@@ -358,6 +371,10 @@ impl TuiAppState {
         if self.shows_frames {
             self.frames.on_key(key.code);
             return !matches!(key.code, KeyCode::Char('q' | 'Q'));
+        }
+
+        if self.editor.is_some() {
+            return self.on_editor_key(key.code, commander);
         }
 
         let is_filtered = !self.filter_query.is_empty();
@@ -370,6 +387,9 @@ impl TuiAppState {
             KeyCode::Char('p') | KeyCode::Esc if self.is_picking => {
                 self.is_picking = false;
                 commander.send(DebugCommand::CancelPick);
+            }
+            KeyCode::Char('e') if !self.is_picking && self.selected_node_id.is_some() => {
+                self.editor = Some(Editor::default());
             }
             KeyCode::Char('c') => self.copy_selected_location(),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1, commander),
@@ -398,6 +418,43 @@ impl TuiAppState {
             _ => {}
         }
         true
+    }
+
+    /// Returns `false` to quit.
+    fn on_editor_key(&mut self, key: KeyCode, commander: &DebugCommander) -> bool {
+        let Some(editor) = &mut self.editor else {
+            return true;
+        };
+        if matches!(key, KeyCode::Char('q' | 'Q')) && !editor.is_typing() {
+            return false;
+        }
+        // Of the element selected now, not of the one before.
+        let selected = self.selected_node_id;
+        let Some(node) = self.details.as_deref().filter(|d| Some(d.id) == selected) else {
+            if key == KeyCode::Esc {
+                self.editor = None;
+            }
+            return true;
+        };
+        match editor.on_key(key, node, commander) {
+            Outcome::Stay => {}
+            Outcome::Close => self.editor = None,
+            Outcome::Copy(code) => {
+                copy_to_terminal_clipboard(&code);
+                self.status_message = Some("Copied the edits as code".to_string());
+            }
+        }
+        true
+    }
+
+    /// How many elements of the tree the line at `source` made.
+    fn made_at(&self, source: SourceLocation) -> usize {
+        fn count(node: &NodeDebugInfo, source: SourceLocation) -> usize {
+            let below: usize = node.children.iter().map(|c| count(c, source)).sum();
+            usize::from(node.source == Some(source)) + below
+        }
+        let root = self.snapshot.as_ref().and_then(|s| s.root.as_ref());
+        root.map_or(0, |root| count(root, source))
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent, commander: &DebugCommander) {
@@ -804,6 +861,16 @@ fn render_inspector_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppS
         details.map_or_else(Vec::new, |node| inspector::box_model(&node.computed)),
     );
 
+    if let (Some(editor), Some(node)) = (&state.editor, details) {
+        let title = editor::title(node, node.source.map_or(0, |s| state.made_at(s)));
+        let rows = usize::from(chunks[2].height.saturating_sub(2));
+        // The selected property stays in sight.
+        let above = (editor.cursor() + 1).saturating_sub(rows);
+        let lines = editor.lines(node).split_off(above);
+        render_card(f, chunks[2], &title, lines);
+        return;
+    }
+
     let rows = details.map_or_else(Vec::new, inspector::rows);
     let visible = chunks[2].height.saturating_sub(2) as usize;
     let last = rows.len().saturating_sub(visible);
@@ -850,6 +917,14 @@ fn source_lines(node: Option<&NodeDetails>, area: Rect) -> Vec<Line<'_>> {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(format!(" #{}", node.id.id()), dim),
+            Span::styled(
+                match node.edits.len() {
+                    0 => String::new(),
+                    1 => "  1 edit".to_string(),
+                    n => format!("  {n} edits"),
+                },
+                Style::default().fg(Color::Yellow),
+            ),
         ]),
         location,
     ]
@@ -887,6 +962,30 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
                 ("q", "Quit"),
             ],
         )
+    } else if let Some(editor) = &state.editor {
+        if editor.is_typing() {
+            (
+                "The window shows the value as you type",
+                &[
+                    ("Enter", "Keep"),
+                    ("Esc", "Undo"),
+                    ("→", "Add to the value"),
+                ],
+            )
+        } else {
+            (
+                state.status_message.as_deref().unwrap_or("Ready"),
+                &[
+                    ("↑/↓", "Property"),
+                    ("Enter", "Change"),
+                    ("d", "Reset"),
+                    ("R", "Reset all"),
+                    ("y", "Copy as code"),
+                    ("Esc", "Done"),
+                    ("q", "Quit"),
+                ],
+            )
+        }
     } else if state.is_searching {
         (
             "Type a name, a text or a file",
@@ -903,6 +1002,7 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
                 ("Enter", "Fold/Expand"),
                 ("p", "Pick in window"),
                 ("/", "Search"),
+                ("e", "Edit style"),
                 ("c", "Copy location"),
                 ("Tab", "Performance"),
                 ("q", "Quit"),

@@ -79,10 +79,17 @@ impl DebugLink {
                 Ok(DebugCommand::CancelPick) => {
                     self.stop_picking(ctx);
                 }
+                Ok(DebugCommand::EditStyle {
+                    node,
+                    property,
+                    value,
+                }) => ctx.edit_style(node, property, value),
+                Ok(DebugCommand::ResetStyle(node)) => ctx.reset_style(node),
                 Ok(DebugCommand::WatchFrames(on)) => self.watches_frames = on,
                 Err(TryRecvError::Empty) => break,
                 Ok(DebugCommand::Detach) | Err(TryRecvError::Disconnected) => {
                     ctx.highlight_node = None;
+                    ctx.reset_all_styles();
                     return false;
                 }
             }
@@ -200,7 +207,7 @@ mod tests {
     use super::*;
     use crate::{
         Size, Style,
-        debugger::DebugCommander,
+        debugger::{DebugCommander, Property, PropertyValue},
         style::Rect,
         ui::{View, ViewStyleExt, widgets::column, widgets::text},
     };
@@ -384,17 +391,24 @@ mod tests {
     }
 
     #[test]
-    fn test_a_debugger_that_quits_leaves_no_highlight() {
+    fn test_a_debugger_that_quits_leaves_no_trace() {
         let mut ctx = Context::new();
         let (first, _) = two_texts(&mut ctx);
 
         let (mut quits, commander, _events) = link();
         commander.send(DebugCommand::HighlightNode(Some(first)));
+        commander.send(DebugCommand::EditStyle {
+            node: first,
+            property: Property::Opacity,
+            value: Some(PropertyValue::Number(0.5)),
+        });
         assert!(quits.run_commands(&mut ctx));
         assert_eq!(ctx.highlight_node, Some(first));
+        assert_eq!(first.get_effects(&ctx).unwrap().opacity, 0.5);
         commander.send(DebugCommand::Detach);
         assert!(!quits.run_commands(&mut ctx));
         assert_eq!(ctx.highlight_node, None);
+        assert_eq!(first.get_effects(&ctx).unwrap().opacity, 1.0);
 
         // One that crashed says nothing.
         let (mut crashes, commander, _events) = link();

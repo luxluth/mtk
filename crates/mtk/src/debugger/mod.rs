@@ -15,8 +15,11 @@ use crate::style::{Computed, Constraints, FlexDirection, GridTemplate, LayoutMod
 use crate::text::TextRenderInfo;
 use crate::{Context, Node};
 
+pub(crate) mod edit;
 #[cfg(feature = "debugger")]
 pub mod tui;
+
+pub use edit::{Property, PropertyValue, StyleEdit};
 
 /// Source code definition location for a UI element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,6 +107,8 @@ pub struct NodeDetails {
     pub has_children: bool,
     /// How its parent lays it out.
     pub parent: Option<(LayoutMode, FlexDirection)>,
+    /// The edits it shows, already in `constraints` and `effects`.
+    pub edits: Vec<StyleEdit>,
 }
 
 /// How much of a node's text goes into the tree, in characters.
@@ -143,6 +148,7 @@ impl Context {
                 .parent(node.0)
                 .and_then(|parent| self.layout.get_constraints(parent))
                 .map(|c| (c.layout_mode, c.flex_direction)),
+            edits: self.style_edits.of(node, &self.node_sources),
         })
     }
 
@@ -263,7 +269,7 @@ pub enum DebugEvent {
 }
 
 /// What the debugger asks of the window.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DebugCommand {
     /// Draw a frame around this node.
     HighlightNode(Option<Node>),
@@ -277,6 +283,14 @@ pub enum DebugCommand {
     PickNode,
     /// Stop what [`PickNode`](Self::PickNode) started.
     CancelPick,
+    /// See [`Context::edit_style`]. The edits last until the debugger quits.
+    EditStyle {
+        node: Node,
+        property: Property,
+        value: Option<PropertyValue>,
+    },
+    /// See [`Context::reset_style`].
+    ResetStyle(Node),
     /// Start or stop timing the frames.
     WatchFrames(bool),
     /// The debugger quits.

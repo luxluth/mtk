@@ -173,6 +173,7 @@ pub struct Context {
     pub svgs: RefCell<HashMap<Node, (SvgData, ObjectFit)>>,
     pub dt: f32,
     pub node_sources: HashMap<Node, SourceLocation>,
+    pub(crate) style_edits: debugger::edit::StyleEdits,
     pub highlight_node: Option<Node>,
     pub scale_factor: f32,
     pub safe_area: Edges,
@@ -294,6 +295,7 @@ impl Context {
             svgs: RefCell::new(HashMap::new()),
             dt: 0.016,
             node_sources: HashMap::new(),
+            style_edits: Default::default(),
             highlight_node: None,
             scale_factor: 1.0,
             safe_area: Edges::all(0.0),
@@ -1141,6 +1143,7 @@ impl Context {
         let style_layers = &mut self.style_layers;
         let ensure_visible_requests = &mut self.ensure_visible_requests;
         let node_sources = &mut self.node_sources;
+        let style_edits = &mut self.style_edits;
         let node_cursors = &mut self.node_cursors;
         let widget_cursors = &mut self.widget_cursors;
         let focused_node = &mut self.focused_node;
@@ -1167,6 +1170,7 @@ impl Context {
             style_layers.remove(&n);
             ensure_visible_requests.remove(&n);
             node_sources.remove(&n);
+            style_edits.forget(n);
             node_cursors.remove(&n);
             widget_cursors.remove(&n);
             morph_suppressed_nodes.remove(&n);
@@ -1495,7 +1499,9 @@ impl Context {
 
     /// Records the Rust source code location for a layout node.
     pub fn set_node_source(&mut self, node: Node, loc: SourceLocation) {
-        self.node_sources.insert(node, loc);
+        if self.node_sources.insert(node, loc) != Some(loc) {
+            self.node_source_changed(node);
+        }
     }
 
     /// Retrieves the source code definition location for a layout node, if recorded.

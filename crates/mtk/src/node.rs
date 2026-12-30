@@ -1,3 +1,4 @@
+use crate::debugger::edit::StylePart;
 use crate::effects::Effects;
 use crate::layout::NodeId;
 use crate::style::{Computed, Constraints, ScrollbarStyle};
@@ -147,7 +148,9 @@ impl Node {
     }
 
     /// Set constraints on a node.
-    pub fn set_constraints(&self, ctxt: &mut Context, constraints: Constraints) {
+    pub fn set_constraints(&self, ctxt: &mut Context, mut constraints: Constraints) {
+        let part = StylePart::Constraints(&mut constraints);
+        ctxt.style_edits.apply(*self, &ctxt.node_sources, part);
         ctxt.layout.set_constraints(self.0, constraints);
     }
 
@@ -164,7 +167,11 @@ impl Node {
         let new_constraints = match ctxt.layout.get_constraints(self.0) {
             Some(old) => {
                 let mut new = old.clone();
+                let part = StylePart::Constraints(&mut new);
+                ctxt.style_edits.restore(*self, part);
                 update_fn(&mut new);
+                let part = StylePart::Constraints(&mut new);
+                ctxt.style_edits.apply(*self, &ctxt.node_sources, part);
                 if new == *old {
                     return;
                 }
@@ -173,10 +180,12 @@ impl Node {
             None => {
                 let mut new = Constraints::default();
                 update_fn(&mut new);
+                let part = StylePart::Constraints(&mut new);
+                ctxt.style_edits.apply(*self, &ctxt.node_sources, part);
                 new
             }
         };
-        self.set_constraints(ctxt, new_constraints);
+        ctxt.layout.set_constraints(self.0, new_constraints);
     }
 
     /// Builder method to add constraints or overwrite the current existing constraints on a node.
@@ -186,7 +195,9 @@ impl Node {
     }
 
     /// Set effects on a node.
-    pub fn set_effects(&self, ctxt: &mut Context, effects: Effects) {
+    pub fn set_effects(&self, ctxt: &mut Context, mut effects: Effects) {
+        let part = StylePart::Effects(&mut effects);
+        ctxt.style_edits.apply(*self, &ctxt.node_sources, part);
         if ctxt
             .effects
             .get(self)
@@ -222,7 +233,10 @@ impl Node {
         let (changed, transform_changed, after_transform, ink) =
             if let Some(effects) = ctxt.effects.get_mut(self) {
                 let before = effects.clone();
+                ctxt.style_edits.restore(*self, StylePart::Effects(effects));
                 update_fn(effects);
+                let part = StylePart::Effects(effects);
+                ctxt.style_edits.apply(*self, &ctxt.node_sources, part);
                 if effects.visually_eq(&before) {
                     (false, false, crate::effects::Transform::IDENTITY, None)
                 } else {
@@ -232,6 +246,8 @@ impl Node {
             } else {
                 let mut effects = Effects::default();
                 update_fn(&mut effects);
+                let part = StylePart::Effects(&mut effects);
+                ctxt.style_edits.apply(*self, &ctxt.node_sources, part);
                 if effects.visually_eq(&Effects::default()) {
                     (false, false, crate::effects::Transform::IDENTITY, None)
                 } else {
