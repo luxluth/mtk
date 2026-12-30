@@ -399,6 +399,47 @@ impl fmt::Display for Length {
     }
 }
 
+/// Why a text is not a length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseLengthError;
+
+impl fmt::Display for ParseLengthError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "needs a length such as 12px, 50%, 1.5rem, 10vw or auto")
+    }
+}
+
+impl std::error::Error for ParseLengthError {}
+
+/// Reads what [`Display`](fmt::Display) writes, but for `calc()`. A number
+/// alone is in pixels.
+impl std::str::FromStr for Length {
+    type Err = ParseLengthError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let text = text.trim();
+        if text == "auto" {
+            return Ok(Length::Auto);
+        }
+        let is_unit = |c: char| c == '%' || c.is_ascii_alphabetic();
+        let number = text.trim_end_matches(is_unit);
+        let value: f32 = number.parse().map_err(|_| ParseLengthError)?;
+        if !value.is_finite() {
+            return Err(ParseLengthError);
+        }
+        Ok(match &text[number.len()..] {
+            "" | "px" => Length::Px(value),
+            "%" => Length::Percent(value / 100.0),
+            "vw" => Length::Vw(value / 100.0),
+            "vh" => Length::Vh(value / 100.0),
+            "vmin" => Length::Vmin(value / 100.0),
+            "vmax" => Length::Vmax(value / 100.0),
+            "rem" => Length::Rem(value),
+            _ => return Err(ParseLengthError),
+        })
+    }
+}
+
 impl fmt::Debug for Length {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind() {
@@ -1093,6 +1134,19 @@ mod tests {
             calc(Length::Percent(0.5).min(Length::Px(300.0))),
             "calc(min(50%, 300px))"
         );
+    }
+
+    #[test]
+    fn test_parses_what_it_displays() {
+        for text in [
+            "12px", "-1.5rem", "50%", "10vw", "10vh", "5vmin", "5vmax", "auto",
+        ] {
+            assert_eq!(text.parse::<Length>().unwrap().to_string(), text);
+        }
+        assert_eq!(" 7 ".parse(), Ok(Length::Px(7.0)));
+        for text in ["", "px", "12 px", "12em", "nan", "inf", "1e99", "%", "é"] {
+            assert_eq!(text.parse::<Length>(), Err(ParseLengthError), "{text:?}");
+        }
     }
 
     #[test]
