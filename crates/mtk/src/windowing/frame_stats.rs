@@ -4,11 +4,14 @@
 //! Each frame that does more than [`SLOW_WORK`] of work, or starts more than
 //! [`LATE_GAP`] after the previous one during continuous redraws, is printed
 //! with a per-stage breakdown. Once a second a summary line follows.
+//!
+//! The debugger gets the same timings, frame by frame, while it watches.
 
+use crate::debugger::{FrameReport, Rebuild, RebuildCause};
 use std::time::{Duration, Instant};
 
 /// More work than this in one frame misses a 60 Hz vsync.
-const SLOW_WORK: Duration = Duration::from_millis(16);
+pub(crate) const SLOW_WORK: Duration = Duration::from_millis(16);
 /// A gap this long between two frames means at least one was dropped.
 const LATE_GAP: Duration = Duration::from_millis(20);
 /// Longer gaps are idle time (nothing animating), not dropped frames.
@@ -61,7 +64,14 @@ pub(crate) struct RenderTimings {
 }
 
 pub(crate) struct FrameStats {
-    enabled: bool,
+    printed: bool,
+    /// The debugger wants a report of each frame.
+    watched: bool,
+    /// The first frame drawn while watched pays for setting up the GPU timer:
+    /// around 10 ms that are not the program's.
+    warming_up: bool,
+    /// Since the last frame reported.
+    rebuilds: Vec<Rebuild>,
     last_frame: Option<Instant>,
     window_start: Instant,
     frames: u32,
@@ -85,7 +95,10 @@ pub(crate) struct FrameStats {
 impl FrameStats {
     pub(crate) fn from_env() -> Self {
         Self {
-            enabled: stats_enabled(),
+            printed: stats_enabled(),
+            watched: false,
+            warming_up: false,
+            rebuilds: Vec::new(),
             last_frame: None,
             window_start: Instant::now(),
             frames: 0,
@@ -106,35 +119,101 @@ impl FrameStats {
 
     /// Adds time spent handling an input event or app messages between frames.
     pub(crate) fn add_event(&mut self, took: Duration) {
-        if self.enabled {
+        if self.enabled() {
             self.events_time += took;
             self.events += 1;
         }
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled
+        self.printed || self.watched
     }
 
-    /// Records a frame that started at `start` and has just finished.
+    pub(crate) fn watch(&mut self, on: bool) {
+        self.watched = on;
+        self.warming_up = on;
+        self.rebuilds.clear();
+    }
+
+    /// Notes an update of the elements that started at `start` and has just
+    /// finished.
+    pub(crate) fn add_rebuild(&mut self, start: Instant, cause: RebuildCause) {
+        if self.watched {
+            self.rebuilds.push(Rebuild {
+                cause,
+                took: start.elapsed(),
+            });
+        }
+    }
+
+    /// The report the debugger waits for on a frame of `work`, not drawn if
+    /// there is no `render`. `None` too if there is nothing to tell.
+    pub(crate) fn report(
+        &mut self,
+        start: Instant,
+        work: Duration,
+        stages: &[(&'static str, Duration)],
+        render: Option<&RenderTimings>,
+    ) -> Option<FrameReport> {
+        if !self.watched || (render.is_none() && self.rebuilds.is_empty()) {
+            return None;
+        }
+        if render.is_some() && std::mem::take(&mut self.warming_up) {
+            self.rebuilds.clear();
+            return None;
+        }
+        let mut report = FrameReport {
+            gap: self.gap(start),
+            events: self.events_time,
+            work,
+            stages: stages.to_vec(),
+            rebuilds: std::mem::take(&mut self.rebuilds),
+            ..Default::default()
+        };
+        if let Some(r) = render {
+            report.work = work.saturating_sub(r.acquire);
+            report.wait = r.acquire;
+            report.stages.extend([
+                ("text", r.text),
+                ("uploads", r.uploads),
+                ("encode", r.encode),
+                ("submit", r.submit),
+            ]);
+            report.gpu = r.gpu;
+            report.gpu_stages = r.gpu_breakdown[..r.gpu_breakdown_len].to_vec();
+            report.painted = Some(r.damage_pct / 100.0);
+        } else {
+            // Told now: not to be counted with the next frame too.
+            self.events_time = Duration::ZERO;
+            self.events = 0;
+        }
+        Some(report)
+    }
+
+    fn gap(&self, start: Instant) -> Option<Duration> {
+        self.last_frame
+            .map(|last| start - last)
+            .filter(|gap| *gap < IDLE_GAP)
+    }
+
+    /// Records a frame that started at `start`, took `work` and was drawn.
     /// `stages` are the event loop's own timings, in order.
     pub(crate) fn record(
         &mut self,
         start: Instant,
-        stages: &[(&str, Duration)],
+        work: Duration,
+        stages: &[(&'static str, Duration)],
         render: &RenderTimings,
         render_total: Duration,
     ) {
-        if !self.enabled {
+        let gap = self.gap(start);
+        self.last_frame = Some(start);
+        if !self.printed {
+            self.events_time = Duration::ZERO;
+            self.events = 0;
             return;
         }
         let now = Instant::now();
-        let work = now - start;
-        let gap = self
-            .last_frame
-            .map(|last| start - last)
-            .filter(|gap| *gap < IDLE_GAP);
-        self.last_frame = Some(start);
 
         self.frames += 1;
         self.work_total += work;
@@ -277,16 +356,13 @@ const MAX_QUERIES: u32 = 1024;
 impl GpuTimer {
     /// The device features the timer can use, out of what the adapter has.
     pub(crate) fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-        if !stats_enabled() {
-            return wgpu::Features::empty();
-        }
         adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES)
     }
 
-    /// `None` when frame stats are off or the GPU has no timestamp queries.
+    /// `None` when the device was not opened with timestamp queries.
     pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
-        if !stats_enabled() || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+        if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
         let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -474,4 +550,45 @@ pub(crate) fn stats_enabled() -> bool {
 /// on every frame.
 pub(crate) fn no_cache_enabled() -> bool {
     std::env::var("MTK_NO_CACHE").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_reports_only_while_watched_and_when_there_is_something_to_tell() {
+        let mut stats = FrameStats::from_env();
+        let start = Instant::now();
+        let work = Duration::from_millis(10);
+        let stages = [("tick", Duration::from_millis(1))];
+        let render = RenderTimings {
+            acquire: Duration::from_millis(4),
+            damage_pct: 25.0,
+            ..Default::default()
+        };
+        let window = || RebuildCause::Window("resized");
+
+        stats.add_rebuild(start, window());
+        assert_eq!(stats.report(start, work, &stages, Some(&render)), None);
+
+        stats.watch(true);
+        let warm_up = stats.report(start, work, &stages, Some(&render));
+        assert_eq!(warm_up, None, "it times the timer");
+        assert_eq!(stats.report(start, work, &stages, None), None);
+
+        stats.add_event(Duration::from_millis(2));
+        stats.add_rebuild(start, window());
+        let undrawn = stats.report(start, work, &stages, None).unwrap();
+        assert_eq!((undrawn.painted, undrawn.work), (None, work));
+        assert_eq!(undrawn.events, Duration::from_millis(2));
+        assert_eq!(undrawn.rebuilds.len(), 1);
+
+        let drawn = stats.report(start, work, &stages, Some(&render)).unwrap();
+        assert_eq!(drawn.painted, Some(0.25));
+        assert_eq!(drawn.work, Duration::from_millis(6));
+        assert_eq!(drawn.wait, Duration::from_millis(4));
+        // Told with the frame before.
+        assert!(drawn.rebuilds.is_empty() && drawn.events.is_zero());
+    }
 }

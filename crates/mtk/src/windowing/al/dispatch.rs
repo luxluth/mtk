@@ -4,15 +4,17 @@
 use super::{Window, scroll::Scrolled};
 use crate::{
     Context,
-    ui::{Event, View, event::EventResult},
+    debugger::RebuildCause,
+    ui::{Event, View, event::EventResult, reactive::Trace},
 };
+use std::time::Instant;
 
 /// What applying messages calls for.
 #[derive(Default)]
 struct Changes {
     any_message: bool,
-    /// A message's command did not skip the rebuild.
-    needs_rebuild: bool,
+    /// How many messages' commands did not skip the rebuild.
+    rebuilding_messages: usize,
 }
 
 impl<S: 'static, V: 'static> Window<S, V>
@@ -22,6 +24,7 @@ where
 {
     pub(super) fn dispatch_and_rebuild(&mut self, mtk_event: Event) {
         let is_tick = matches!(mtk_event, Event::Tick { .. });
+        let event_name = mtk_event.name();
         let mut changes = Changes::default();
 
         // Focus blur on mouse press:
@@ -122,7 +125,7 @@ where
         self.apply_queued_messages(&mut changes);
 
         // Pass 3 - rebuild from root when state changed, or recompose dirty reactive scopes
-        let refreshed = self.refresh(changes.needs_rebuild);
+        let refreshed = self.refresh(&changes, Some(event_name));
 
         if let Some(window) = &self.window
             && (changes.any_message
@@ -142,7 +145,7 @@ where
     pub(super) fn process_pending_messages(&mut self) {
         let mut changes = Changes::default();
         self.apply_queued_messages(&mut changes);
-        if self.refresh(changes.needs_rebuild)
+        if self.refresh(&changes, None)
             && let Some(window) = &self.window
         {
             window.request_redraw();
@@ -169,7 +172,7 @@ where
         for msg in messages {
             let cmd = (self.update_fn)(&mut self.state, msg);
             changes.any_message = true;
-            changes.needs_rebuild |= !cmd.skip_rebuild;
+            changes.rebuilding_messages += usize::from(!cmd.skip_rebuild);
             self.execute_command(cmd);
         }
     }
@@ -182,25 +185,33 @@ where
         }
     }
 
-    /// Brings the elements up to date: all of them if `rebuild`, then the
-    /// scopes whose signals changed. Returns whether there was anything to do.
-    fn refresh(&mut self, rebuild: bool) -> bool {
-        if rebuild {
-            self.rebuild_from_root();
+    /// Brings the elements up to date: all of them if `changes` ask for it,
+    /// then the scopes whose signals changed. Returns whether there was
+    /// anything to do. `event` is what the views answered with messages.
+    fn refresh(&mut self, changes: &Changes, event: Option<&'static str>) -> bool {
+        let count = changes.rebuilding_messages;
+        if count > 0 {
+            self.rebuild_from_root(RebuildCause::Messages { event, count });
         }
         let recompose = self.context.reactive.take_has_dirty();
         if recompose {
+            let start = Instant::now();
             self.view
                 .recompose(&mut self.element, &mut self.context, None, None);
+            let Trace { writes, scopes } = self.context.reactive.take_trace();
+            self.frame_stats
+                .add_rebuild(start, RebuildCause::Signals { writes, scopes });
         }
-        rebuild || recompose
+        count > 0 || recompose
     }
 
     /// Makes a new view of the state, and updates the elements to it.
-    pub(super) fn rebuild_from_root(&mut self) {
+    pub(super) fn rebuild_from_root(&mut self, cause: RebuildCause) {
+        let start = Instant::now();
         let new_view = (self.app_view_fn)(&self.state);
         crate::ui::rebuild_root(&new_view, &*self.view, &mut self.context, &mut self.element);
         *self.view = new_view;
+        self.frame_stats.add_rebuild(start, cause);
     }
 
     #[cfg(feature = "accessibility")]

@@ -207,7 +207,7 @@ A few of the others, all in [`crates/mtk/examples`](https://github.com/luxluth/m
 ## Documentation and tools
 
 - **API documentation:** `cargo doc -p mtk-rs --no-deps --open`
-- **Layout inspector:** turn on the `debugger` feature and call `window.enable_terminal_debugger()` to browse the element tree in your terminal, with the line of code each element comes from. Press `p` to select an element by clicking it in the window.
+- **Layout inspector:** turn on the `debugger` feature and call `window.enable_terminal_debugger()` to browse the element tree in your terminal, with the line of code each element comes from. Press `p` to select an element by clicking it in the window, and `Tab` for the performance view: a graph of the last frames, where their time went, and what caused each rebuild.
 - **Frame times:** run your app with `MTK_FRAME_STATS=1` to print slow frames and where their time went.
 
 ## Built on

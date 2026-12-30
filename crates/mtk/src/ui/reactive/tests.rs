@@ -991,3 +991,35 @@ fn test_memoize_replaces_its_node_in_place() {
     View::<()>::recompose(&view, &mut el, &mut ctx, None, None);
     assert_eq!(texts(&ctx, root), ["a", "c"]);
 }
+
+#[test]
+fn test_trace_tells_the_write_and_what_ran_again() {
+    let mut ctx = Context::new();
+    let n = signal(1i32);
+    let (direct, through) = (n.clone(), n.clone());
+    let is_big = derived(move || through.get() > 10);
+    let view = column((
+        scope(move || text::<_, ()>(direct.get().to_string())),
+        scope(move || text::<_, ()>(is_big.get().to_string())),
+    ));
+    let mut el = View::<()>::build(&view, &mut ctx);
+    let mut write = |ctx: &mut Context, value| {
+        n.set(value);
+        let line = line!() - 1;
+        View::<()>::recompose(&view, &mut el, ctx, None, None);
+        (ctx.reactive.take_trace(), line)
+    };
+
+    let (trace, _) = write(&mut ctx, 2);
+    assert!(trace.writes.is_empty() && trace.scopes.is_empty());
+
+    ctx.reactive.set_tracing(true);
+    for (value, ran) in [(3, 1), (11, 2)] {
+        let (trace, line) = write(&mut ctx, value);
+        assert_eq!(trace.writes.len(), 1, "both scopes went stale by it");
+        assert_eq!(trace.writes[0].file(), file!());
+        assert_eq!(trace.writes[0].line(), line);
+        let count: usize = trace.scopes.iter().map(|run| run.count).sum();
+        assert_eq!(count, ran);
+    }
+}

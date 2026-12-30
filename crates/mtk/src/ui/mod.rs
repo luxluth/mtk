@@ -206,6 +206,30 @@ pub struct KeyEvent {
     pub repeat: bool,
 }
 
+impl Event {
+    /// The name of its variant, for the debugger.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Event::ThemeChanged(_) => "ThemeChanged",
+            Event::WindowTiled(_) => "WindowTiled",
+            Event::CursorMoved { .. } => "CursorMoved",
+            Event::MouseInput { .. } => "MouseInput",
+            Event::StylusInput { .. } => "StylusInput",
+            Event::MouseWheel { .. } => "MouseWheel",
+            Event::KeyboardInput { .. } => "KeyboardInput",
+            Event::Ime(_) => "Ime",
+            Event::Tick { .. } => "Tick",
+            Event::WindowResized(_) => "WindowResized",
+            Event::ThumbScroll { .. } => "ThumbScroll",
+            Event::Scroll { .. } => "Scroll",
+            Event::FocusLost { .. } => "FocusLost",
+            Event::Action { .. } => "Action",
+            Event::Resized { .. } => "Resized",
+            Event::Paste { .. } => "Paste",
+        }
+    }
+}
+
 impl KeyEvent {
     /// Creates a new `KeyEvent` with standard defaults for location and repeat.
     pub fn new(logical_key: winit::keyboard::Key, state: winit::event::ElementState) -> Self {

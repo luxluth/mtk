@@ -5,6 +5,7 @@ use super::{Window, WindowDimension};
 use crate::WindowFrame;
 use crate::{
     Node, TiledEdges,
+    debugger::RebuildCause,
     ui::{Event, View},
     windowing::renderer::Renderer,
 };
@@ -40,7 +41,7 @@ where
     pub(super) fn set_tiled_edges(&mut self, edges: TiledEdges) {
         self.force_redraw = true;
         self.context.window_tiled_edges = edges;
-        self.rebuild_from_root();
+        self.rebuild_from_root(RebuildCause::Window("tiled"));
         self.mark_root_dirty();
         self.dispatch_and_rebuild(Event::WindowTiled(edges));
     }
@@ -50,14 +51,28 @@ where
         event_loop.exit();
     }
 
+    /// Times the frames if the debugger watches them, or if asked to print.
+    fn measure_frames(&mut self) {
+        let watched = self.debug.as_ref().is_some_and(|d| d.watches_frames);
+        self.frame_stats.watch(watched);
+        self.context.reactive.set_tracing(watched);
+        if let Some(renderer) = &mut self.renderer {
+            renderer.set_measuring(self.frame_stats.enabled());
+        }
+    }
+
     /// Does what the debugger asked for, and lets it go once it has quit.
     pub(super) fn run_debugger_commands(&mut self) {
         let Some(debug) = &mut self.debug else {
             return;
         };
         let highlighted = self.context.highlight_node;
+        let watched = debug.watches_frames;
         if !debug.run_commands(&mut self.context) {
             self.debug = None;
+        }
+        if self.debug.as_ref().is_some_and(|d| d.watches_frames) != watched {
+            self.measure_frames();
         }
         if self.context.highlight_node != highlighted
             && let Some(window) = &self.window
@@ -312,7 +327,7 @@ where
             } else {
                 WindowFrame::Square
             };
-            self.rebuild_from_root();
+            self.rebuild_from_root(RebuildCause::Window("frame"));
             self.context.compute_layout(logical_w, logical_h);
         }
 
@@ -331,8 +346,10 @@ where
             event_loop.owned_display_handle(),
             window.clone(),
             self.attr.transparent,
+            self.frame_stats.enabled() || self.debug.is_some(),
         ));
         self.renderer = Some(renderer);
+        self.measure_frames();
 
         #[cfg(feature = "accessibility")]
         {
@@ -347,7 +364,7 @@ where
             }
         }
 
-        self.rebuild_from_root();
+        self.rebuild_from_root(RebuildCause::Window("opened"));
 
         if let Some(theme) = self.context.theme {
             self.dispatch_and_rebuild(Event::ThemeChanged(theme));
@@ -521,7 +538,7 @@ where
                     adapter.set_window_bounds(outer, outer);
                 }
 
-                self.rebuild_from_root();
+                self.rebuild_from_root(RebuildCause::Window("resized"));
 
                 let logical_w = (size.width as f32 / scale_factor).round() as u32;
                 let logical_h = (size.height as f32 / scale_factor).round() as u32;

@@ -4,9 +4,11 @@
 //! W3C Flexbox box model analysis, and source-code location tracking.
 
 use std::borrow::Cow;
+use std::panic::Location;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::effects::Effects;
 use crate::style::{Computed, Constraints, FlexDirection, GridTemplate, LayoutMode, TextStyle};
@@ -163,13 +165,81 @@ impl Context {
         })
     }
 
-    fn debug_name(&self, node: Node) -> Cow<'static, str> {
+    pub(crate) fn debug_name(&self, node: Node) -> Cow<'static, str> {
         match self.get_node_source(node) {
             Some(source) => source.type_name.into(),
             None if node.get_text(self).is_some() => "Text".into(),
             None => "Node".into(),
         }
     }
+}
+
+/// Where one frame's time went, and what was rebuilt since the one before.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FrameReport {
+    /// From the start of the last frame drawn to the start of this one; `None`
+    /// after a rest.
+    pub gap: Option<Duration>,
+    /// Handling events and messages before the frame.
+    pub events: Duration,
+    /// Computing the frame, without `wait`.
+    pub work: Duration,
+    /// Waiting for the screen to be ready for another picture.
+    pub wait: Duration,
+    /// The parts of `work`, in order. They do not quite add up to it.
+    pub stages: Vec<(&'static str, Duration)>,
+    /// How long the GPU took, if it can tell: for a picture a frame or two
+    /// older than this one.
+    pub gpu: Option<Duration>,
+    /// The parts of `gpu`.
+    pub gpu_stages: Vec<(&'static str, Duration)>,
+    /// How much of the window was painted again, from 0 to 1. `None` if the
+    /// frame looked the same as the last, and was not drawn.
+    pub painted: Option<f32>,
+    pub rebuilds: Vec<Rebuild>,
+}
+
+impl FrameReport {
+    /// Whether its work alone misses the next refresh of a 60 Hz screen.
+    pub fn is_slow(&self) -> bool {
+        self.work > crate::windowing::frame_stats::SLOW_WORK
+    }
+}
+
+/// One update of the elements.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rebuild {
+    pub cause: RebuildCause,
+    pub took: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RebuildCause {
+    /// The whole view, after the state got messages.
+    Messages {
+        /// The event the views answered with them, or `None` if they came from
+        /// a command or another thread.
+        event: Option<&'static str>,
+        count: usize,
+    },
+    /// The whole view, after a change of the window.
+    Window(&'static str),
+    /// Only the scopes that read signals written since.
+    Signals {
+        /// Where they were written.
+        writes: Vec<&'static Location<'static>>,
+        /// What ran again; nothing if the scopes were up to date after all.
+        scopes: Vec<ScopeRun>,
+    },
+}
+
+/// A scope that ran again, told by the element it holds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeRun {
+    pub name: Cow<'static, str>,
+    pub source: Option<SourceLocation>,
+    /// How many scopes held such an element.
+    pub count: usize,
 }
 
 /// What the window tells the debugger.
@@ -185,6 +255,9 @@ pub enum DebugEvent {
     /// The element the user clicked after [`DebugCommand::PickNode`], in the
     /// last tree sent; `None` when they gave up with Escape.
     NodePicked(Option<Node>),
+    /// A frame was drawn, or something was rebuilt for nothing. Only after
+    /// [`DebugCommand::WatchFrames`].
+    Frame(Box<FrameReport>),
     /// The window is gone.
     Closed,
 }
@@ -204,6 +277,8 @@ pub enum DebugCommand {
     PickNode,
     /// Stop what [`PickNode`](Self::PickNode) started.
     CancelPick,
+    /// Start or stop timing the frames.
+    WatchFrames(bool),
     /// The debugger quits.
     Detach,
 }

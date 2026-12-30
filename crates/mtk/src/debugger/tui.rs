@@ -1,7 +1,7 @@
 //! Full-featured interactive Ratatui TUI Layout Debugger for MTK.
 //!
 //! Provides mouse clicking, keyboard navigation, collapsible tree hierarchy outliner,
-//! W3C flexbox box model visualization, and source location copying.
+//! box model visualization, source location copying, and a performance view.
 //! Fully theme-agnostic (adapts automatically to both Light and Dark terminal palettes).
 
 use std::borrow::Cow;
@@ -36,6 +36,7 @@ const TREE_INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait for a key before looking for news of the window.
 const INPUT_WAIT: Duration = Duration::from_millis(30);
 
+mod frames;
 mod inspector;
 
 struct TerminalGuard;
@@ -102,6 +103,9 @@ struct TuiAppState {
     properties_area: Rect,
     /// The first line shown of the properties.
     properties_scroll: usize,
+    frames: frames::FramesView,
+    /// The performance view is open, rather than the tree.
+    shows_frames: bool,
 }
 
 impl TuiAppState {
@@ -122,6 +126,8 @@ impl TuiAppState {
             tree_area: Rect::default(),
             properties_area: Rect::default(),
             properties_scroll: 0,
+            frames: Default::default(),
+            shows_frames: false,
         }
     }
 
@@ -344,6 +350,16 @@ impl TuiAppState {
             return true;
         }
 
+        if key.code == KeyCode::Tab && !self.is_picking {
+            self.shows_frames = !self.shows_frames;
+            commander.send(DebugCommand::WatchFrames(self.shows_frames));
+            return true;
+        }
+        if self.shows_frames {
+            self.frames.on_key(key.code);
+            return !matches!(key.code, KeyCode::Char('q' | 'Q'));
+        }
+
         let is_filtered = !self.filter_query.is_empty();
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return false,
@@ -385,6 +401,14 @@ impl TuiAppState {
     }
 
     fn on_mouse(&mut self, mouse: MouseEvent, commander: &DebugCommander) {
+        if self.shows_frames {
+            if let MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left) = mouse.kind
+            {
+                self.frames.click((mouse.column, mouse.row).into());
+            }
+            return;
+        }
         let area = self.tree_area;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -525,12 +549,13 @@ fn run_tui_app(
                 Ok(DebugEvent::NodeInspected(details)) => state.node_inspected(details),
                 Ok(DebugEvent::HoveredNode(node_id)) => state.hovered_node_id = node_id,
                 Ok(DebugEvent::NodePicked(node)) => state.node_picked(node),
+                Ok(DebugEvent::Frame(frame)) => state.frames.push(*frame),
                 Ok(DebugEvent::Closed) | Err(TryRecvError::Disconnected) => return Ok(()),
                 Err(TryRecvError::Empty) => break,
             }
             needs_draw = true;
         }
-        if !tree_requested && last_tree.elapsed() >= TREE_INTERVAL {
+        if !tree_requested && !state.shows_frames && last_tree.elapsed() >= TREE_INTERVAL {
             commander.send(DebugCommand::RequestTree);
             tree_requested = true;
         }
@@ -574,7 +599,11 @@ fn render_ui(f: &mut ratatui::Frame, state: &mut TuiAppState) {
         .split(size);
 
     render_header_bar(f, chunks[0], state);
-    render_main_split(f, chunks[1], state);
+    if state.shows_frames {
+        state.frames.render(f, chunks[1]);
+    } else {
+        render_main_split(f, chunks[1], state);
+    }
     render_status_bar(f, chunks[2], state);
 }
 
@@ -595,7 +624,11 @@ fn render_header_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
         ),
         Span::raw(" "),
         Span::styled(
-            "Layout Inspector TUI",
+            if state.shows_frames {
+                "Performance"
+            } else {
+                "Layout Inspector"
+            },
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -838,6 +871,22 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
             "Click an element in the window to select it",
             &[("Esc", "Cancel")],
         )
+    } else if state.shows_frames {
+        (
+            if state.frames.is_paused() {
+                "Paused"
+            } else {
+                "Live"
+            },
+            &[
+                ("←/→", "Select frame"),
+                ("N/n", "Previous/Next slow one"),
+                ("Esc", "Live"),
+                ("x", "Clear"),
+                ("Tab", "Layout"),
+                ("q", "Quit"),
+            ],
+        )
     } else if state.is_searching {
         (
             "Type a name, a text or a file",
@@ -855,6 +904,7 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
                 ("p", "Pick in window"),
                 ("/", "Search"),
                 ("c", "Copy location"),
+                ("Tab", "Performance"),
                 ("q", "Quit"),
             ]
         } else {

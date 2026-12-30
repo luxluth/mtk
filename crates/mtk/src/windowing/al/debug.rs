@@ -36,6 +36,8 @@ pub(super) struct DebugLink {
     sent_details: Option<Option<Box<NodeDetails>>>,
     hovered: Option<Node>,
     pick: Pick,
+    /// The debugger wants a report of each frame.
+    pub(super) watches_frames: bool,
 }
 
 impl DebugLink {
@@ -48,6 +50,7 @@ impl DebugLink {
             sent_details: None,
             hovered: None,
             pick: Pick::Off,
+            watches_frames: false,
         }
     }
 
@@ -76,6 +79,7 @@ impl DebugLink {
                 Ok(DebugCommand::CancelPick) => {
                     self.stop_picking(ctx);
                 }
+                Ok(DebugCommand::WatchFrames(on)) => self.watches_frames = on,
                 Err(TryRecvError::Empty) => break,
                 Ok(DebugCommand::Detach) | Err(TryRecvError::Disconnected) => {
                     ctx.highlight_node = None;
@@ -174,7 +178,7 @@ impl DebugLink {
         }
     }
 
-    fn send(&self, event: DebugEvent) {
+    pub(super) fn send(&self, event: DebugEvent) {
         // It fails once the debugger quit, which `run_commands` finds out.
         let _ = self.debugger.events.send(event);
     }
@@ -366,6 +370,17 @@ mod tests {
         }
         let gave_up = |e: &DebugEvent| matches!(e, DebugEvent::NodePicked(None));
         assert_eq!(events.try_iter().filter(gave_up).count(), 1);
+    }
+
+    #[test]
+    fn test_frames_are_watched_on_request() {
+        let mut ctx = Context::new();
+        let (mut link, commander, _events) = link();
+        for on in [true, false] {
+            commander.send(DebugCommand::WatchFrames(on));
+            assert!(link.run_commands(&mut ctx));
+            assert_eq!(link.watches_frames, on);
+        }
     }
 
     #[test]

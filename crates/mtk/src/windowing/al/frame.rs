@@ -2,6 +2,7 @@
 
 use super::Window;
 use crate::{
+    debugger::DebugEvent,
     style::Rect,
     ui::{Event, View},
     windowing::frame_stats::RenderTimings,
@@ -47,7 +48,7 @@ where
             && self.context.safe_area != insets
         {
             self.context.safe_area = insets;
-            self.rebuild_from_root();
+            self.rebuild_from_root(crate::debugger::RebuildCause::Window("safe area"));
         }
 
         let (width, height) = logical_size(window);
@@ -67,9 +68,18 @@ where
             h: height,
         });
         let render_list_time = t_render_list.elapsed();
+        // What the debugger costs is not the frame's.
+        let t_debug = Instant::now();
         if let Some(debug) = &mut self.debug {
             debug.publish(&self.context);
         }
+        let debug_time = t_debug.elapsed();
+        let stages = [
+            ("tick", tick_time),
+            ("layout", layout_time),
+            ("post-layout", post_layout_time),
+            ("render-list", render_list_time),
+        ];
 
         let mut render_time = Duration::ZERO;
         let mut render_timings = RenderTimings::default();
@@ -80,6 +90,12 @@ where
                 if !self.context.dirty_accessibility.is_empty() {
                     self.update_accessibility();
                 }
+                self.report_frame(
+                    frame_start,
+                    frame_start.elapsed() - debug_time,
+                    &stages,
+                    None,
+                );
                 return false;
             }
             self.force_redraw = false;
@@ -100,19 +116,28 @@ where
         self.update_accessibility();
 
         if self.frame_stats.enabled() {
-            self.frame_stats.record(
-                frame_start,
-                &[
-                    ("tick", tick_time),
-                    ("layout", layout_time),
-                    ("post-layout", post_layout_time),
-                    ("render-list", render_list_time),
-                ],
-                &render_timings,
-                render_time,
-            );
+            let work = frame_start.elapsed() - debug_time;
+            self.report_frame(frame_start, work, &stages, Some(&render_timings));
+            self.frame_stats
+                .record(frame_start, work, &stages, &render_timings, render_time);
         }
         true
+    }
+
+    /// Tells the debugger of a frame, if it watches them. Without `render`,
+    /// it was not drawn.
+    fn report_frame(
+        &mut self,
+        start: Instant,
+        work: Duration,
+        stages: &[(&'static str, Duration)],
+        render: Option<&RenderTimings>,
+    ) {
+        if let Some(debug) = &self.debug
+            && let Some(report) = self.frame_stats.report(start, work, stages, render)
+        {
+            debug.send(DebugEvent::Frame(Box::new(report)));
+        }
     }
 
     /// Sends the tree to the screen reader, if there is one.

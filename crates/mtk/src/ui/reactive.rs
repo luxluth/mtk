@@ -98,9 +98,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fmt;
 use std::marker::PhantomData;
+use std::panic::Location;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, Weak};
 
+use crate::debugger::ScopeRun;
 use crate::layout::Computed;
 use crate::ui::event::EventResult;
 use crate::ui::{Event, View};
@@ -142,8 +144,20 @@ pub(crate) struct ReactiveRuntime {
     has_dirty: AtomicBool,
     /// How many times a scope was recomposed in this window.
     evaluations: AtomicU64,
+    /// Whether to fill `trace`, for the debugger.
+    tracing: AtomicBool,
+    trace: Mutex<Trace>,
     /// Requests a redraw and wakes the event loop. Unset while there is no surface.
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// What happened since the last [`ReactiveRuntime::take_trace`].
+#[derive(Default)]
+pub(crate) struct Trace {
+    /// Where the signals that made a scope stale were written.
+    pub writes: Vec<&'static Location<'static>>,
+    /// What the scopes that ran again hold.
+    pub scopes: Vec<ScopeRun>,
 }
 
 impl ReactiveRuntime {
@@ -152,13 +166,23 @@ impl ReactiveRuntime {
             dirty_scopes: Mutex::new(HashSet::new()),
             has_dirty: AtomicBool::new(false),
             evaluations: AtomicU64::new(0),
+            tracing: AtomicBool::new(false),
+            trace: Mutex::default(),
             waker: Mutex::new(None),
         }
     }
 
     /// Records `id` as dirty and wakes the window, or leaves the wake-up to the
     /// end of the current [`batch`].
-    pub fn mark_dirty(runtime: &Arc<Self>, id: ScopeId) {
+    ///
+    /// `at` is where the signal was written.
+    pub fn mark_dirty(runtime: &Arc<Self>, id: ScopeId, at: &'static Location<'static>) {
+        if runtime.is_tracing() {
+            let mut trace = lock(&runtime.trace);
+            if !trace.writes.contains(&at) {
+                trace.writes.push(at);
+            }
+        }
         if let Ok(mut dirty) = runtime.dirty_scopes.lock() {
             dirty.insert(id);
         }
@@ -211,6 +235,20 @@ impl ReactiveRuntime {
 
     fn count_evaluation(&self) {
         self.evaluations.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Starts or stops keeping a [`Trace`].
+    pub fn set_tracing(&self, on: bool) {
+        self.tracing.store(on, Ordering::Relaxed);
+        self.take_trace();
+    }
+
+    fn is_tracing(&self) -> bool {
+        self.tracing.load(Ordering::Relaxed)
+    }
+
+    pub fn take_trace(&self) -> Trace {
+        std::mem::take(&mut *lock(&self.trace))
     }
 
     /// Forgets a scope that is being torn down.
@@ -267,7 +305,7 @@ impl Subscribers {
     }
 
     /// Marks every live subscriber stale, after releasing the list.
-    fn notify(&self) {
+    fn notify(&self, at: &'static Location<'static>) {
         let mut live = Vec::new();
         lock(&self.0).retain(|s| {
             let subscription = s.upgrade();
@@ -276,7 +314,7 @@ impl Subscribers {
             alive
         });
         for subscription in live {
-            subscription.mark_stale();
+            subscription.mark_stale(at);
         }
     }
 }
@@ -322,13 +360,13 @@ impl Subscription {
 
     /// Notes that a source may have changed, and passes it on without computing
     /// anything. A subscription already stale has passed it on before.
-    fn mark_stale(&self) {
+    fn mark_stale(&self, at: &'static Location<'static>) {
         if self.state.swap(STALE, Ordering::AcqRel) == STALE {
             return;
         }
         match &self.target {
-            Target::Scope(id, runtime) => ReactiveRuntime::mark_dirty(runtime, *id),
-            Target::Derived(subscribers) => subscribers.notify(),
+            Target::Scope(id, runtime) => ReactiveRuntime::mark_dirty(runtime, *id, at),
+            Target::Derived(subscribers) => subscribers.notify(at),
         }
     }
 
@@ -589,6 +627,7 @@ impl<T: Send + Sync + 'static> Signal<T> {
     }
 
     /// Replaces the value if it compares unequal (`!=`), notifying subscribers.
+    #[track_caller]
     pub fn set(&self, value: T)
     where
         T: PartialEq,
@@ -601,17 +640,18 @@ impl<T: Send + Sync + 'static> Signal<T> {
             *guard = value;
             self.inner.version.fetch_add(1, Ordering::Release);
         }
-        self.inner.subscribers.notify();
+        self.inner.subscribers.notify(Location::caller());
     }
 
     /// Unconditionally replaces the value and notifies all subscribers.
+    #[track_caller]
     pub fn set_unconditional(&self, value: T) {
         {
             let mut guard = self.inner.value.write().unwrap();
             *guard = value;
             self.inner.version.fetch_add(1, Ordering::Release);
         }
-        self.inner.subscribers.notify();
+        self.inner.subscribers.notify(Location::caller());
     }
 
     /// Mutates the value in place and notifies all subscribers, even if `f`
@@ -619,16 +659,18 @@ impl<T: Send + Sync + 'static> Signal<T> {
     ///
     /// `f` runs under the write lock and must not read or write this signal. If
     /// it panics the signal is poisoned, and every later access panics.
+    #[track_caller]
     pub fn update(&self, f: impl FnOnce(&mut T)) {
         {
             let mut guard = self.inner.value.write().unwrap();
             f(&mut guard);
             self.inner.version.fetch_add(1, Ordering::Release);
         }
-        self.inner.subscribers.notify();
+        self.inner.subscribers.notify(Location::caller());
     }
 
     /// Mutates the value in place and notifies subscribers only if `f` returns `true`.
+    #[track_caller]
     pub fn update_if_changed(&self, f: impl FnOnce(&mut T) -> bool) -> bool {
         let changed = {
             let mut guard = self.inner.value.write().unwrap();
@@ -639,7 +681,7 @@ impl<T: Send + Sync + 'static> Signal<T> {
             changed
         };
         if changed {
-            self.inner.subscribers.notify();
+            self.inner.subscribers.notify(Location::caller());
         }
         changed
     }
@@ -896,6 +938,22 @@ pub(crate) fn recompose_in_place<State, V: View<State>>(
         crate::ui::rebuild_root(&new_view, prev_view, ctx, inner_element);
     }
     *prev_view = new_view;
+    if ctx.reactive.is_tracing() {
+        let node = prev_view.get_node(inner_element);
+        let (name, source) = (ctx.debug_name(node), ctx.get_node_source(node));
+        let scopes = &mut lock(&ctx.reactive.trace).scopes;
+        match scopes
+            .iter_mut()
+            .find(|run| run.name == name && run.source == source)
+        {
+            Some(run) => run.count += 1,
+            None => scopes.push(ScopeRun {
+                name,
+                source,
+                count: 1,
+            }),
+        }
+    }
 }
 
 /// A reactive view boundary that tracks [`Signal`] and [`Derived`] reads inside

@@ -63,6 +63,8 @@ pub struct Renderer {
     /// What the last `render` call spent its time on (frame stats).
     pub(crate) timings: crate::windowing::frame_stats::RenderTimings,
     gpu_timer: Option<crate::windowing::frame_stats::GpuTimer>,
+    /// Whether to measure what costs time to measure.
+    measuring: bool,
     _instance: wgpu::Instance,
     window: Arc<dyn Window>,
     pub surface: wgpu::Surface<'static>,
@@ -185,6 +187,7 @@ impl Renderer {
         display: OwnedDisplayHandle,
         window: Arc<dyn Window>,
         transparent: bool,
+        can_measure: bool,
     ) -> Self {
         let size = window.surface_size();
 
@@ -208,8 +211,12 @@ impl Renderer {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("Primary GPU Device"),
                 required_features: wgpu::Features::IMMEDIATES
-                    // GPU frame timing, only when asked for.
-                    | crate::windowing::frame_stats::GpuTimer::wanted_features(&adapter),
+                    // GPU frame timing, only when it may be asked for.
+                    | if can_measure {
+                        crate::windowing::frame_stats::GpuTimer::wanted_features(&adapter)
+                    } else {
+                        wgpu::Features::empty()
+                    },
                 required_limits: adapter.limits(),
                 memory_hints: wgpu::MemoryHints::default(),
                 ..Default::default()
@@ -297,8 +304,6 @@ impl Renderer {
 
         let svg_pool = SvgRasterPool::new(Arc::clone(&window));
 
-        let gpu_timer = crate::windowing::frame_stats::GpuTimer::new(&device, &queue);
-
         Self {
             _instance: instance,
             window,
@@ -319,7 +324,8 @@ impl Renderer {
             textures: Textures::default(),
             image_gpu_cache: HashMap::new(),
             timings: Default::default(),
-            gpu_timer,
+            gpu_timer: None,
+            measuring: false,
             svg_raster_cache: HashMap::new(),
             svg_pool,
             svg_generations: HashMap::new(),
@@ -399,6 +405,17 @@ impl Renderer {
 
     fn configure_surface(&self) {
         self.surface.configure(&self.device, &self.config);
+    }
+
+    /// Starts or stops timing the GPU, which it can only do if it was made
+    /// with `can_measure`.
+    pub fn set_measuring(&mut self, on: bool) {
+        if self.measuring != on {
+            self.measuring = on;
+            self.gpu_timer = on
+                .then(|| crate::windowing::frame_stats::GpuTimer::new(&self.device, &self.queue))
+                .flatten();
+        }
     }
 
     pub fn render(&mut self, context: &crate::Context) -> Option<[f32; 4]> {
@@ -890,7 +907,7 @@ impl Renderer {
     /// Frame stats: how many box quads this frame draws and how much of the
     /// window they cover, counting the margin a shadow adds around a box.
     fn count_quads(&mut self, quads: &[QuadInstance]) {
-        if !crate::windowing::frame_stats::stats_enabled() {
+        if !self.measuring {
             return;
         }
         let window = (self.size.width.max(1) * self.size.height.max(1)) as f32;
