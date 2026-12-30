@@ -172,6 +172,7 @@ fn update(notes: &mut String, msg: Msg) -> Command<Msg> {
 - **Input:** clicks, drags, scrolling, keyboard shortcuts, focus and pen.
 - **Windows:** your own title bar and window controls, with resizing and tiling.
 - **Accessibility:** screen reader support through AccessKit, behind the `accessibility` feature.
+- **Desktop:** the media keys and the system's panel for what plays, and on Linux the theme and title bar buttons the user has set, in the separate [`mtk-platform`](https://github.com/luxluth/mtk/tree/master/crates/mtk-platform) crate.
 
 MTK prefers small pieces that combine well over a large set of finished widgets. The same pieces are public: you can write your own `View`, or work directly with the layout tree and the `Context` behind it.
 

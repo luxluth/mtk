@@ -115,6 +115,44 @@ fn test_window_handle_send_across_threads() {
 }
 
 #[test]
+fn test_system_handle_tells_the_theme_and_the_buttons() {
+    use crate::ui::{ActionButton, ViewEventExt as _};
+
+    let mut window = Window::with(
+        vec![],
+        |state: &mut Vec<Option<Theme>>, theme| state.push(theme),
+        |_: &Vec<Option<Theme>>| text("theme").on_theme_changed(|_, theme| Some(theme)),
+    );
+    let handle = window.system_handle();
+    let layout = ButtonLayout {
+        left: vec![ActionButton::Close],
+        right: vec![],
+    };
+
+    let sent = layout.clone();
+    std::thread::spawn(move || {
+        for event in [
+            SystemEvent::Theme(Some(Theme::Dark)),
+            SystemEvent::Theme(None),
+            SystemEvent::ButtonLayout(sent),
+        ] {
+            assert!(handle.send(event).is_ok());
+        }
+    })
+    .join()
+    .unwrap();
+    window.process_pending_messages();
+
+    assert_eq!(window.state, [Some(Theme::Dark), None]);
+    assert_eq!(window.context.theme(), None);
+    assert_eq!(window.context.button_layout(), &layout);
+
+    let handle = window.system_handle();
+    drop(window);
+    assert!(handle.send(SystemEvent::Theme(None)).is_err());
+}
+
+#[test]
 fn test_window_command_sync_perform() {
     #[derive(Debug, PartialEq, Eq)]
     enum TestMsg {

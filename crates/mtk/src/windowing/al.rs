@@ -19,7 +19,7 @@ use winit::{
 use crate::{
     Context, Node, TextStyle,
     command::{Command, IntoCommand},
-    ui::View,
+    ui::{ButtonLayout, Theme, View},
     windowing::renderer::Renderer,
 };
 
@@ -45,12 +45,47 @@ impl<Msg: 'static + Send> WindowHandle<Msg> {
     /// Sends a message from any thread to the UI event loop, triggering `update` and view diffing.
     pub fn send(&self, msg: Msg) -> Result<(), Msg> {
         self.tx.send(msg).map_err(|e| e.0)?;
-        if let Ok(guard) = self.proxy.lock()
-            && let Some(proxy) = guard.as_ref()
-        {
-            proxy.wake_up();
-        }
+        wake_up(&self.proxy);
         Ok(())
+    }
+}
+
+/// What the desktop is set to. See [`SystemHandle`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemEvent {
+    /// The theme the user prefers, or `None` without a preference. Views hear
+    /// of it with [`on_theme_changed`](crate::ui::ViewEventExt::on_theme_changed).
+    Theme(Option<Theme>),
+    /// Where title bars have their buttons. Those of
+    /// [`system_buttons`](crate::ui::ActionButtons::system_buttons) follow it.
+    ButtonLayout(ButtonLayout),
+}
+
+/// Tells a window, from any thread, what the desktop is set to.
+///
+/// MTK knows by itself what the windowing system tells it: the theme on
+/// Windows and macOS, and nothing on Linux. The `mtk-platform` crate finds the
+/// rest there, and tells it through this handle, as anything else may.
+#[derive(Clone)]
+pub struct SystemHandle {
+    tx: Sender<SystemEvent>,
+    proxy: Arc<Mutex<Option<EventLoopProxy>>>,
+}
+
+impl SystemHandle {
+    /// Fails once the window is gone.
+    pub fn send(&self, event: SystemEvent) -> Result<(), SystemEvent> {
+        self.tx.send(event).map_err(|e| e.0)?;
+        wake_up(&self.proxy);
+        Ok(())
+    }
+}
+
+fn wake_up(proxy: &Mutex<Option<EventLoopProxy>>) {
+    if let Ok(guard) = proxy.lock()
+        && let Some(proxy) = guard.as_ref()
+    {
+        proxy.wake_up();
     }
 }
 
@@ -61,6 +96,8 @@ where
 {
     msg_tx: Sender<V::Message>,
     msg_rx: Receiver<V::Message>,
+    system_tx: Sender<SystemEvent>,
+    system_rx: Receiver<SystemEvent>,
     event_proxy: Arc<Mutex<Option<EventLoopProxy>>>,
     renderer: Option<Renderer>,
 
@@ -112,6 +149,7 @@ where
         F: FnMut(&S) -> V + 'static,
     {
         let (msg_tx, msg_rx) = channel();
+        let (system_tx, system_rx) = channel();
         let event_proxy = Arc::new(Mutex::new(None));
 
         #[cfg(feature = "accessibility")]
@@ -165,6 +203,8 @@ where
         Self {
             msg_tx,
             msg_rx,
+            system_tx,
+            system_rx,
             event_proxy,
             renderer: None,
             window: None,
@@ -201,6 +241,14 @@ where
         }
     }
 
+    /// Returns a [`SystemHandle`], to tell this window what the desktop is set to.
+    pub fn system_handle(&self) -> SystemHandle {
+        SystemHandle {
+            tx: self.system_tx.clone(),
+            proxy: self.event_proxy.clone(),
+        }
+    }
+
     /// Executes a [`Command`] synchronously and/or asynchronously against this window.
     pub fn execute_command(&mut self, cmd: Command<V::Message>) {
         if cmd.is_empty() {
@@ -224,11 +272,7 @@ where
     pub fn enable_terminal_debugger(&mut self) -> &mut Self {
         let proxy = self.event_proxy.clone();
         let debugger = crate::debugger::TerminalDebugger::spawn(move || {
-            if let Ok(guard) = proxy.lock()
-                && let Some(proxy) = guard.as_ref()
-            {
-                proxy.wake_up();
-            }
+            wake_up(&proxy);
         });
         self.debug = Some(debug::DebugLink::new(debugger));
         self

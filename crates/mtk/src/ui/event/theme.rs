@@ -27,7 +27,7 @@ impl<State, V, F> ThemeHandler<State, V, F> {
 impl<State, V: View<State>, F> View<State> for ThemeHandler<State, V, F>
 where
     V::Message: 'static,
-    F: Fn(&State, ::winit::window::Theme) -> Option<V::Message> + 'static,
+    F: Fn(&State, Option<::winit::window::Theme>) -> Option<V::Message> + 'static,
 {
     type Element = V::Element;
     type Message = V::Message;

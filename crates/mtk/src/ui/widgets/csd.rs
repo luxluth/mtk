@@ -48,6 +48,48 @@ pub enum ActionButton {
     Close,
 }
 
+/// The buttons at each end of a title bar, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ButtonLayout {
+    pub left: Vec<ActionButton>,
+    pub right: Vec<ActionButton>,
+}
+
+impl ButtonLayout {
+    pub fn side(&self, side: ButtonSide) -> &[ActionButton] {
+        match side {
+            ButtonSide::Left => &self.left,
+            ButtonSide::Right => &self.right,
+        }
+    }
+}
+
+impl Default for ButtonLayout {
+    /// Where the operating system usually has them: on the left on macOS, on
+    /// the right elsewhere.
+    fn default() -> Self {
+        use ActionButton::{Close, Expand, Hide};
+        if cfg!(target_os = "macos") {
+            Self {
+                left: vec![Close, Hide, Expand],
+                right: vec![],
+            }
+        } else {
+            Self {
+                left: vec![],
+                right: vec![Hide, Expand, Close],
+            }
+        }
+    }
+}
+
+/// An end of a title bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonSide {
+    Left,
+    Right,
+}
+
 /// The look of an [`ActionButtons`] group.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ActionButtonsStyle {
@@ -71,6 +113,8 @@ type ButtonElement = ((Node, ((SvgElement, StyledViewState),)), StyledViewState)
 /// Each button leverages [`StyledView`] for hardware-accelerated animated transitions on hover and active click.
 pub struct ActionButtons<Msg> {
     pub(crate) buttons: Vec<ActionButton>,
+    /// The side of the desktop's layout to show, in place of `buttons`.
+    pub(crate) system_side: Option<ButtonSide>,
     pub(crate) button_style: ActionButtonsStyle,
     pub(crate) circle_size: f32,
     pub(crate) icon_size: f32,
@@ -92,6 +136,7 @@ impl<Msg> ActionButtons<Msg> {
                 ActionButton::Expand,
                 ActionButton::Close,
             ],
+            system_side: None,
             button_style: ActionButtonsStyle::default(),
             circle_size: 20.0,
             icon_size: 10.0,
@@ -164,7 +209,65 @@ impl<Msg: Clone> ActionButtons<Msg> {
     /// ```
     pub fn buttons(mut self, buttons: &[ActionButton]) -> Self {
         self.buttons = buttons.iter().copied().take(3).collect();
+        self.system_side = None;
         self
+    }
+
+    /// Shows the buttons the desktop has on this `side` of its title bars, in place of
+    /// [`buttons`](Self::buttons), and follows it when they move. Put a group at each end of the
+    /// header: one of them is often empty.
+    ///
+    /// On Linux, only the settings of the `mtk-platform` crate tell where the desktop has them.
+    /// Without it, and on the other systems, they are where [`ButtonLayout::default`] says.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # use mtk::*;
+    /// # use mtk::ui::*;
+    /// # use mtk::ui::widgets::*;
+    /// # fn _doc() -> impl View<(), Message = ()> {
+    /// row((
+    ///     action_buttons().system_buttons(ButtonSide::Left),
+    ///     spacer(),
+    ///     action_buttons().system_buttons(ButtonSide::Right),
+    /// ))
+    /// # }
+    /// ```
+    pub fn system_buttons(mut self, side: ButtonSide) -> Self {
+        self.system_side = Some(side);
+        self
+    }
+
+    fn shown_buttons(&self, ctx: &Context) -> Vec<ActionButton> {
+        match self.system_side {
+            Some(side) => ctx.button_layout().side(side).to_vec(),
+            None => self.buttons.clone(),
+        }
+    }
+
+    /// Makes the buttons of `element` anew.
+    fn replace_slots(
+        &self,
+        buttons: &[ActionButton],
+        ctx: &mut Context,
+        element: &mut ActionButtonsElement<Msg>,
+    ) where
+        Msg: 'static,
+    {
+        for mut slot in element.slots.drain(..) {
+            View::<()>::teardown(&slot.view, ctx, &mut slot.element);
+        }
+        for &kind in buttons {
+            let view = self.create_button_view(kind, element.is_maximized, false);
+            let btn_element = View::<()>::build(&view, ctx);
+            let btn_node = View::<()>::get_node(&view, &btn_element);
+            element.container_node.append(ctx, btn_node);
+            element.slots.push(ButtonSlot {
+                kind,
+                view,
+                element: btn_element,
+            });
+        }
     }
 
     /// Sets the look of the buttons (defaults to [`ActionButtonsStyle::Circles`]).
@@ -373,6 +476,12 @@ pub struct ActionButtonsElement<Msg> {
     is_maximized: bool,
 }
 
+impl<Msg> ActionButtonsElement<Msg> {
+    fn shows(&self, buttons: &[ActionButton]) -> bool {
+        self.slots.iter().map(|slot| &slot.kind).eq(buttons)
+    }
+}
+
 /// Backward compatibility alias.
 pub type WindowControlsElement<Msg> = ActionButtonsElement<Msg>;
 
@@ -389,26 +498,13 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
         self.apply_container_style(ctx, container_node);
 
         let is_maximized = ctx.is_window_maximized();
-        let mut slots = Vec::with_capacity(self.buttons.len());
-
-        for &kind in &self.buttons {
-            let view = self.create_button_view(kind, is_maximized, false);
-            let element = View::<State>::build(&view, ctx);
-            let btn_node = View::<State>::get_node(&view, &element);
-            container_node.append(ctx, btn_node);
-
-            slots.push(ButtonSlot {
-                kind,
-                view,
-                element,
-            });
-        }
-
-        ActionButtonsElement {
+        let mut element = ActionButtonsElement {
             container_node,
-            slots,
+            slots: Vec::new(),
             is_maximized,
-        }
+        };
+        self.replace_slots(&self.shown_buttons(ctx), ctx, &mut element);
+        element
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
@@ -420,31 +516,9 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
         let current_max = ctx.is_window_maximized();
         element.is_maximized = current_max;
 
-        let buttons_changed = style_changed
-            || element.slots.len() != self.buttons.len()
-            || element
-                .slots
-                .iter()
-                .zip(&self.buttons)
-                .any(|(slot, &kind)| slot.kind != kind);
-
-        if buttons_changed {
-            for mut slot in element.slots.drain(..) {
-                View::<State>::teardown(&slot.view, ctx, &mut slot.element);
-            }
-
-            for &kind in &self.buttons {
-                let view = self.create_button_view(kind, current_max, false);
-                let btn_element = View::<State>::build(&view, ctx);
-                let btn_node = View::<State>::get_node(&view, &btn_element);
-                element.container_node.append(ctx, btn_node);
-
-                element.slots.push(ButtonSlot {
-                    kind,
-                    view,
-                    element: btn_element,
-                });
-            }
+        let buttons = self.shown_buttons(ctx);
+        if style_changed || !element.shows(&buttons) {
+            self.replace_slots(&buttons, ctx, element);
         } else {
             for slot in &mut element.slots {
                 let is_hovered = slot.element.1.is_hovered;
@@ -474,6 +548,16 @@ impl<State, Msg: Clone + 'static> View<State> for ActionButtons<Msg> {
         event: Event,
         ctx: &mut Context,
     ) -> (EventResult, Option<Self::Message>) {
+        // Not left to a rebuild, which a memoized view would not pass on.
+        if let Event::ButtonLayoutChanged = event {
+            let buttons = self.shown_buttons(ctx);
+            if !element.shows(&buttons) {
+                self.replace_slots(&buttons, ctx, element);
+                ctx.request_frame();
+            }
+            return (EventResult::Ignored, None);
+        }
+
         for slot in &mut element.slots {
             let slot_node = View::<State>::get_node(&slot.view, &slot.element);
             let was_active = slot.element.1.is_active;

@@ -177,6 +177,42 @@ fn test_action_buttons_rebuild_updates_buttons_and_order() {
     View::<()>::teardown(&empty, &mut ctx, &mut element);
 }
 
+/// The buttons follow the desktop from an event alone: a memoized view does not
+/// pass a rebuild on.
+#[test]
+fn test_system_buttons_follow_the_layout() {
+    use ActionButton::{Close, Expand, Hide};
+
+    let mut ctx = Context::new();
+    ctx.button_layout = ButtonLayout {
+        left: vec![],
+        right: vec![Hide, Expand, Close],
+    };
+    let groups = [ButtonSide::Left, ButtonSide::Right]
+        .map(|side| action_buttons::<TestMsg>().system_buttons(side));
+    let own = action_buttons::<TestMsg>().buttons(&[Hide]);
+    let mut elements = [&groups[0], &groups[1], &own].map(|b| View::<()>::build(b, &mut ctx));
+
+    let kinds = |elements: &[ActionButtonsElement<TestMsg>; 3]| {
+        elements
+            .each_ref()
+            .map(|e| e.slots.iter().map(|s| s.kind).collect::<Vec<_>>())
+    };
+    let right = vec![Hide, Expand, Close];
+    assert_eq!(kinds(&elements), [vec![], right, vec![Hide]]);
+
+    ctx.button_layout = ButtonLayout {
+        left: vec![Close],
+        right: vec![Expand],
+    };
+    for (buttons, element) in [&groups[0], &groups[1], &own].iter().zip(&mut elements) {
+        let _ =
+            View::<()>::handle_event(*buttons, element, &(), Event::ButtonLayoutChanged, &mut ctx);
+        assert_eq!(element.container_node.children(&ctx), slot_nodes(element));
+    }
+    assert_eq!(kinds(&elements), [vec![Close], vec![Expand], vec![Hide]]);
+}
+
 #[test]
 fn test_action_buttons_default_blend_in() {
     let mut ctx = Context::new();

@@ -187,10 +187,14 @@ pub trait ViewEventExt<State>: View<State> + Sized {
         self.on_focus_lost(handler)
     }
 
-    /// Attaches an OS theme change listener fired when the system switches between Light and Dark mode.
+    /// Attaches an OS theme change listener fired when the window opens, if the theme is known then,
+    /// and when the system switches between Light and Dark mode.
+    ///
+    /// It is given `None` when the user has no preference. On Linux, only the settings of the
+    /// `mtk-platform` crate tell the theme: see [`SystemHandle`](crate::windowing::SystemHandle).
     fn on_theme_changed<F>(self, handler: F) -> ThemeHandler<State, Self, F>
     where
-        F: Fn(&State, ::winit::window::Theme) -> Option<Self::Message> + 'static,
+        F: Fn(&State, Option<::winit::window::Theme>) -> Option<Self::Message> + 'static,
     {
         ThemeHandler::new(self, handler)
     }

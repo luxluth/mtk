@@ -49,18 +49,18 @@ pub use crate::ui::widgets::{
 };
 pub use crate::ui::{
     ActionButton, ActionButtons, ActionButtonsElement, ActionButtonsStyle, Adaptive,
-    AdaptiveElement, BoxedElement, BoxedView, BoxedViewExt, CsdFrame, CsdFrameElement, CsdFrameExt,
-    Derived, DerivedId, DragContext, DragPhase, Either, Focusable, FocusableExt, KeyEvent,
-    KeyEventContext, Keyed, KeyedViewSequence, Motion, MotionOffset, MouseActionKind,
-    MouseEventContext, MouseHandler, OsDraggable, OsDraggableElement, OsDraggableExt, Overlay,
-    OverlayElement, OverlayPlacement, PageTransition, Presence, PresenceViewExt, ResizeElement,
-    ResizeHandler, Router, Scope, ScopeElement, ScopeId, ScrollContext, ScrollHandler,
-    ScrollSource, Signal, SignalId, Stateful, StatefulElement, ThumbScrollContext,
-    ThumbScrollHandler, Transition, TransitionOrder, ViewEitherExt, ViewEventExt, ViewOverlayExt,
-    ViewStyleExt, WheelContext, WheelHandler, WindowControls, WindowControlsElement,
-    action_buttons, adaptive, batch, boxed, compute_overlay_position, csd_frame, derived, either,
-    keyed, keyed_sequence, os_draggable, overlay, presence, router, scope, signal, stateful,
-    untracked, window_controls,
+    AdaptiveElement, BoxedElement, BoxedView, BoxedViewExt, ButtonLayout, ButtonSide, CsdFrame,
+    CsdFrameElement, CsdFrameExt, Derived, DerivedId, DragContext, DragPhase, Either, Focusable,
+    FocusableExt, KeyEvent, KeyEventContext, Keyed, KeyedViewSequence, Motion, MotionOffset,
+    MouseActionKind, MouseEventContext, MouseHandler, OsDraggable, OsDraggableElement,
+    OsDraggableExt, Overlay, OverlayElement, OverlayPlacement, PageTransition, Presence,
+    PresenceViewExt, ResizeElement, ResizeHandler, Router, Scope, ScopeElement, ScopeId,
+    ScrollContext, ScrollHandler, ScrollSource, Signal, SignalId, Stateful, StatefulElement,
+    ThumbScrollContext, ThumbScrollHandler, Transition, TransitionOrder, ViewEitherExt,
+    ViewEventExt, ViewOverlayExt, ViewStyleExt, WheelContext, WheelHandler, WindowControls,
+    WindowControlsElement, action_buttons, adaptive, batch, boxed, compute_overlay_position,
+    csd_frame, derived, either, keyed, keyed_sequence, os_draggable, overlay, presence, router,
+    scope, signal, stateful, untracked, window_controls,
 };
 pub use accesskit::{Action, ActionData, ActionRequest, Role, TreeUpdate};
 use std::cell::RefCell;
@@ -206,6 +206,7 @@ pub struct Context {
     /// it for a drag of its content.
     pub(crate) drag_claimed: bool,
     pub theme: Option<Theme>,
+    pub(crate) button_layout: ButtonLayout,
     pub(crate) reactive: Arc<crate::ui::reactive::ReactiveRuntime>,
     pub(crate) close_requested: bool,
     pub window_tiled_override: Option<bool>,
@@ -311,6 +312,7 @@ impl Context {
             wheel_claimed_by: None,
             drag_claimed: false,
             theme: None,
+            button_layout: ButtonLayout::default(),
             reactive: Arc::new(crate::ui::reactive::ReactiveRuntime::new()),
             close_requested: false,
             window_tiled_override: None,
@@ -726,6 +728,12 @@ impl Context {
     /// Returns the active operating system theme (Light or Dark), if reported by the windowing backend.
     pub fn theme(&self) -> Option<Theme> {
         self.theme
+    }
+
+    /// Returns where the desktop puts the buttons of its title bars, or where the operating system
+    /// usually does if nothing told.
+    pub fn button_layout(&self) -> &ButtonLayout {
+        &self.button_layout
     }
 
     /// Requests asynchronous retrieval of text from the operating system clipboard.

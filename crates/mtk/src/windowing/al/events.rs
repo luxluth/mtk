@@ -1,12 +1,12 @@
 //! Answers the event loop: the window's creation, its input, and its closing.
 
-use super::{Window, WindowDimension};
+use super::{SystemEvent, Window, WindowDimension};
 #[cfg(target_os = "windows")]
 use crate::WindowFrame;
 use crate::{
     Node, TiledEdges,
     debugger::RebuildCause,
-    ui::{Event, View},
+    ui::{Event, Theme, View},
     windowing::renderer::Renderer,
 };
 use std::{sync::Arc, time::Instant};
@@ -44,6 +44,28 @@ where
         self.rebuild_from_root(RebuildCause::Window("tiled"));
         self.mark_root_dirty();
         self.dispatch_and_rebuild(Event::WindowTiled(edges));
+    }
+
+    fn set_theme(&mut self, theme: Option<Theme>) {
+        self.force_redraw = true;
+        self.context.theme = theme;
+        self.mark_root_dirty();
+        self.dispatch_and_rebuild(Event::ThemeChanged(theme));
+    }
+
+    pub(super) fn apply_system_event(&mut self, event: SystemEvent) {
+        match event {
+            SystemEvent::Theme(theme) => self.set_theme(theme),
+            SystemEvent::ButtonLayout(layout) => {
+                self.force_redraw = true;
+                self.context.button_layout = layout;
+                self.mark_root_dirty();
+                self.dispatch_and_rebuild(Event::ButtonLayoutChanged);
+            }
+        }
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
     }
 
     /// Closes the window.
@@ -303,7 +325,9 @@ where
 
         let scale_factor = window.scale_factor() as f32;
         self.context.scale_factor = scale_factor;
-        self.context.theme = window.theme();
+        // Where the windowing system does not know, a `SystemHandle` may have
+        // told already.
+        self.context.theme = window.theme().or(self.context.theme);
 
         #[cfg(target_os = "android")]
         if let Some(insets) = known_content_insets(&*window, scale_factor) {
@@ -369,7 +393,7 @@ where
         self.rebuild_from_root(RebuildCause::Window("opened"));
 
         if let Some(theme) = self.context.theme {
-            self.dispatch_and_rebuild(Event::ThemeChanged(theme));
+            self.dispatch_and_rebuild(Event::ThemeChanged(Some(theme)));
         }
 
         window.request_redraw();
@@ -500,11 +524,7 @@ where
                 window.request_redraw();
             }
             WindowEvent::ThemeChanged(theme) => {
-                self.force_redraw = true;
-                self.context.theme = Some(theme);
-                self.mark_root_dirty();
-                let mtk_event = Event::ThemeChanged(theme);
-                self.dispatch_and_rebuild(mtk_event);
+                self.set_theme(Some(theme));
                 window.request_redraw();
             }
             WindowEvent::Tiled(edges) => {

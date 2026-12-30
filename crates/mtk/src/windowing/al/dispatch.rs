@@ -143,6 +143,9 @@ where
 
     /// Applies the messages other threads and commands sent.
     pub(super) fn process_pending_messages(&mut self) {
+        while let Ok(event) = self.system_rx.try_recv() {
+            self.apply_system_event(event);
+        }
         let mut changes = Changes::default();
         self.apply_queued_messages(&mut changes);
         if self.refresh(&changes, None)
