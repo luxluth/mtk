@@ -28,7 +28,7 @@ pub use crate::colors::{
     Background, Color, ColorStop, LinearGradient, ParseColorError, RadialGradient,
 };
 pub use crate::command::{Command, IntoCommand};
-pub use crate::debugger::{LayoutSnapshot, NodeDebugInfo, SourceLocation};
+pub use crate::debugger::{LayoutSnapshot, NodeDebugInfo, NodeDetails, SourceLocation};
 pub use crate::effects::{
     BackgroundClip, Border, BoxShadow, Effects, FocusRing, Radius, Transform, TransformParts,
 };
@@ -1628,86 +1628,6 @@ impl Context {
             count += self.count_children_recursive(child);
         }
         count
-    }
-
-    /// Builds a hierarchical debug snapshot of the entire layout tree for inspector frontends.
-    pub fn build_debug_snapshot(
-        &self,
-        viewport_w: f32,
-        viewport_h: f32,
-        hovered_node: Option<Node>,
-    ) -> LayoutSnapshot {
-        let root = self.root_node().and_then(|r| self.build_node_debug_info(r));
-        let total_nodes = self.count_nodes();
-        LayoutSnapshot {
-            root,
-            total_nodes,
-            viewport_w,
-            viewport_h,
-            hovered_node,
-        }
-    }
-
-    fn build_node_debug_info(&self, node: Node) -> Option<NodeDebugInfo> {
-        let computed = node.get_computed(self)?;
-        let constraints = node.get_constraints(self);
-        let source = self.get_node_source(node);
-        let text = node.get_text(self).map(|s| s.to_string());
-
-        let name = if let Some(src) = source {
-            src.type_name.to_string()
-        } else if text.is_some() {
-            "Text".to_string()
-        } else {
-            format!("Node(#{})", node.id())
-        };
-
-        let metrics = if let Some(cons) = constraints {
-            crate::debugger::NodeBoxMetrics {
-                x: computed.x,
-                y: computed.y,
-                w: computed.w,
-                h: computed.h,
-                content_w: computed.content_w,
-                content_h: computed.content_h,
-                pad_top: computed.padding.top,
-                pad_bottom: computed.padding.bottom,
-                pad_left: computed.padding.left,
-                pad_right: computed.padding.right,
-                border_top: computed.border.top,
-                border_bottom: computed.border.bottom,
-                border_left: computed.border.left,
-                border_right: computed.border.right,
-                flex_direction: format!("{:?}", cons.flex_direction),
-                flex_grow: cons.flex_grow,
-                flex_shrink: cons.flex_shrink,
-            }
-        } else {
-            crate::debugger::NodeBoxMetrics {
-                x: computed.x,
-                y: computed.y,
-                w: computed.w,
-                h: computed.h,
-                content_w: computed.content_w,
-                content_h: computed.content_h,
-                ..Default::default()
-            }
-        };
-
-        let children = node
-            .children(self)
-            .into_iter()
-            .filter_map(|c| self.build_node_debug_info(c))
-            .collect();
-
-        Some(NodeDebugInfo {
-            id: node,
-            name,
-            source,
-            metrics,
-            text,
-            children,
-        })
     }
 
     /// Requests the application window / event loop to terminate gracefully.

@@ -2,7 +2,6 @@
 
 use super::Window;
 use crate::{
-    debugger::{DebugCommand, DebugEvent},
     style::Rect,
     ui::{Event, View},
     windowing::frame_stats::RenderTimings,
@@ -22,7 +21,6 @@ where
     /// screen, and the last frame stays.
     pub(super) fn draw_frame(&mut self, window: &dyn WinitWindow) -> bool {
         let frame_start = Instant::now();
-        self.run_debugger_commands(window);
 
         // Windows does not say when it snaps a window: look at each frame.
         #[cfg(target_os = "windows")]
@@ -60,7 +58,6 @@ where
         let t_post = Instant::now();
         self.settle_layout(width, height);
         let post_layout_time = t_post.elapsed();
-        self.send_debugger_snapshot(width, height);
 
         let t_render_list = Instant::now();
         self.context.build_render_list(Rect {
@@ -70,6 +67,9 @@ where
             h: height,
         });
         let render_list_time = t_render_list.elapsed();
+        if let Some(debug) = &mut self.debug {
+            debug.publish(&self.context);
+        }
 
         let mut render_time = Duration::ZERO;
         let mut render_timings = RenderTimings::default();
@@ -139,31 +139,6 @@ where
                 break;
             }
             self.context.compute_layout(width, height);
-        }
-    }
-
-    /// Does what the terminal debugger asked for since the last frame.
-    fn run_debugger_commands(&mut self, window: &dyn WinitWindow) {
-        while let Some(Ok(command)) = self.debug_rx_cmd.as_ref().map(|rx| rx.try_recv()) {
-            match command {
-                DebugCommand::HighlightNode(node) => {
-                    self.context.highlight_node = node;
-                }
-                DebugCommand::RequestSnapshot => {
-                    let (width, height) = logical_size(window);
-                    self.context.compute_layout(width, height);
-                    self.send_debugger_snapshot(width, height);
-                }
-            }
-        }
-    }
-
-    fn send_debugger_snapshot(&mut self, width: f32, height: f32) {
-        if let Some(tx) = &self.debug_tx {
-            let snapshot = self
-                .context
-                .build_debug_snapshot(width, height, self.hovered_node);
-            let _ = tx.send(DebugEvent::LayoutUpdated(Box::new(snapshot)));
         }
     }
 }

@@ -5,7 +5,6 @@ use super::{Window, WindowDimension};
 use crate::WindowFrame;
 use crate::{
     Node, TiledEdges,
-    debugger::DebugEvent,
     ui::{Event, View},
     windowing::renderer::Renderer,
 };
@@ -47,13 +46,22 @@ where
 
     /// Closes the window.
     fn close(&self, event_loop: &dyn ActiveEventLoop) {
-        self.tell_debugger(DebugEvent::Closed);
         event_loop.exit();
     }
 
-    fn tell_debugger(&self, event: DebugEvent) {
-        if let Some(tx) = &self.debug_tx {
-            let _ = tx.send(event);
+    /// Does what the debugger asked for, and lets it go once it has quit.
+    fn run_debugger_commands(&mut self) {
+        let Some(debug) = &mut self.debug else {
+            return;
+        };
+        let highlighted = self.context.highlight_node;
+        if !debug.run_commands(&mut self.context) {
+            self.debug = None;
+        }
+        if self.context.highlight_node != highlighted
+            && let Some(window) = &self.window
+        {
+            window.request_redraw();
         }
     }
 
@@ -73,9 +81,10 @@ where
     /// The pointer left the window: nothing is under it anymore.
     pub(super) fn pointer_left(&mut self) {
         self.pointer_outside = true;
-        self.hovered_node = None;
         self.pointer_hits.clear();
-        self.tell_debugger(DebugEvent::HoveredNode(None));
+        if let Some(debug) = &mut self.debug {
+            debug.hover(None);
+        }
         self.end_hover_outside();
     }
 
@@ -317,11 +326,7 @@ where
             window.request_redraw();
         }
 
-        if self.debug_tx.is_some()
-            && let Some(window) = &self.window
-        {
-            window.request_redraw();
-        }
+        self.run_debugger_commands();
     }
 
     fn device_event(
@@ -505,10 +510,8 @@ where
                 let hit_nodes = self.pointer_targets();
 
                 self.pointer_hits.clone_from(&hit_nodes);
-                let hit_top = hit_nodes.first().copied();
-                if self.hovered_node != hit_top {
-                    self.hovered_node = hit_top;
-                    self.tell_debugger(DebugEvent::HoveredNode(hit_top));
+                if let Some(debug) = &mut self.debug {
+                    debug.hover(hit_nodes.first().copied());
                 }
 
                 if let PointerSource::TabletTool { kind, data } = &source {

@@ -4,11 +4,12 @@
 //! W3C flexbox box model visualization, and source location copying.
 //! Fully theme-agnostic (adapts automatically to both Light and Dark terminal palettes).
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::stdout;
-use std::sync::mpsc::{Receiver, Sender};
-use std::thread;
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyModifiers, MouseButton,
@@ -26,8 +27,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::Node;
+use crate::style::Computed;
 
-use super::{DebugCommand, DebugEvent, LayoutSnapshot, NodeBoxMetrics, NodeDebugInfo};
+use super::{DebugCommand, DebugCommander, DebugEvent, LayoutSnapshot, NodeDebugInfo, NodeDetails};
+
+/// The shortest time between two trees: a window that never rests would
+/// otherwise copy its tree at every frame.
+const TREE_INTERVAL: Duration = Duration::from_millis(100);
+/// How long to wait for a key before looking for news of the window.
+const INPUT_WAIT: Duration = Duration::from_millis(30);
 
 struct TerminalGuard;
 
@@ -44,21 +52,26 @@ impl Drop for TerminalGuard {
 }
 
 /// Spawns the interactive Ratatui TUI debugger on a background thread.
-pub fn spawn_tui_debugger(rx_event: Receiver<DebugEvent>, tx_cmd: Sender<DebugCommand>) {
+pub fn spawn_tui_debugger(
+    rx_event: Receiver<DebugEvent>,
+    commander: DebugCommander,
+) -> JoinHandle<()> {
     thread::Builder::new()
         .name("mtk-tui-debugger".into())
         .spawn(move || {
-            if let Err(e) = run_tui_app(rx_event, tx_cmd) {
+            let result = run_tui_app(rx_event, &commander);
+            commander.send(DebugCommand::Detach);
+            if let Err(e) = result {
                 eprintln!("[MTK TUI Debugger] Exited with error: {e}");
             }
         })
-        .expect("Failed to spawn TUI debugger thread");
+        .expect("Failed to spawn TUI debugger thread")
 }
 
 #[derive(Clone, Debug)]
 struct FlatTreeItem {
     id: Node,
-    name: String,
+    name: Cow<'static, str>,
     depth: usize,
     has_children: bool,
     is_collapsed: bool,
@@ -70,6 +83,8 @@ struct FlatTreeItem {
 struct TuiAppState {
     snapshot: Option<LayoutSnapshot>,
     selected_node_id: Option<Node>,
+    /// What the window last told of the selected node.
+    details: Option<Box<NodeDetails>>,
     hovered_node_id: Option<Node>,
     collapsed_nodes: HashSet<Node>,
     flat_items: Vec<FlatTreeItem>,
@@ -86,6 +101,7 @@ impl TuiAppState {
         Self {
             snapshot: None,
             selected_node_id: None,
+            details: None,
             hovered_node_id: None,
             collapsed_nodes: HashSet::new(),
             flat_items: Vec::new(),
@@ -152,12 +168,12 @@ impl TuiAppState {
         }
     }
 
-    fn select_node(&mut self, id: Node, tx_cmd: &Sender<DebugCommand>) {
+    fn select_node(&mut self, id: Node, commander: &DebugCommander) {
         self.selected_node_id = Some(id);
         if let Some(idx) = self.flat_items.iter().position(|i| i.id == id) {
             self.selected_index = idx;
         }
-        let _ = tx_cmd.send(DebugCommand::HighlightNode(Some(id)));
+        commander.send(DebugCommand::HighlightNode(Some(id)));
     }
 
     fn toggle_collapse(&mut self, id: Node) {
@@ -169,7 +185,7 @@ impl TuiAppState {
         self.rebuild_flat_tree();
     }
 
-    fn move_selection(&mut self, delta: isize, tx_cmd: &Sender<DebugCommand>) {
+    fn move_selection(&mut self, delta: isize, commander: &DebugCommander) {
         if self.flat_items.is_empty() {
             return;
         }
@@ -178,7 +194,7 @@ impl TuiAppState {
         self.selected_index = new_idx;
         let id = self.flat_items[new_idx].id;
         self.selected_node_id = Some(id);
-        let _ = tx_cmd.send(DebugCommand::HighlightNode(Some(id)));
+        commander.send(DebugCommand::HighlightNode(Some(id)));
     }
 
     fn copy_selected_location(&mut self) {
@@ -217,8 +233,8 @@ fn flatten_node(
         has_children,
         is_collapsed,
         text_preview: node.text.clone(),
-        width: node.metrics.w,
-        height: node.metrics.h,
+        width: node.w,
+        height: node.h,
     });
 
     if !is_collapsed {
@@ -242,7 +258,7 @@ fn find_node_by_id(root: &NodeDebugInfo, id: Node) -> Option<&NodeDebugInfo> {
 
 fn run_tui_app(
     rx_event: Receiver<DebugEvent>,
-    tx_cmd: Sender<DebugCommand>,
+    commander: &DebugCommander,
 ) -> Result<(), Box<dyn std::error::Error>> {
     enable_raw_mode()?;
     let mut stdout = stdout();
@@ -259,32 +275,46 @@ fn run_tui_app(
 
     let mut state = TuiAppState::new();
 
-    // Initial snapshot request
-    let _ = tx_cmd.send(DebugCommand::RequestSnapshot);
+    // One request at a time: the window answers when the tree changes.
+    commander.send(DebugCommand::RequestTree);
+    let mut tree_requested = true;
+    let mut last_tree = Instant::now();
+    let mut inspected = None;
+    let mut needs_draw = true;
 
     loop {
-        // Drain any incoming events from the GUI application
-        while let Ok(event) = rx_event.try_recv() {
-            match event {
-                DebugEvent::LayoutUpdated(snapshot) => {
+        loop {
+            match rx_event.try_recv() {
+                Ok(DebugEvent::TreeUpdated(snapshot)) => {
                     state.update_snapshot(*snapshot);
+                    tree_requested = false;
+                    last_tree = Instant::now();
                 }
-                DebugEvent::HoveredNode(node_id) => {
-                    state.hovered_node_id = node_id;
-                }
-                DebugEvent::Closed => {
-                    return Ok(());
-                }
+                Ok(DebugEvent::NodeInspected(details)) => state.details = details,
+                Ok(DebugEvent::HoveredNode(node_id)) => state.hovered_node_id = node_id,
+                Ok(DebugEvent::Closed) | Err(TryRecvError::Disconnected) => return Ok(()),
+                Err(TryRecvError::Empty) => break,
             }
+            needs_draw = true;
+        }
+        if !tree_requested && last_tree.elapsed() >= TREE_INTERVAL {
+            commander.send(DebugCommand::RequestTree);
+            tree_requested = true;
+        }
+        if inspected != state.selected_node_id {
+            inspected = state.selected_node_id;
+            commander.send(DebugCommand::InspectNode(inspected));
         }
 
-        // Draw TUI Frame
-        terminal.draw(|f| {
-            render_ui(f, &mut state);
-        })?;
+        if needs_draw {
+            terminal.draw(|f| {
+                render_ui(f, &mut state);
+            })?;
+            needs_draw = false;
+        }
 
-        // Handle user input events (crossterm)
-        if crossterm::event::poll(Duration::from_millis(16))? {
+        if crossterm::event::poll(INPUT_WAIT)? {
+            needs_draw = true;
             match crossterm::event::read()? {
                 CEvent::Key(key) => {
                     if state.is_searching {
@@ -307,28 +337,28 @@ fn run_tui_app(
 
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Char('Q') => {
-                            let _ = tx_cmd.send(DebugCommand::HighlightNode(None));
+                            commander.send(DebugCommand::HighlightNode(None));
                             break;
                         }
                         KeyCode::Char('c') => {
                             if key.modifiers.contains(KeyModifiers::CONTROL) {
-                                let _ = tx_cmd.send(DebugCommand::HighlightNode(None));
+                                commander.send(DebugCommand::HighlightNode(None));
                                 break;
                             } else {
                                 state.copy_selected_location();
                             }
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            state.move_selection(-1, &tx_cmd);
+                            state.move_selection(-1, commander);
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            state.move_selection(1, &tx_cmd);
+                            state.move_selection(1, commander);
                         }
                         KeyCode::PageUp => {
-                            state.move_selection(-10, &tx_cmd);
+                            state.move_selection(-10, commander);
                         }
                         KeyCode::PageDown => {
-                            state.move_selection(10, &tx_cmd);
+                            state.move_selection(10, commander);
                         }
                         KeyCode::Enter | KeyCode::Char(' ') => {
                             if let Some(selected_id) = state.selected_node_id {
@@ -346,7 +376,7 @@ fn run_tui_app(
                                 state.rebuild_flat_tree();
                             } else {
                                 state.selected_node_id = None;
-                                let _ = tx_cmd.send(DebugCommand::HighlightNode(None));
+                                commander.send(DebugCommand::HighlightNode(None));
                             }
                         }
                         _ => {}
@@ -365,15 +395,15 @@ fn run_tui_app(
                                 let clicked_idx = state.scroll_offset + click_row;
                                 if clicked_idx < state.flat_items.len() {
                                     let node_id = state.flat_items[clicked_idx].id;
-                                    state.select_node(node_id, &tx_cmd);
+                                    state.select_node(node_id, commander);
                                 }
                             }
                         }
                         MouseEventKind::ScrollUp => {
-                            state.move_selection(-1, &tx_cmd);
+                            state.move_selection(-1, commander);
                         }
                         MouseEventKind::ScrollDown => {
-                            state.move_selection(1, &tx_cmd);
+                            state.move_selection(1, commander);
                         }
                         _ => {}
                     }
@@ -506,7 +536,7 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
                     }),
                 ),
                 Span::styled(
-                    &item.name,
+                    item.name.as_ref(),
                     if is_selected {
                         Style::default().add_modifier(Modifier::BOLD)
                     } else {
@@ -565,7 +595,7 @@ fn text_snippet(text: &str) -> String {
 }
 
 fn render_inspector_pane(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
-    let node_opt = state.find_selected_node();
+    let node_opt = state.details.as_deref();
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -577,18 +607,18 @@ fn render_inspector_pane(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState
         .split(area);
 
     render_source_card(f, chunks[0], node_opt);
-    render_box_model_card(f, chunks[1], node_opt.map(|n| &n.metrics));
+    render_box_model_card(f, chunks[1], node_opt.map(|n| &n.computed));
     render_metrics_card(f, chunks[2], node_opt);
 }
 
-fn render_source_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDebugInfo>) {
+fn render_source_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDetails>) {
     let lines = if let Some(n) = node {
         if let Some(src) = &n.source {
             vec![
                 Line::from(vec![
                     Span::styled("Widget: ", Style::default().fg(Color::DarkGray)),
                     Span::styled(
-                        &n.name,
+                        n.name.as_ref(),
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
@@ -616,7 +646,7 @@ fn render_source_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDebu
             vec![
                 Line::from(vec![
                     Span::styled("Widget: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(&n.name, Style::default().fg(Color::Cyan)),
+                    Span::styled(n.name.as_ref(), Style::default().fg(Color::Cyan)),
                 ]),
                 Line::from(vec![
                     Span::styled("Location: ", Style::default().fg(Color::DarkGray)),
@@ -640,29 +670,17 @@ fn render_source_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDebu
     f.render_widget(paragraph, area);
 }
 
-fn render_box_model_card(f: &mut ratatui::Frame, area: Rect, metrics: Option<&NodeBoxMetrics>) {
-    let (iw, ih, pt, pb, pl, pr, bt, bb, bl, br) = if let Some(m) = metrics {
-        let pad_l = m.pad_left + m.border_left;
-        let pad_t = m.pad_top + m.border_top;
-        let pad_r = m.pad_right + m.border_right;
-        let pad_b = m.pad_bottom + m.border_bottom;
-        let w = (m.w - (pad_l + pad_r)).max(0.0);
-        let h = (m.h - (pad_t + pad_b)).max(0.0);
-        (
-            w,
-            h,
-            m.pad_top,
-            m.pad_bottom,
-            m.pad_left,
-            m.pad_right,
-            m.border_top,
-            m.border_bottom,
-            m.border_left,
-            m.border_right,
-        )
-    } else {
-        (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-    };
+fn render_box_model_card(f: &mut ratatui::Frame, area: Rect, computed: Option<&Computed>) {
+    let c = computed.copied().unwrap_or_default();
+    let iw = (c.w - c.inset_w()).max(0.0);
+    let ih = (c.h - c.inset_h()).max(0.0);
+    let (pt, pb, pl, pr) = (
+        c.padding.top,
+        c.padding.bottom,
+        c.padding.left,
+        c.padding.right,
+    );
+    let (bt, bb, bl, br) = (c.border.top, c.border.bottom, c.border.left, c.border.right);
 
     let box_art = vec![
         Line::from(vec![Span::styled(
@@ -728,9 +746,9 @@ fn render_box_model_card(f: &mut ratatui::Frame, area: Rect, metrics: Option<&No
     f.render_widget(paragraph, area);
 }
 
-fn render_metrics_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDebugInfo>) {
+fn render_metrics_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDetails>) {
     let lines = if let Some(n) = node {
-        let m = &n.metrics;
+        let m = &n.computed;
         vec![
             Line::from(vec![
                 Span::styled(
@@ -764,7 +782,10 @@ fn render_metrics_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDeb
                     "Flex Direction:        ",
                     Style::default().fg(Color::DarkGray),
                 ),
-                Span::styled(&m.flex_direction, Style::default().fg(Color::Yellow)),
+                Span::styled(
+                    format!("{:?}", n.constraints.flex_direction),
+                    Style::default().fg(Color::Yellow),
+                ),
             ]),
             Line::from(vec![
                 Span::styled(
@@ -772,7 +793,10 @@ fn render_metrics_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDeb
                     Style::default().fg(Color::DarkGray),
                 ),
                 Span::styled(
-                    format!("{} / {}", m.flex_grow, m.flex_shrink),
+                    format!(
+                        "{} / {}",
+                        n.constraints.flex_grow, n.constraints.flex_shrink
+                    ),
                     Style::default(),
                 ),
             ]),

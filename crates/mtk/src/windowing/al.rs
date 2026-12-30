@@ -1,4 +1,5 @@
 mod attributes;
+mod debug;
 mod dispatch;
 mod events;
 mod frame;
@@ -83,9 +84,7 @@ where
     frame_stats: super::frame_stats::FrameStats,
     scroll: scroll::ScrollState,
 
-    debug_tx: Option<std::sync::mpsc::Sender<crate::debugger::DebugEvent>>,
-    debug_rx_cmd: Option<std::sync::mpsc::Receiver<crate::debugger::DebugCommand>>,
-    hovered_node: Option<Node>,
+    debug: Option<debug::DebugLink>,
     /// The nodes under the pointer (topmost first), empty while it is
     /// outside the window: what the pointer's shape is resolved against.
     pointer_hits: Vec<Node>,
@@ -181,9 +180,7 @@ where
             force_redraw: true,
             frame_stats: super::frame_stats::FrameStats::from_env(),
             scroll: Default::default(),
-            debug_tx: None,
-            debug_rx_cmd: None,
-            hovered_node: None,
+            debug: None,
             pointer_hits: Vec::new(),
             pointer_outside: false,
 
@@ -225,9 +222,15 @@ where
 
     /// Spawns the interactive Ratatui TUI Layout Debugger in the terminal.
     pub fn enable_terminal_debugger(&mut self) -> &mut Self {
-        let (tx_event, rx_cmd) = crate::debugger::TerminalDebugger::spawn();
-        self.debug_tx = Some(tx_event);
-        self.debug_rx_cmd = Some(rx_cmd);
+        let proxy = self.event_proxy.clone();
+        let debugger = crate::debugger::TerminalDebugger::spawn(move || {
+            if let Ok(guard) = proxy.lock()
+                && let Some(proxy) = guard.as_ref()
+            {
+                proxy.wake_up();
+            }
+        });
+        self.debug = Some(debug::DebugLink::new(debugger));
         self
     }
 
@@ -247,13 +250,7 @@ where
         if let Ok(mut guard) = self.event_proxy.lock() {
             *guard = Some(event_loop.create_proxy());
         }
-        if self.debug_tx.is_some() {
-            event_loop.set_control_flow(ControlFlow::wait_duration(
-                std::time::Duration::from_millis(16),
-            ));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Wait);
-        }
+        event_loop.set_control_flow(ControlFlow::Wait);
         event_loop.run_app(Box::new(self)).unwrap();
     }
 

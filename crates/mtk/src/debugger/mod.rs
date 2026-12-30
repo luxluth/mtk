@@ -3,9 +3,13 @@
 //! Provides bidirectional event streaming, layout tree introspection,
 //! W3C Flexbox box model analysis, and source-code location tracking.
 
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread::JoinHandle;
 
-use crate::Node;
+use crate::style::{Computed, Constraints};
+use crate::{Context, Node};
 
 #[cfg(feature = "debugger")]
 pub mod tui;
@@ -55,67 +59,157 @@ impl SourceLocation {
     }
 }
 
-/// Geometric and flexbox metrics for a layout node.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct NodeBoxMetrics {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    pub content_w: f32,
-    pub content_h: f32,
-    pub pad_top: f32,
-    pub pad_bottom: f32,
-    pub pad_left: f32,
-    pub pad_right: f32,
-    pub border_top: f32,
-    pub border_bottom: f32,
-    pub border_left: f32,
-    pub border_right: f32,
-    pub flex_direction: String,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-}
-
-/// Snapshot of a single node in the MTK layout tree.
+/// A node of the tree, with what an outline shows of it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeDebugInfo {
     pub id: Node,
-    pub name: String,
+    pub name: Cow<'static, str>,
     pub source: Option<SourceLocation>,
-    pub metrics: NodeBoxMetrics,
+    pub w: f32,
+    pub h: f32,
+    /// The start of its text.
     pub text: Option<String>,
     pub children: Vec<NodeDebugInfo>,
 }
 
-/// Complete hierarchical snapshot of the UI layout tree.
+/// The layout tree, as it was at some frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutSnapshot {
     pub root: Option<NodeDebugInfo>,
     pub total_nodes: usize,
     pub viewport_w: f32,
     pub viewport_h: f32,
-    pub hovered_node: Option<Node>,
 }
 
-/// Events emitted from the MTK GUI Window to the Debugger.
+/// All there is to tell about one node.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeDetails {
+    pub id: Node,
+    pub name: Cow<'static, str>,
+    pub source: Option<SourceLocation>,
+    pub text: Option<String>,
+    /// What it asked for.
+    pub constraints: Constraints,
+    /// What layout gave it.
+    pub computed: Computed,
+}
+
+/// How much of a node's text goes into the tree, in characters.
+const TREE_TEXT_LEN: usize = 200;
+
+impl Context {
+    /// The layout tree, for a debugger to show.
+    pub fn build_debug_snapshot(&self) -> LayoutSnapshot {
+        let (viewport_w, viewport_h) = self.viewport_size();
+        LayoutSnapshot {
+            root: self.root_node().and_then(|r| self.build_node_debug_info(r)),
+            total_nodes: self.count_nodes(),
+            viewport_w,
+            viewport_h,
+        }
+    }
+
+    /// The details of `node`, or `None` if it was destroyed.
+    pub fn debug_node_details(&self, node: Node) -> Option<NodeDetails> {
+        Some(NodeDetails {
+            id: node,
+            name: self.debug_name(node),
+            source: self.get_node_source(node),
+            text: node.get_text(self).map(str::to_string),
+            constraints: node.get_constraints(self)?.clone(),
+            computed: node.get_computed(self)?,
+        })
+    }
+
+    fn build_node_debug_info(&self, node: Node) -> Option<NodeDebugInfo> {
+        let computed = node.get_computed(self)?;
+        Some(NodeDebugInfo {
+            id: node,
+            name: self.debug_name(node),
+            source: self.get_node_source(node),
+            w: computed.w,
+            h: computed.h,
+            text: node
+                .get_text(self)
+                .map(|text| text.chars().take(TREE_TEXT_LEN).collect()),
+            children: node
+                .children(self)
+                .into_iter()
+                .filter_map(|child| self.build_node_debug_info(child))
+                .collect(),
+        })
+    }
+
+    fn debug_name(&self, node: Node) -> Cow<'static, str> {
+        match self.get_node_source(node) {
+            Some(source) => source.type_name.into(),
+            None if node.get_text(self).is_some() => "Text".into(),
+            None => "Node".into(),
+        }
+    }
+}
+
+/// What the window tells the debugger.
 #[derive(Clone, Debug)]
 pub enum DebugEvent {
-    LayoutUpdated(Box<LayoutSnapshot>),
+    /// Answers [`DebugCommand::RequestTree`].
+    TreeUpdated(Box<LayoutSnapshot>),
+    /// The node of [`DebugCommand::InspectNode`], now and each time it changes;
+    /// `None` when there is none, or it was destroyed.
+    NodeInspected(Option<Box<NodeDetails>>),
+    /// The node now under the pointer.
     HoveredNode(Option<Node>),
+    /// The window is gone.
     Closed,
 }
 
-/// Commands sent from the Debugger to the MTK GUI Window.
+/// What the debugger asks of the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DebugCommand {
+    /// Draw a frame around this node.
     HighlightNode(Option<Node>),
-    RequestSnapshot,
+    /// Send the details of this node, and again whenever they change.
+    InspectNode(Option<Node>),
+    /// Send the tree, once: now if it changed since the last one sent, or else
+    /// as soon as it does.
+    RequestTree,
+    /// The debugger quits.
+    Detach,
+}
+
+/// Sends commands to the window, and wakes it up to answer them.
+#[derive(Clone)]
+pub struct DebugCommander {
+    commands: Sender<DebugCommand>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl DebugCommander {
+    pub fn new(commands: Sender<DebugCommand>, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            commands,
+            wake: Arc::new(wake),
+        }
+    }
+
+    pub fn send(&self, command: DebugCommand) {
+        if self.commands.send(command).is_ok() {
+            (self.wake)();
+        }
+    }
+}
+
+/// A debugger running on its own thread, seen from the window.
+pub struct DebuggerThread {
+    pub events: Sender<DebugEvent>,
+    pub commands: Receiver<DebugCommand>,
+    /// Ends soon after [`DebugEvent::Closed`].
+    pub thread: Option<JoinHandle<()>>,
 }
 
 /// Trait implemented by layout debugger frontends.
 pub trait LayoutDebugger: Send + 'static {
-    fn on_attach(&mut self, tx_cmd: Sender<DebugCommand>);
+    fn on_attach(&mut self, commander: DebugCommander);
     fn on_event(&mut self, event: DebugEvent);
 }
 
@@ -123,25 +217,29 @@ pub trait LayoutDebugger: Send + 'static {
 pub struct TerminalDebugger;
 
 impl TerminalDebugger {
-    pub fn spawn() -> (Sender<DebugEvent>, Receiver<DebugCommand>) {
-        let (tx_event, rx_event) = channel();
-        let (tx_cmd, rx_cmd) = channel();
+    /// Starts the debugger. It calls `wake` when it has sent a command.
+    pub fn spawn(wake: impl Fn() + Send + Sync + 'static) -> DebuggerThread {
+        let (events, rx_event) = channel();
+        let (tx_cmd, commands) = channel();
+        let commander = DebugCommander::new(tx_cmd, wake);
 
         #[cfg(feature = "debugger")]
-        {
-            tui::spawn_tui_debugger(rx_event, tx_cmd);
-        }
+        let thread = Some(tui::spawn_tui_debugger(rx_event, commander));
 
         #[cfg(not(feature = "debugger"))]
-        {
-            let _ = rx_event;
-            let _ = tx_cmd;
+        let thread = {
+            drop((rx_event, commander));
             eprintln!(
                 "[MTK] Note: enable feature `debugger` in Cargo.toml for interactive TUI outliner."
             );
-        }
+            None
+        };
 
-        (tx_event, rx_cmd)
+        DebuggerThread {
+            events,
+            commands,
+            thread,
+        }
     }
 }
 
@@ -150,7 +248,7 @@ mod tests {
     use super::*;
     use crate::ui::widgets::{column, text};
     use crate::ui::{View, ViewStyleExt};
-    use crate::{Context, Size, Style};
+    use crate::{Size, Style};
 
     #[test]
     fn test_source_location_tracking() {
@@ -178,7 +276,7 @@ mod tests {
         ctx.root_attach(root);
         ctx.compute_layout(800.0, 600.0);
 
-        let snapshot = ctx.build_debug_snapshot(800.0, 600.0, None);
+        let snapshot = ctx.build_debug_snapshot();
         assert_eq!(snapshot.total_nodes, 3);
         assert!(snapshot.root.is_some());
 
@@ -203,7 +301,7 @@ mod tests {
         ctx.root_attach(node);
         ctx.compute_layout(800.0, 600.0);
 
-        let root = ctx.build_debug_snapshot(800.0, 600.0, None).root.unwrap();
+        let root = ctx.build_debug_snapshot().root.unwrap();
         assert_eq!(root.id, node);
         assert_ne!(root.id, old);
         assert!(root.id.get_computed(&ctx).is_some());
@@ -218,7 +316,7 @@ mod tests {
         }
 
         impl LayoutDebugger for MockDebugger {
-            fn on_attach(&mut self, _tx_cmd: Sender<DebugCommand>) {}
+            fn on_attach(&mut self, _commander: DebugCommander) {}
             fn on_event(&mut self, event: DebugEvent) {
                 self.events.push(event);
             }
@@ -227,17 +325,16 @@ mod tests {
         let node = Context::new().create_node();
         let mut debugger = MockDebugger { events: Vec::new() };
         let (tx_cmd, _rx_cmd) = channel();
-        debugger.on_attach(tx_cmd);
+        debugger.on_attach(DebugCommander::new(tx_cmd, || {}));
 
         let snapshot = Box::new(LayoutSnapshot {
             root: None,
             total_nodes: 0,
             viewport_w: 800.0,
             viewport_h: 600.0,
-            hovered_node: Some(node),
         });
 
-        tx.send(DebugEvent::LayoutUpdated(snapshot)).unwrap();
+        tx.send(DebugEvent::TreeUpdated(snapshot)).unwrap();
         tx.send(DebugEvent::HoveredNode(Some(node))).unwrap();
 
         while let Ok(ev) = rx.try_recv() {
@@ -245,7 +342,7 @@ mod tests {
         }
 
         assert_eq!(debugger.events.len(), 2);
-        assert!(matches!(debugger.events[0], DebugEvent::LayoutUpdated(_)));
+        assert!(matches!(debugger.events[0], DebugEvent::TreeUpdated(_)));
         assert!(matches!(
             debugger.events[1],
             DebugEvent::HoveredNode(Some(n)) if n == node
