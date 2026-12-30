@@ -2,7 +2,6 @@
 
 use super::Window;
 use crate::{
-    Node,
     debugger::{DebugCommand, DebugEvent},
     style::Rect,
     ui::{Event, View},
@@ -147,13 +146,8 @@ where
     fn run_debugger_commands(&mut self, window: &dyn WinitWindow) {
         while let Some(Ok(command)) = self.debug_rx_cmd.as_ref().map(|rx| rx.try_recv()) {
             match command {
-                DebugCommand::HighlightNode(id) => {
-                    self.context.highlight_node = id.map(|id| {
-                        Node(crate::layout::NodeId {
-                            index: id as u32,
-                            generation: 0,
-                        })
-                    });
+                DebugCommand::HighlightNode(node) => {
+                    self.context.highlight_node = node;
                 }
                 DebugCommand::RequestSnapshot => {
                     let (width, height) = logical_size(window);

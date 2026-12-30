@@ -19,7 +19,10 @@ impl std::ops::Deref for Node {
 }
 
 impl Node {
-    /// Returns the unique numeric identifier for this layout node.
+    /// Returns the index of this node's slot, to show to people.
+    ///
+    /// Not unique over time: a new node may reuse the slot of a destroyed one.
+    /// Compare or store the `Node` itself, which tells them apart.
     pub fn id(&self) -> u64 {
         self.0.index as u64
     }

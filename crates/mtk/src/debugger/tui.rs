@@ -25,6 +25,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
+use crate::Node;
+
 use super::{DebugCommand, DebugEvent, LayoutSnapshot, NodeBoxMetrics, NodeDebugInfo};
 
 struct TerminalGuard;
@@ -55,7 +57,7 @@ pub fn spawn_tui_debugger(rx_event: Receiver<DebugEvent>, tx_cmd: Sender<DebugCo
 
 #[derive(Clone, Debug)]
 struct FlatTreeItem {
-    id: u64,
+    id: Node,
     name: String,
     depth: usize,
     has_children: bool,
@@ -67,9 +69,9 @@ struct FlatTreeItem {
 
 struct TuiAppState {
     snapshot: Option<LayoutSnapshot>,
-    selected_node_id: Option<u64>,
-    hovered_node_id: Option<u64>,
-    collapsed_nodes: HashSet<u64>,
+    selected_node_id: Option<Node>,
+    hovered_node_id: Option<Node>,
+    collapsed_nodes: HashSet<Node>,
     flat_items: Vec<FlatTreeItem>,
     selected_index: usize,
     scroll_offset: usize,
@@ -129,6 +131,15 @@ impl TuiAppState {
             self.flat_items = items;
         }
 
+        // The selected node was destroyed: what took its row is selected.
+        if self.selected_node_id.is_some() && self.find_selected_node().is_none() {
+            self.selected_node_id = self
+                .flat_items
+                .get(self.selected_index)
+                .or(self.flat_items.last())
+                .map(|item| item.id);
+        }
+
         // Adjust selected index
         if let Some(selected_id) = self.selected_node_id
             && let Some(idx) = self.flat_items.iter().position(|i| i.id == selected_id)
@@ -141,7 +152,7 @@ impl TuiAppState {
         }
     }
 
-    fn select_node(&mut self, id: u64, tx_cmd: &Sender<DebugCommand>) {
+    fn select_node(&mut self, id: Node, tx_cmd: &Sender<DebugCommand>) {
         self.selected_node_id = Some(id);
         if let Some(idx) = self.flat_items.iter().position(|i| i.id == id) {
             self.selected_index = idx;
@@ -149,7 +160,7 @@ impl TuiAppState {
         let _ = tx_cmd.send(DebugCommand::HighlightNode(Some(id)));
     }
 
-    fn toggle_collapse(&mut self, id: u64) {
+    fn toggle_collapse(&mut self, id: Node) {
         if self.collapsed_nodes.contains(&id) {
             self.collapsed_nodes.remove(&id);
         } else {
@@ -193,7 +204,7 @@ impl TuiAppState {
 fn flatten_node(
     node: &NodeDebugInfo,
     depth: usize,
-    collapsed: &HashSet<u64>,
+    collapsed: &HashSet<Node>,
     out: &mut Vec<FlatTreeItem>,
 ) {
     let has_children = !node.children.is_empty();
@@ -217,7 +228,7 @@ fn flatten_node(
     }
 }
 
-fn find_node_by_id(root: &NodeDebugInfo, id: u64) -> Option<&NodeDebugInfo> {
+fn find_node_by_id(root: &NodeDebugInfo, id: Node) -> Option<&NodeDebugInfo> {
     if root.id == id {
         return Some(root);
     }
@@ -479,13 +490,7 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
             let text_snippet = item
                 .text_preview
                 .as_ref()
-                .map(|t| {
-                    if t.len() > 14 {
-                        format!(" \"{}...\"", &t[..12])
-                    } else {
-                        format!(" \"{}\"", t)
-                    }
-                })
+                .map(|t| text_snippet(t))
                 .unwrap_or_default();
 
             let size_badge = format!(" [{:.0}×{:.0}]", item.width, item.height);
@@ -509,7 +514,7 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
                     },
                 ),
                 Span::styled(
-                    format!(" #{}", item.id),
+                    format!(" #{}", item.id.id()),
                     Style::default().fg(Color::DarkGray),
                 ),
             ];
@@ -549,6 +554,16 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
     f.render_widget(paragraph, area);
 }
 
+/// The start of a node's text, quoted. Cut between characters, not bytes.
+fn text_snippet(text: &str) -> String {
+    if text.chars().count() > 14 {
+        let start: String = text.chars().take(12).collect();
+        format!(" \"{start}...\"")
+    } else {
+        format!(" \"{text}\"")
+    }
+}
+
 fn render_inspector_pane(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
     let node_opt = state.find_selected_node();
 
@@ -579,7 +594,7 @@ fn render_source_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDebu
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!(" (Node #{})", n.id),
+                        format!(" (Node #{})", n.id.id()),
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]),
@@ -843,4 +858,19 @@ fn copy_to_terminal_clipboard(text: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = write!(stdout, "\x1b]52;c;{b64}\x07");
     let _ = stdout.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::text_snippet;
+
+    #[test]
+    fn test_text_snippet_cuts_between_characters() {
+        assert_eq!(text_snippet("Short"), " \"Short\"");
+        assert_eq!(text_snippet("夜に駆ける"), " \"夜に駆ける\"");
+        assert_eq!(
+            text_snippet("Déjà vu à la été, encore"),
+            " \"Déjà vu à la...\""
+        );
+    }
 }

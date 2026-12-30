@@ -5,6 +5,8 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use crate::Node;
+
 #[cfg(feature = "debugger")]
 pub mod tui;
 
@@ -78,7 +80,7 @@ pub struct NodeBoxMetrics {
 /// Snapshot of a single node in the MTK layout tree.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeDebugInfo {
-    pub id: u64,
+    pub id: Node,
     pub name: String,
     pub source: Option<SourceLocation>,
     pub metrics: NodeBoxMetrics,
@@ -93,21 +95,21 @@ pub struct LayoutSnapshot {
     pub total_nodes: usize,
     pub viewport_w: f32,
     pub viewport_h: f32,
-    pub hovered_node: Option<u64>,
+    pub hovered_node: Option<Node>,
 }
 
 /// Events emitted from the MTK GUI Window to the Debugger.
 #[derive(Clone, Debug)]
 pub enum DebugEvent {
     LayoutUpdated(Box<LayoutSnapshot>),
-    HoveredNode(Option<u64>),
+    HoveredNode(Option<Node>),
     Closed,
 }
 
 /// Commands sent from the Debugger to the MTK GUI Window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DebugCommand {
-    HighlightNode(Option<u64>),
+    HighlightNode(Option<Node>),
     RequestSnapshot,
 }
 
@@ -189,6 +191,24 @@ mod tests {
         assert_eq!(root_info.children[1].text.as_deref(), Some("Second"));
     }
 
+    /// The debugger's highlight must find a node that took the slot of a
+    /// destroyed one.
+    #[test]
+    fn test_snapshot_ids_keep_the_generation() {
+        let mut ctx = Context::new();
+        let old = ctx.create_node();
+        ctx.destroy_node(old);
+        let node = ctx.create_node();
+        assert_eq!(node.id(), old.id());
+        ctx.root_attach(node);
+        ctx.compute_layout(800.0, 600.0);
+
+        let root = ctx.build_debug_snapshot(800.0, 600.0, None).root.unwrap();
+        assert_eq!(root.id, node);
+        assert_ne!(root.id, old);
+        assert!(root.id.get_computed(&ctx).is_some());
+    }
+
     #[test]
     fn test_debugger_mpsc_communication() {
         let (tx, rx) = channel();
@@ -204,6 +224,7 @@ mod tests {
             }
         }
 
+        let node = Context::new().create_node();
         let mut debugger = MockDebugger { events: Vec::new() };
         let (tx_cmd, _rx_cmd) = channel();
         debugger.on_attach(tx_cmd);
@@ -213,11 +234,11 @@ mod tests {
             total_nodes: 0,
             viewport_w: 800.0,
             viewport_h: 600.0,
-            hovered_node: Some(42),
+            hovered_node: Some(node),
         });
 
         tx.send(DebugEvent::LayoutUpdated(snapshot)).unwrap();
-        tx.send(DebugEvent::HoveredNode(Some(42))).unwrap();
+        tx.send(DebugEvent::HoveredNode(Some(node))).unwrap();
 
         while let Ok(ev) = rx.try_recv() {
             debugger.on_event(ev);
@@ -227,7 +248,7 @@ mod tests {
         assert!(matches!(debugger.events[0], DebugEvent::LayoutUpdated(_)));
         assert!(matches!(
             debugger.events[1],
-            DebugEvent::HoveredNode(Some(42))
+            DebugEvent::HoveredNode(Some(n)) if n == node
         ));
     }
 }

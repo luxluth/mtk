@@ -508,7 +508,7 @@ where
                 let hit_top = hit_nodes.first().copied();
                 if self.hovered_node != hit_top {
                     self.hovered_node = hit_top;
-                    self.tell_debugger(DebugEvent::HoveredNode(hit_top.map(|n| n.id())));
+                    self.tell_debugger(DebugEvent::HoveredNode(hit_top));
                 }
 
                 if let PointerSource::TabletTool { kind, data } = &source {

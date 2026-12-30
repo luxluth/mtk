@@ -1644,7 +1644,7 @@ impl Context {
             total_nodes,
             viewport_w,
             viewport_h,
-            hovered_node: hovered_node.map(|n| n.id()),
+            hovered_node,
         }
     }
 
@@ -1701,7 +1701,7 @@ impl Context {
             .collect();
 
         Some(NodeDebugInfo {
-            id: node.id(),
+            id: node,
             name,
             source,
             metrics,
