@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
-use crate::style::{Computed, Constraints};
+use crate::effects::Effects;
+use crate::style::{Computed, Constraints, FlexDirection, GridTemplate, LayoutMode, TextStyle};
+use crate::text::TextRenderInfo;
 use crate::{Context, Node};
 
 #[cfg(feature = "debugger")]
@@ -92,6 +94,14 @@ pub struct NodeDetails {
     pub constraints: Constraints,
     /// What layout gave it.
     pub computed: Computed,
+    /// Its tracks, if it is a grid.
+    pub grid: Option<GridTemplate>,
+    /// How it looks now, hovered or halfway through a transition included.
+    pub effects: Option<Effects>,
+    pub text_style: Option<TextStyle>,
+    pub has_children: bool,
+    /// How its parent lays it out.
+    pub parent: Option<(LayoutMode, FlexDirection)>,
 }
 
 /// How much of a node's text goes into the tree, in characters.
@@ -118,6 +128,19 @@ impl Context {
             text: node.get_text(self).map(str::to_string),
             constraints: node.get_constraints(self)?.clone(),
             computed: node.get_computed(self)?,
+            grid: self.layout.get_grid(node.0).cloned(),
+            effects: self.effects.get(&node).cloned(),
+            text_style: node
+                .get_text_userdata::<TextRenderInfo>(self)
+                .map(|info| &info.style)
+                .or_else(|| node.get_text_userdata::<TextStyle>(self))
+                .cloned(),
+            has_children: self.layout.first_child(node.0).is_some(),
+            parent: self
+                .layout
+                .parent(node.0)
+                .and_then(|parent| self.layout.get_constraints(parent))
+                .map(|c| (c.layout_mode, c.flex_direction)),
         })
     }
 

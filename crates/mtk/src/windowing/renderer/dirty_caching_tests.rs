@@ -1,5 +1,5 @@
 use super::*;
-use crate::style::{PositionStrategy, Size, Style};
+use crate::style::{Edges, PositionStrategy, Size, Style};
 use crate::ui::View;
 use crate::ui::style::ViewStyleExt;
 use crate::ui::widgets::{PixelBuffer, column, pixel_canvas};
@@ -2780,4 +2780,76 @@ fn test_highlight_and_focus_ring_show_and_go() {
         let shows = on_container || on_child || focus;
         assert_eq!(px_c != plain, shows, "step {i}");
     }
+}
+
+/// The highlight shows each part of the box in its own color.
+#[test]
+fn test_highlight_tells_the_parts_of_the_box_apart() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (200u32, 160u32);
+    let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, true);
+    let mut ctx = Context::new();
+    let root = ctx.create_node();
+    Style::new()
+        .width(Size::px(w as f32))
+        .height(Size::px(h as f32))
+        .bg_color(Color::from_rgba8(255, 255, 255, 255))
+        .apply_to_node(&mut ctx, root);
+    let node = ctx.create_node();
+    // Other widths on each side, so that none can pass for another.
+    let edges = |top, right, bottom, left| Edges {
+        top,
+        right,
+        bottom,
+        left,
+    };
+    Style::new()
+        .width(Size::px(120.0))
+        .height(Size::px(90.0))
+        .margin(edges(10.0, 14.0, 18.0, 22.0))
+        .border(6.0, Color::transparent)
+        .padding(edges(12.0, 16.0, 20.0, 24.0))
+        .apply_to_node(&mut ctx, node);
+    root.append(&mut ctx, node);
+    ctx.root_attach(root);
+    ctx.highlight_node = Some(node);
+    let pixels = pipe.render(&mut ctx).0;
+    let at = |x: f32, y: f32| pixels[(y as u32 * w + x as u32) as usize];
+
+    let c = node.get_computed(&ctx).unwrap();
+    let (cx, cy) = (c.x + c.w / 2.0, c.y + c.h / 2.0);
+    let (m, b, p) = (c.margin, c.border, c.padding);
+    assert!(m.left > 0.0 && b.left > 0.0 && p.left > 0.0);
+    // The color in the middle of each side of a frame `out` inside the box.
+    let ring = |out: Edges, e: Edges| {
+        [
+            at(cx, c.y + out.top + e.top / 2.0),
+            at(cx, c.y + c.h - out.bottom - e.bottom / 2.0),
+            at(c.x + out.left + e.left / 2.0, cy),
+            at(c.x + c.w - out.right - e.right / 2.0, cy),
+        ]
+    };
+    let add = |a: Edges, b: Edges, sign: f32| Edges {
+        top: a.top + b.top * sign,
+        right: a.right + b.right * sign,
+        bottom: a.bottom + b.bottom * sign,
+        left: a.left + b.left * sign,
+    };
+    let none = Edges::all(0.0);
+    let parts = [
+        ring(add(none, m, -1.0), m),
+        ring(none, b),
+        ring(b, p),
+        [at(cx, cy); 4],
+    ];
+    for part in &parts {
+        assert!(part.iter().all(|pixel| *pixel == part[0]), "{parts:?}");
+    }
+    let white = [255; 4];
+    let mut colors: Vec<_> = parts.iter().map(|part| part[0]).chain([white]).collect();
+    colors.sort();
+    colors.dedup();
+    assert_eq!(colors.len(), 5, "{parts:?}");
 }

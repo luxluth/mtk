@@ -743,48 +743,81 @@ pub(super) fn prepare_debug_highlight(
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) {
-    if let Some(quad) = highlight_quad(context) {
+    for quad in highlight_quads(context).into_iter().flatten() {
         push_solid_quad(quad_instances, draw_batches, quad);
     }
 }
 
 /// Where the debugger's highlight is on the screen, in physical pixels.
 pub(super) fn highlight_bounds(context: &crate::Context) -> Option<[f32; 4]> {
-    highlight_quad(context).map(|quad| quad_screen_bounds(&quad))
+    highlight_quads(context)?
+        .iter()
+        .map(quad_screen_bounds)
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })
 }
 
-fn highlight_quad(context: &crate::Context) -> Option<QuadInstance> {
+/// The parts of the highlighted box, each in its color (the debugger names
+/// them in the same ones): margin, border, padding, content, then an outline.
+fn highlight_quads(context: &crate::Context) -> Option<[QuadInstance; 5]> {
+    const CLEAR: [f32; 4] = [0.0; 4];
     let node = context.highlight_node?;
-    let computed = node.get_computed(context)?;
+    let c = node.get_computed(context)?;
     let scale = context.scale_factor.max(0.1);
-    let radii = context
-        .effects
-        .get(&node)
-        .map(|effects| {
-            let r = effects
-                .border
-                .radius
-                .resolve(computed.w, computed.h, &context.units())
-                .scaled(scale);
-            [r.tl, r.tr, r.br, r.bl]
-        })
-        .unwrap_or_default();
     let world = context.layout.world_transform(node.0).scaled_space(scale);
-    let quad = QuadInstance::solid(
-        [computed.x * scale, computed.y * scale],
-        [computed.w * scale, computed.h * scale],
-        [0.06, 0.72, 0.95, 0.15],
-        radii,
-        [0.06, 0.72, 0.95, 0.9],
-        [2.0 * scale; 4],
-        [0.0; 4],
-        [0.0; 4],
-        // The last is the opacity.
-        [0.0, 0.0, 0.0, 1.0],
-        [0.0; 4],
-        [-1.0; 4],
-    );
-    Some(quad.with_transform(&world))
+
+    // A box with a frame of these widths (top, right, bottom, left) inside it.
+    let quad = |rect: [f32; 4], fill, frame_color, frame: [f32; 4]| {
+        let [x, y, w, h] = rect.map(|v| v * scale);
+        QuadInstance::solid(
+            [x, y],
+            [w.max(0.0), h.max(0.0)],
+            fill,
+            [0.0; 4],
+            frame_color,
+            frame.map(|v| v * scale),
+            [0.0; 4],
+            [0.0; 4],
+            // The last is the opacity.
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0; 4],
+            [-1.0; 4],
+        )
+        .with_transform(&world)
+    };
+    let sides = |e: crate::style::Edges| [e.top, e.right, e.bottom, e.left].map(|v| v.max(0.0));
+    let grow =
+        |[x, y, w, h]: [f32; 4], [t, r, b, l]: [f32; 4]| [x - l, y - t, w + l + r, h + t + b];
+    let shrink = |rect, by: [f32; 4]| grow(rect, by.map(|v| -v));
+
+    let (margin, border, padding) = (sides(c.margin), sides(c.border), sides(c.padding));
+    let border_box = [c.x, c.y, c.w, c.h];
+    let padding_box = shrink(border_box, border);
+    let content_box = shrink(padding_box, padding);
+    Some([
+        quad(
+            grow(border_box, margin),
+            CLEAR,
+            [0.96, 0.55, 0.15, 0.45],
+            margin,
+        ),
+        quad(border_box, CLEAR, [0.95, 0.80, 0.20, 0.55], border),
+        quad(padding_box, CLEAR, [0.25, 0.75, 0.35, 0.45], padding),
+        quad(content_box, [0.15, 0.50, 0.95, 0.30], CLEAR, [0.0; 4]),
+        // Around the box, so as not to hide a thin border.
+        quad(
+            grow(border_box, [1.0; 4]),
+            CLEAR,
+            [0.06, 0.55, 0.95, 0.9],
+            [1.0; 4],
+        ),
+    ])
 }
 
 /// Where an SVG's quad goes, as its position, its size and the transform it

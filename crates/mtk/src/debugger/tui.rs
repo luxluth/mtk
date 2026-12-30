@@ -27,7 +27,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::Node;
-use crate::style::Computed;
 
 use super::{DebugCommand, DebugCommander, DebugEvent, LayoutSnapshot, NodeDebugInfo, NodeDetails};
 
@@ -36,6 +35,8 @@ use super::{DebugCommand, DebugCommander, DebugEvent, LayoutSnapshot, NodeDebugI
 const TREE_INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait for a key before looking for news of the window.
 const INPUT_WAIT: Duration = Duration::from_millis(30);
+
+mod inspector;
 
 struct TerminalGuard;
 
@@ -98,6 +99,9 @@ struct TuiAppState {
     is_picking: bool,
     status_message: Option<String>,
     tree_area: Rect,
+    properties_area: Rect,
+    /// The first line shown of the properties.
+    properties_scroll: usize,
 }
 
 impl TuiAppState {
@@ -116,6 +120,8 @@ impl TuiAppState {
             is_picking: false,
             status_message: Some("Ready".to_string()),
             tree_area: Rect::default(),
+            properties_area: Rect::default(),
+            properties_scroll: 0,
         }
     }
 
@@ -245,6 +251,23 @@ impl TuiAppState {
         commander.send(DebugCommand::HighlightNode(Some(id)));
     }
 
+    fn node_inspected(&mut self, details: Option<Box<NodeDetails>>) {
+        let id = |details: &Option<Box<NodeDetails>>| details.as_ref().map(|d| d.id);
+        if id(&details) != id(&self.details) {
+            self.properties_scroll = 0;
+        }
+        self.details = details;
+    }
+
+    fn scroll_properties(&mut self, down: bool) {
+        // Drawing stops it at the end.
+        self.properties_scroll = if down {
+            self.properties_scroll + 1
+        } else {
+            self.properties_scroll.saturating_sub(1)
+        };
+    }
+
     /// The user chose `node` in the window, or gave up.
     fn node_picked(&mut self, node: Option<Node>) {
         self.is_picking = false;
@@ -335,6 +358,8 @@ impl TuiAppState {
             KeyCode::Char('c') => self.copy_selected_location(),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1, commander),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1, commander),
+            KeyCode::Char('J') => self.scroll_properties(true),
+            KeyCode::Char('K') => self.scroll_properties(false),
             KeyCode::PageUp => self.move_selection(-10, commander),
             KeyCode::PageDown => self.move_selection(10, commander),
             KeyCode::Char('n') if is_filtered => self.move_to_match(true, commander),
@@ -373,6 +398,13 @@ impl TuiAppState {
                         self.select_row(row, commander);
                     }
                 }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self
+                    .properties_area
+                    .contains((mouse.column, mouse.row).into()) =>
+            {
+                self.scroll_properties(mouse.kind == MouseEventKind::ScrollDown);
             }
             MouseEventKind::ScrollUp => self.move_selection(-1, commander),
             MouseEventKind::ScrollDown => self.move_selection(1, commander),
@@ -490,7 +522,7 @@ fn run_tui_app(
                     tree_requested = false;
                     last_tree = Instant::now();
                 }
-                Ok(DebugEvent::NodeInspected(details)) => state.details = details,
+                Ok(DebugEvent::NodeInspected(details)) => state.node_inspected(details),
                 Ok(DebugEvent::HoveredNode(node_id)) => state.hovered_node_id = node_id,
                 Ok(DebugEvent::NodePicked(node)) => state.node_picked(node),
                 Ok(DebugEvent::Closed) | Err(TryRecvError::Disconnected) => return Ok(()),
@@ -719,227 +751,85 @@ fn text_snippet(text: &str) -> String {
     }
 }
 
-fn render_inspector_pane(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
-    let node_opt = state.details.as_deref();
-
+fn render_inspector_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppState) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5), // Source Code Location Card
-            Constraint::Length(9), // W3C Flexbox Box Model ASCII
-            Constraint::Min(6),    // Layout Dimensions Table
+            Constraint::Length(4), // Its name and where it comes from
+            Constraint::Length(9), // The box model
+            Constraint::Min(3),    // Everything else
         ])
         .split(area);
+    state.properties_area = chunks[2];
+    let details = state.details.as_deref();
 
-    render_source_card(f, chunks[0], node_opt);
-    render_box_model_card(f, chunks[1], node_opt.map(|n| &n.computed));
-    render_metrics_card(f, chunks[2], node_opt);
-}
-
-fn render_source_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDetails>) {
-    let lines = if let Some(n) = node {
-        if let Some(src) = &n.source {
-            vec![
-                Line::from(vec![
-                    Span::styled("Widget: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        n.name.as_ref(),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" (Node #{})", n.id.id()),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]),
-                Line::from(vec![
-                    Span::styled("Location: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        src.link(),
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::UNDERLINED),
-                    ),
-                    Span::styled(
-                        "  [Press 'c' to copy]",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]),
-            ]
-        } else {
-            vec![
-                Line::from(vec![
-                    Span::styled("Widget: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(n.name.as_ref(), Style::default().fg(Color::Cyan)),
-                ]),
-                Line::from(vec![
-                    Span::styled("Location: ", Style::default().fg(Color::DarkGray)),
-                    Span::styled("Native MTK Primitive", Style::default().fg(Color::DarkGray)),
-                ]),
-            ]
-        }
-    } else {
-        vec![Line::from(vec![Span::styled(
-            "Select a node from the Outliner to inspect source code.",
-            Style::default().fg(Color::DarkGray),
-        )])]
-    };
-
-    let block = Block::default()
-        .title(" Source Code Definition ")
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded);
-
-    let paragraph = Paragraph::new(lines).block(block);
-    f.render_widget(paragraph, area);
-}
-
-fn render_box_model_card(f: &mut ratatui::Frame, area: Rect, computed: Option<&Computed>) {
-    let c = computed.copied().unwrap_or_default();
-    let iw = (c.w - c.inset_w()).max(0.0);
-    let ih = (c.h - c.inset_h()).max(0.0);
-    let (pt, pb, pl, pr) = (
-        c.padding.top,
-        c.padding.bottom,
-        c.padding.left,
-        c.padding.right,
+    render_card(f, chunks[0], " Element ", source_lines(details, chunks[0]));
+    render_card(
+        f,
+        chunks[1],
+        " Box ",
+        details.map_or_else(Vec::new, |node| inspector::box_model(&node.computed)),
     );
-    let (bt, bb, bl, br) = (c.border.top, c.border.bottom, c.border.left, c.border.right);
 
-    let box_art = vec![
-        Line::from(vec![Span::styled(
-            "┌─ Padding ──────────────────────────────────────────┐",
-            Style::default().fg(Color::Green),
-        )]),
-        Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
-            Span::styled(
-                format!("Top: {:.0}px", pt + bt),
-                Style::default().fg(Color::Green),
-            ),
-            Span::styled(
-                "                                       │",
-                Style::default().fg(Color::Green),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
-            Span::styled(format!("{:.0}", pl + bl), Style::default().fg(Color::Green)),
-            Span::styled(
-                "  ┌─ Content ────────────────────────┐  ",
-                Style::default().fg(Color::Blue),
-            ),
-            Span::styled(format!("{:.0}", pr + br), Style::default().fg(Color::Green)),
-            Span::styled(" │", Style::default().fg(Color::Green)),
-        ]),
-        Line::from(vec![
-            Span::styled("│    │  ", Style::default().fg(Color::Green)),
-            Span::styled(
-                format!("Size: {:.1} × {:.1} px", iw, ih),
-                Style::default().add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("          │    │", Style::default().fg(Color::Green)),
-        ]),
-        Line::from(vec![Span::styled(
-            "│    └──────────────────────────────────┘    │",
-            Style::default().fg(Color::Blue),
-        )]),
-        Line::from(vec![
-            Span::styled("│ ", Style::default().fg(Color::Green)),
-            Span::styled(
-                format!("Bottom: {:.0}px", pb + bb),
-                Style::default().fg(Color::Green),
-            ),
-            Span::styled(
-                "                                    │",
-                Style::default().fg(Color::Green),
-            ),
-        ]),
-        Line::from(vec![Span::styled(
-            "└────────────────────────────────────────────────────┘",
-            Style::default().fg(Color::Green),
-        )]),
-    ];
-
-    let block = Block::default()
-        .title(" W3C Flexbox Box Model ")
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded);
-
-    let paragraph = Paragraph::new(box_art).block(block);
-    f.render_widget(paragraph, area);
+    let rows = details.map_or_else(Vec::new, inspector::rows);
+    let visible = chunks[2].height.saturating_sub(2) as usize;
+    let last = rows.len().saturating_sub(visible);
+    state.properties_scroll = state.properties_scroll.min(last);
+    let title = if last > 0 {
+        " Properties (J/K or wheel to scroll) "
+    } else {
+        " Properties "
+    };
+    let lines = rows
+        .iter()
+        .skip(state.properties_scroll)
+        .map(inspector::Row::line)
+        .collect();
+    render_card(f, chunks[2], title, lines);
 }
 
-fn render_metrics_card(f: &mut ratatui::Frame, area: Rect, node: Option<&NodeDetails>) {
-    let lines = if let Some(n) = node {
-        let m = &n.computed;
-        vec![
-            Line::from(vec![
-                Span::styled(
-                    "Computed Size:         ",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!("{:.1} × {:.1} px", m.w, m.h),
-                    Style::default().add_modifier(Modifier::BOLD),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "Offset (X, Y):         ",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(format!("x: {:.1}, y: {:.1}", m.x, m.y), Style::default()),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "Content Scroll Bounds: ",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!("{:.1} × {:.1} px", m.content_w, m.content_h),
-                    Style::default(),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "Flex Direction:        ",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!("{:?}", n.constraints.flex_direction),
-                    Style::default().fg(Color::Yellow),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled(
-                    "Flex Grow / Shrink:    ",
-                    Style::default().fg(Color::DarkGray),
-                ),
-                Span::styled(
-                    format!(
-                        "{} / {}",
-                        n.constraints.flex_grow, n.constraints.flex_shrink
-                    ),
-                    Style::default(),
-                ),
-            ]),
-        ]
-    } else {
-        vec![Line::from(vec![Span::styled(
-            "No node selected.",
-            Style::default().fg(Color::DarkGray),
-        )])]
-    };
-
+fn render_card(f: &mut ratatui::Frame, area: Rect, title: &str, lines: Vec<Line<'_>>) {
     let block = Block::default()
-        .title(" Layout Dimensions & Geometry ")
+        .title(title)
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
 
-    let paragraph = Paragraph::new(lines).block(block);
-    f.render_widget(paragraph, area);
+fn source_lines(node: Option<&NodeDetails>, area: Rect) -> Vec<Line<'_>> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let Some(node) = node else {
+        return vec![Line::styled("No element selected", dim)];
+    };
+    let location = match &node.source {
+        Some(source) => Line::styled(
+            keep_end(&source.link(), area.width.saturating_sub(2) as usize),
+            Style::default().fg(Color::Green),
+        ),
+        None => Line::styled("Made by a widget, without a location of its own", dim),
+    };
+    vec![
+        Line::from(vec![
+            Span::styled(
+                node.name.as_ref(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" #{}", node.id.id()), dim),
+        ]),
+        location,
+    ]
+}
+
+/// The last `width` characters of `path`: its file and line matter most.
+fn keep_end(path: &str, width: usize) -> String {
+    let len = path.chars().count();
+    if len <= width {
+        return path.to_string();
+    }
+    let end = path.chars().skip(len + 1 - width.max(1));
+    std::iter::once('…').chain(end).collect()
 }
 
 fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
