@@ -1053,6 +1053,7 @@ impl OffscreenReferencePipe {
                     &mut batches,
                     (!self.no_cache).then_some(&mut self.retained),
                 );
+                prepare_debug_highlight(ctx, &mut quads, &mut batches);
                 self.last_quad_uploaded_bytes = upload_quads_diff(
                     &mut self.quad_batch,
                     &self.device,
@@ -2710,4 +2711,73 @@ fn test_zero_opacity_culls_hidden_draws_blur_canvas_text_and_scrollbars() {
     let (px_c, _) = pipe_cached.render(&mut ctx_c);
     let (px_u, _) = pipe_uncached.render(&mut ctx_u);
     assert_eq!(px_c, px_u, "restored opacity 1.0 mismatch");
+}
+
+/// The debugger's highlight shows over any node, also one that draws nothing
+/// itself, and leaves nothing behind. So does a wide focus ring.
+#[test]
+fn test_highlight_and_focus_ring_show_and_go() {
+    let (Some((dev_c, q_c)), Some((dev_u, q_u))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (240u32, 180u32);
+    let mut cached = OffscreenReferencePipe::new(dev_c, q_c, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(dev_u, q_u, w, h, true);
+
+    let scene = || {
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::from_rgba8(255, 255, 255, 255))
+            .apply_to_node(&mut ctx, root);
+        let container = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(30.0).top(30.0))
+            .width(Size::px(80.0))
+            .height(Size::px(60.0))
+            .apply_to_node(&mut ctx, container);
+        root.append(&mut ctx, container);
+        let child = ctx.create_node();
+        Style::new()
+            .position(PositionStrategy::absolute().left(20.0).top(20.0))
+            .width(Size::px(30.0))
+            .height(Size::px(20.0))
+            .bg_color(Color::from_rgba8(200, 60, 60, 255))
+            .focus_ring(8.0, Color::from_rgba8(0, 0, 0, 255))
+            .apply_to_node(&mut ctx, child);
+        container.append(&mut ctx, child);
+        ctx.root_attach(root);
+        (ctx, container, child)
+    };
+    let (mut a, mut b) = (scene(), scene());
+    // The first frames warm the retained scene.
+    let mut plain = Vec::new();
+    for _ in 0..3 {
+        plain = cached.render(&mut a.0).0;
+        uncached.render(&mut b.0);
+    }
+
+    // Highlighted (the container, the child), then focused (the child).
+    let steps = [
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+        (false, false, true),
+        (false, false, false),
+    ];
+    for (i, (on_container, on_child, focus)) in steps.into_iter().enumerate() {
+        for (ctx, container, child) in [&mut a, &mut b] {
+            ctx.highlight_node = on_container
+                .then_some(*container)
+                .or(on_child.then_some(*child));
+            ctx.focused_node = focus.then_some(*child);
+        }
+        let px_c = cached.render(&mut a.0).0;
+        let px_u = uncached.render(&mut b.0).0;
+        assert!(px_c == px_u, "stale pixels at step {i}");
+        let shows = on_container || on_child || focus;
+        assert_eq!(px_c != plain, shows, "step {i}");
+    }
 }

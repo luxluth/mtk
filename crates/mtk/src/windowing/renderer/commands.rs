@@ -2,6 +2,7 @@
 
 use super::clip::{clip_pixels, pack_clip_radii, rounded_clip_radii};
 use super::content_blur::{BlurPlan, ContentBlur, Item};
+use super::damage_pass::quad_screen_bounds;
 use super::pipelines::ImmediateData;
 use super::quad_batch::QuadInstance;
 use super::retained::prepare_items_retained;
@@ -736,49 +737,54 @@ pub(super) fn prepare_items(
     );
 }
 
+/// Draws the debugger's highlight, over everything else.
 pub(super) fn prepare_debug_highlight(
     context: &crate::Context,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) {
-    let Some(highlighted) = context.highlight_node else {
-        return;
-    };
-
-    let scale_factor = context.scale_factor.max(0.1);
-    if let Some(computed) = highlighted.get_computed(context) {
-        let effects = highlighted.get_effects(context).unwrap_or_default();
-        let outline_thickness = 2.0 * scale_factor;
-        let highlight_quad = QuadInstance::solid(
-            [computed.x * scale_factor, computed.y * scale_factor],
-            [computed.w * scale_factor, computed.h * scale_factor],
-            [0.06, 0.72, 0.95, 0.15],
-            {
-                let r = effects
-                    .border
-                    .radius
-                    .resolve(computed.w, computed.h, &context.units())
-                    .scaled(scale_factor);
-                [r.tl, r.tr, r.br, r.bl]
-            },
-            [0.06, 0.72, 0.95, 0.9],
-            [outline_thickness; 4],
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            [0.0; 4],
-            [-1.0, -1.0, -1.0, -1.0],
-        );
-        let world = context
-            .layout
-            .world_transform(highlighted.0)
-            .scaled_space(scale_factor);
-        push_solid_quad(
-            quad_instances,
-            draw_batches,
-            highlight_quad.with_transform(&world),
-        );
+    if let Some(quad) = highlight_quad(context) {
+        push_solid_quad(quad_instances, draw_batches, quad);
     }
+}
+
+/// Where the debugger's highlight is on the screen, in physical pixels.
+pub(super) fn highlight_bounds(context: &crate::Context) -> Option<[f32; 4]> {
+    highlight_quad(context).map(|quad| quad_screen_bounds(&quad))
+}
+
+fn highlight_quad(context: &crate::Context) -> Option<QuadInstance> {
+    let node = context.highlight_node?;
+    let computed = node.get_computed(context)?;
+    let scale = context.scale_factor.max(0.1);
+    let radii = context
+        .effects
+        .get(&node)
+        .map(|effects| {
+            let r = effects
+                .border
+                .radius
+                .resolve(computed.w, computed.h, &context.units())
+                .scaled(scale);
+            [r.tl, r.tr, r.br, r.bl]
+        })
+        .unwrap_or_default();
+    let world = context.layout.world_transform(node.0).scaled_space(scale);
+    let quad = QuadInstance::solid(
+        [computed.x * scale, computed.y * scale],
+        [computed.w * scale, computed.h * scale],
+        [0.06, 0.72, 0.95, 0.15],
+        radii,
+        [0.06, 0.72, 0.95, 0.9],
+        [2.0 * scale; 4],
+        [0.0; 4],
+        [0.0; 4],
+        // The last is the opacity.
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0; 4],
+        [-1.0; 4],
+    );
+    Some(quad.with_transform(&world))
 }
 
 /// Where an SVG's quad goes, as its position, its size and the transform it

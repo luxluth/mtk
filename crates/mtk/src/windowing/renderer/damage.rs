@@ -65,7 +65,8 @@ pub(crate) struct DamageTracker {
     scale_factor: f32,
     atlas_gen: u64,
     prev_focused: Option<Node>,
-    prev_highlight: Option<Node>,
+    /// Where the debugger's highlight was.
+    prev_highlight: Option<[f32; 4]>,
 }
 
 impl DamageTracker {
@@ -152,7 +153,7 @@ impl DamageTracker {
             || (self.prev_ink.is_empty() && self.prev_scrollbars.is_empty());
 
         let focus_changed = self.prev_focused != context.focused_node();
-        let highlight_changed = self.prev_highlight != context.highlight_node;
+        let highlight = super::commands::highlight_bounds(context);
         let reordered = if curr_order == self.prev_order {
             false
         } else {
@@ -170,6 +171,11 @@ impl DamageTracker {
         let mut raw_rects: Vec<[f32; 4]> = Vec::new();
 
         if !hard_reset && !reordered {
+            // Not tied to the node's ink: a node that draws nothing has none.
+            if self.prev_highlight != highlight {
+                raw_rects.extend(self.prev_highlight);
+                raw_rects.extend(highlight);
+            }
             for (&node, &curr) in &curr_ink {
                 match self.prev_ink.get(&node) {
                     Some(&prev) => {
@@ -180,14 +186,7 @@ impl DamageTracker {
                         let focus_touched = focus_changed
                             && (self.prev_focused == Some(node)
                                 || context.focused_node() == Some(node));
-                        let highlight_touched = highlight_changed
-                            && (self.prev_highlight == Some(node)
-                                || context.highlight_node == Some(node));
-                        if moved
-                            || dirty_nodes.contains(&node)
-                            || focus_touched
-                            || highlight_touched
-                        {
+                        if moved || dirty_nodes.contains(&node) || focus_touched {
                             raw_rects.push(prev);
                             raw_rects.push(curr);
                         }
@@ -278,7 +277,7 @@ impl DamageTracker {
         self.scale_factor = scale_factor;
         self.atlas_gen = atlas_gen;
         self.prev_focused = context.focused_node();
-        self.prev_highlight = context.highlight_node;
+        self.prev_highlight = highlight;
 
         if no_cache {
             self.scene_valid = false;
@@ -420,10 +419,12 @@ fn command_screen_ink(
             if !has_resource && !quad_draws_anything(eff, c) {
                 return None;
             }
-            let mut l = 0.0f32;
-            let mut t = 0.0f32;
-            let mut r = 0.0f32;
-            let mut b = 0.0f32;
+            let ring = if context.focused_node() == Some(node) {
+                eff.focus_ring.width.max(0.0)
+            } else {
+                0.0
+            };
+            let [mut l, mut t, mut r, mut b] = [ring; 4];
             let add_shadow = |s: &BoxShadow, l: &mut f32, t: &mut f32, r: &mut f32, b: &mut f32| {
                 if !s.inset && s.color.a > 0.0 {
                     let g = s.resolve(c.w, c.h, units);

@@ -13,7 +13,7 @@ use super::textures::Textures;
 use winit::dpi::PhysicalSize;
 
 #[inline]
-fn quad_screen_bounds(q: &QuadInstance) -> [f32; 4] {
+pub(super) fn quad_screen_bounds(q: &QuadInstance) -> [f32; 4] {
     let lin = mtk_layout::Affine {
         a: q.transform[0],
         b: q.transform[1],
