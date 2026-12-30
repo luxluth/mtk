@@ -124,3 +124,95 @@ fn test_cached_glyphs_match_a_cold_build() {
         }
     }
 }
+
+/// A page holding `texts`, each a label of `size` logical pixels.
+fn big_labels(ctx: &mut Context, size: f32, texts: &[&str]) -> Vec<crate::Node> {
+    let root = ctx.create_node();
+    root.update_constraints(ctx, |c| {
+        c.width = Size::px(400.0);
+        c.height = Size::px(300.0);
+    });
+    ctx.root_attach(root);
+    texts
+        .iter()
+        .map(|text| {
+            let label = ctx.create_node();
+            label.set_text(ctx, text);
+            crate::style::Style::new()
+                .position(
+                    crate::style::PositionStrategy::absolute()
+                        .left(0.0)
+                        .top(0.0),
+                )
+                .font_size(size)
+                .apply_to_node(ctx, label);
+            root.append(ctx, label);
+            label
+        })
+        .collect()
+}
+
+/// More glyphs than the atlas first has room for: they are all drawn, each
+/// from inside the texture.
+#[test]
+fn test_the_atlas_grows_for_the_glyphs_of_one_frame() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let scope = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut atlas = Atlas::new(&gpu.0);
+    let mut batch = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+    let mut ctx = Context::new();
+    let letters: Vec<String> = ('A'..='R').map(String::from).collect();
+    let letters: Vec<&str> = letters.iter().map(String::as_str).collect();
+    big_labels(&mut ctx, 700.0, &letters);
+    let drawn = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
+    assert_eq!(drawn.len(), letters.len());
+    for g in &drawn {
+        assert!(g[4] + g[6] <= 1.0 && g[5] + g[7] <= 1.0, "{g:?}");
+    }
+    // The next frame is the same, from the cache.
+    assert_eq!(instances(&mut batch, &gpu, &mut atlas, &mut ctx), drawn);
+    assert!(pollster::block_on(scope.pop()).is_none());
+}
+
+/// One glyph wider than the atlas first is.
+#[test]
+fn test_the_atlas_grows_for_one_huge_glyph() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let scope = gpu.0.push_error_scope(wgpu::ErrorFilter::Validation);
+    let mut atlas = Atlas::new(&gpu.0);
+    let mut batch = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+    let mut ctx = Context::new();
+    big_labels(&mut ctx, 2600.0, &["W"]);
+    let drawn = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
+    assert_eq!(drawn.len(), 1);
+    assert!(drawn[0][2] > 2048.0, "{:?}", drawn[0]);
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// A label that changes letter after letter fills the atlas with glyphs no
+/// longer shown: making room for the next one loses none.
+#[test]
+fn test_a_changed_label_keeps_its_glyph_when_the_atlas_is_full() {
+    let Some(gpu) = gpu() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let mut atlas = Atlas::new(&gpu.0);
+    let mut batch = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+    let mut ctx = Context::new();
+    let labels = big_labels(&mut ctx, 700.0, &["1", "2", "A"]);
+    for letter in 'A'..='Z' {
+        labels[2].set_text(&mut ctx, &letter.to_string());
+        let drawn = instances(&mut batch, &gpu, &mut atlas, &mut ctx);
+        ctx.dirty_text.clear();
+        ctx.dirty_effects.clear();
+        assert_eq!(drawn.len(), 3, "after {letter}");
+    }
+}

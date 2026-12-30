@@ -87,6 +87,34 @@ pub struct TextBatch {
     atlas_generation: u64,
 }
 
+/// The bind group the text pipeline draws `buffer`'s glyphs with.
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    atlas_view: &wgpu::TextureView,
+    atlas_sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Text Bind Group"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(atlas_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(atlas_sampler),
+            },
+        ],
+    })
+}
+
 impl TextBatch {
     pub fn new(
         device: &wgpu::Device,
@@ -102,24 +130,13 @@ impl TextBatch {
             mapped_at_creation: false,
         });
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Text Bind Group"),
-            layout: text_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(atlas_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(atlas_sampler),
-                },
-            ],
-        });
+        let bind_group = create_bind_group(
+            device,
+            text_bind_group_layout,
+            &buffer,
+            atlas_view,
+            atlas_sampler,
+        );
 
         Self {
             buffer,
@@ -752,12 +769,34 @@ impl TextBatch {
         self.retained_ranges.clear();
         self.retained_text_cmds.clear();
         let mut focused_caret = None;
+        let mut rebind = false;
 
         {
             let mut text_ctx = context.text_context.lock().unwrap();
 
-            for attempt in 0..2 {
-                atlas.overflowed = false;
+            // An atlas that overflows is emptied of the glyphs no longer
+            // shown; if those of this frame alone overflow it, it grows.
+            // It may come here already full, from the patch above: a node's
+            // cached glyphs then lack those that did not fit.
+            let mut emptied = false;
+            loop {
+                if atlas.overflowed {
+                    if emptied {
+                        atlas.grow(device);
+                        rebind = true;
+                    } else {
+                        atlas.clear();
+                    }
+                    emptied = true;
+                    self.node_glyphs.clear();
+                    self.atlas_generation = atlas.generation;
+                    text_instances.clear();
+                    self.retained_ranges.clear();
+                    self.retained_text_cmds.clear();
+                    focused_caret = None;
+                }
+                // At its largest, it draws what fits.
+                let can_retry = !emptied || atlas.can_grow();
                 for (cmd_index, cmd) in context.render_list().enumerate() {
                     if cmd.kind() != RenderCommandKind::Text {
                         continue;
@@ -786,22 +825,13 @@ impl TextBatch {
                         self.retained_ranges.insert(cmd_index, data);
                     }
 
-                    if atlas.overflowed && attempt == 0 {
+                    if atlas.overflowed && can_retry {
                         break;
                     }
                 }
-
-                if atlas.overflowed && attempt == 0 {
-                    atlas.clear();
-                    self.node_glyphs.clear();
-                    self.atlas_generation = atlas.generation;
-                    text_instances.clear();
-                    self.retained_ranges.clear();
-                    self.retained_text_cmds.clear();
-                    focused_caret = None;
-                    continue;
+                if !atlas.overflowed || !can_retry {
+                    break;
                 }
-                break;
             }
         }
 
@@ -818,29 +848,21 @@ impl TextBatch {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                self.bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Text Bind Group"),
-                    layout: text_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: self.buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&atlas.view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&atlas.sampler),
-                        },
-                    ],
-                });
+                rebind = true;
             }
 
             let bytes = bytemuck::cast_slice(&text_instances);
             queue.write_buffer(&self.buffer, 0, bytes);
             self.last_uploaded_bytes = bytes.len();
+        }
+        if rebind {
+            self.bind_group = create_bind_group(
+                device,
+                text_bind_group_layout,
+                &self.buffer,
+                &atlas.view,
+                &atlas.sampler,
+            );
         }
 
         self.scratch_instances = text_instances;
@@ -970,7 +992,6 @@ fn build_glyphs(
 
             let font_data = glyph_run.run().font();
             let font_size = glyph_run.run().font_size() * scale_factor;
-            let font_ptr = font_data.data.as_ref().as_ptr() as usize;
             let brush = glyph_run.style().brush;
 
             // Variable-font coordinates are part of the glyph's identity:
@@ -995,14 +1016,13 @@ fn build_glyphs(
                 let pixel = (quarters - subpx as i32) / 4;
                 let quantized_quarters = (font_size * 4.0).round().max(1.0) as u32;
                 let raster_size = quantized_quarters as f32 * 0.25;
-                let cache_key = CacheKey {
-                    font_ptr,
-                    font_size: quantized_quarters,
-                    glyph_id: glyph.id as u16,
+                let cache_key = CacheKey::new(
+                    font_data,
+                    quantized_quarters,
+                    glyph.id as u16,
                     subpx,
                     coords_hash,
-                    hinted: false,
-                };
+                );
 
                 let info = match atlas.get(cache_key) {
                     Some(info) => info,
