@@ -1,6 +1,6 @@
 [package]
 name = "mtk-platform"
-version = "0.1.0-beta.4"
+version = "0.1.0-beta.5"
 edition.workspace = true
 authors.workspace = true
 description = "What a desktop offers its apps beyond a window, for MTK"
@@ -11,7 +11,7 @@ categories = ["gui", "os"]
 [dependencies]
 bitflags = { version = "2.13", optional = true }
 log = { version = "0.4", optional = true }
-mtk-rs = { path = "../mtk", version = "0.1.0-beta.4", optional = true }
+mtk-rs = { path = "../mtk", version = "0.1.0-beta.5", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util = { version = "0.3.34", default-features = false, optional = true }
