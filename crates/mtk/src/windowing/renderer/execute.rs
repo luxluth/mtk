@@ -5,7 +5,7 @@ use super::commands::DrawBatch;
 use super::content_blur;
 use super::damage::DamageRect;
 use super::pipelines::{Pipelines, TextureConstants};
-use super::quad_batch::SolidPushConstants;
+use super::quad_batch::{QuadBatch, SolidPushConstants};
 use super::textures::Textures;
 use winit::dpi::PhysicalSize;
 
@@ -24,7 +24,7 @@ pub(super) fn execute_draw_batches<'a>(
     pipelines: &'a Pipelines,
     solid_bind_group: &'a wgpu::BindGroup,
     text_bind_group: &'a wgpu::BindGroup,
-    quad_buffer: &'a wgpu::Buffer,
+    quad_batch: &'a QuadBatch,
     textures: &'a Textures,
     blur_slots: &'a [content_blur::Slot],
     timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
@@ -38,7 +38,7 @@ pub(super) fn execute_draw_batches<'a>(
         pipelines,
         solid_bind_group,
         text_bind_group,
-        quad_buffer,
+        quad_batch,
         textures,
         blur_slots,
         timer,
@@ -54,7 +54,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
     pipelines: &'a Pipelines,
     solid_bind_group: &'a wgpu::BindGroup,
     text_bind_group: &'a wgpu::BindGroup,
-    quad_buffer: &'a wgpu::Buffer,
+    quad_batch: &'a QuadBatch,
     textures: &'a Textures,
     blur_slots: &'a [content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
@@ -124,7 +124,8 @@ pub(super) fn execute_draw_batches_inner<'a>(
                 if active_pipeline != Some(ActivePipeline::Solid) {
                     render_pass.set_pipeline(&pipelines.solid);
                     render_pass.set_bind_group(0, solid_bind_group, &[]);
-                    render_pass.set_vertex_buffer(0, quad_buffer.slice(..));
+                    render_pass.set_bind_group(1, &quad_batch.gradient_buffer.bind_group, &[]);
+                    render_pass.set_vertex_buffer(0, quad_batch.buffer.slice(..));
                     let push_constants = SolidPushConstants {
                         screen_size: [screen.width as f32, screen.height as f32],
                     };

@@ -1,3 +1,4 @@
+use super::gradients::{GradientBuffer, GradientStops};
 use bytemuck::{Pod, Zeroable};
 
 /// GPU vertex attribute layout and per-instance data for solid quads.
@@ -15,20 +16,19 @@ pub struct QuadInstance {
     pub shadow_params: [f32; 4], // inset (1.0 or 0.0), translate_x, translate_y, alpha
     pub effects: [f32; 4], // vibrancy, clip radii tl/tr and br/bl (packed, see pack_clip_radii), background clip
     pub clip_rect: [f32; 4], // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
-    pub gradient_color: [f32; 4], // stop 1 color
-    pub gradient_color2: [f32; 4], // stop 2 color
     pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial), angle/center_x, center_y, radius
-    pub gradient_stops: [f32; 4],  // stop0_pos, stop1_pos, stop2_pos, num_stops
     pub padding_widths: [f32; 4],  // top, right, bottom, left
     /// Linear part (a, b, c, d) of the transform from the box's physical
     /// layout coordinates to the screen; its translation is in `shadow_params`.
     pub transform: [f32; 4],
+    /// Where the gradient's stops start in the [`GradientStops`], and how many.
+    pub gradient_range: [u32; 2],
 }
 
 impl QuadInstance {
-    // At the 16-attribute limit: `pos` and `quad_size` are read as one vec4,
-    // which leaves location 1 for the transform.
-    pub const ATTRIBS: [wgpu::VertexAttribute; 16] = [
+    // Of the 16 attributes a GPU may be limited to; `pos` and `quad_size` are
+    // read as one vec4.
+    pub const ATTRIBS: [wgpu::VertexAttribute; 14] = [
         // 0: pos, quad_size
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x4,
@@ -38,7 +38,7 @@ impl QuadInstance {
         // 1: transform (linear part)
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x4,
-            offset: 240,
+            offset: 192,
             shader_location: 1,
         },
         // 2: color
@@ -95,35 +95,23 @@ impl QuadInstance {
             offset: 144,
             shader_location: 10,
         },
-        // 11: gradient_color
+        // 11: gradient_params
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x4,
             offset: 160,
             shader_location: 11,
         },
-        // 12: gradient_color2
+        // 12: padding_widths
         wgpu::VertexAttribute {
             format: wgpu::VertexFormat::Float32x4,
             offset: 176,
             shader_location: 12,
         },
-        // 13: gradient_params
+        // 13: gradient_range
         wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x4,
-            offset: 192,
-            shader_location: 13,
-        },
-        // 14: gradient_stops
-        wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x4,
+            format: wgpu::VertexFormat::Uint32x2,
             offset: 208,
-            shader_location: 14,
-        },
-        // 15: padding_widths
-        wgpu::VertexAttribute {
-            format: wgpu::VertexFormat::Float32x4,
-            offset: 224,
-            shader_location: 15,
+            shader_location: 13,
         },
     ];
 
@@ -152,12 +140,10 @@ impl QuadInstance {
             shadow_params,
             effects,
             clip_rect,
-            gradient_color: [0.0; 4],
-            gradient_color2: [0.0; 4],
             gradient_params: [0.0; 4],
-            gradient_stops: [0.0, 1.0, 1.0, 1.0],
             padding_widths: [0.0; 4],
             transform: [1.0, 0.0, 0.0, 1.0],
+            gradient_range: [0; 2],
         }
     }
 
@@ -189,10 +175,13 @@ pub struct SolidPushConstants {
 pub struct QuadBatch {
     pub buffer: wgpu::Buffer,
     pub capacity: usize,
+    /// The stops of the gradients that the quads are filled with.
+    pub gradients: GradientStops,
+    pub gradient_buffer: GradientBuffer,
 }
 
 impl QuadBatch {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, gradient_layout: &wgpu::BindGroupLayout) -> Self {
         let capacity = 1024;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Quad Instance Vertex Buffer"),
@@ -201,7 +190,12 @@ impl QuadBatch {
             mapped_at_creation: false,
         });
 
-        Self { buffer, capacity }
+        Self {
+            buffer,
+            capacity,
+            gradients: GradientStops::default(),
+            gradient_buffer: GradientBuffer::new(device, gradient_layout),
+        }
     }
 
     pub fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize) {
@@ -214,6 +208,11 @@ impl QuadBatch {
                 mapped_at_creation: false,
             });
         }
+    }
+
+    /// Sends the stops added since the last call, before any quad is drawn.
+    pub fn upload_gradients(&mut self, queue: &wgpu::Queue) {
+        self.gradient_buffer.upload(&mut self.gradients, queue);
     }
 
     pub fn upload(&self, queue: &wgpu::Queue, instances: &[QuadInstance]) {
@@ -236,32 +235,36 @@ mod tests {
 
     #[test]
     fn test_quad_instance_layout() {
-        assert_eq!(std::mem::size_of::<QuadInstance>(), 256);
+        assert_eq!(std::mem::size_of::<QuadInstance>(), 216);
         assert_eq!(std::mem::align_of::<QuadInstance>(), 4);
         assert_eq!(std::mem::size_of::<SolidPushConstants>(), 8);
 
         let desc = QuadInstance::desc();
-        assert_eq!(desc.array_stride, 256);
+        assert_eq!(desc.array_stride, 216);
         assert_eq!(desc.step_mode, wgpu::VertexStepMode::Instance);
-        assert_eq!(desc.attributes.len(), 16);
 
-        // pos and quad_size are read as one vec4; the transform sits at the end.
-        assert_eq!(desc.attributes[0].offset, 0);
-        assert_eq!(desc.attributes[0].format, wgpu::VertexFormat::Float32x4);
-        assert_eq!(desc.attributes[1].offset, 240);
-        assert_eq!(desc.attributes[2].offset, 16);
-        assert_eq!(desc.attributes[3].offset, 32);
-        assert_eq!(desc.attributes[4].offset, 48);
-        assert_eq!(desc.attributes[5].offset, 64);
-        assert_eq!(desc.attributes[6].offset, 80);
-        assert_eq!(desc.attributes[7].offset, 96);
-        assert_eq!(desc.attributes[8].offset, 112);
-        assert_eq!(desc.attributes[9].offset, 128);
-        assert_eq!(desc.attributes[10].offset, 144);
-        assert_eq!(desc.attributes[11].offset, 160);
-        assert_eq!(desc.attributes[12].offset, 176);
-        assert_eq!(desc.attributes[13].offset, 192);
-        assert_eq!(desc.attributes[14].offset, 208);
-        assert_eq!(desc.attributes[15].offset, 224);
+        // pos and quad_size are read as one vec4.
+        use std::mem::offset_of;
+        let offsets = [
+            offset_of!(QuadInstance, pos),
+            offset_of!(QuadInstance, transform),
+            offset_of!(QuadInstance, color),
+            offset_of!(QuadInstance, border_radii),
+            offset_of!(QuadInstance, border_color),
+            offset_of!(QuadInstance, border_widths),
+            offset_of!(QuadInstance, shadow_color),
+            offset_of!(QuadInstance, shadow_offset),
+            offset_of!(QuadInstance, shadow_params),
+            offset_of!(QuadInstance, effects),
+            offset_of!(QuadInstance, clip_rect),
+            offset_of!(QuadInstance, gradient_params),
+            offset_of!(QuadInstance, padding_widths),
+            offset_of!(QuadInstance, gradient_range),
+        ];
+        assert_eq!(desc.attributes.len(), offsets.len());
+        for (i, (attribute, offset)) in desc.attributes.iter().zip(offsets).enumerate() {
+            assert_eq!(attribute.shader_location, i as u32);
+            assert_eq!(attribute.offset, offset as u64, "location {i}");
+        }
     }
 }

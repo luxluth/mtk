@@ -169,7 +169,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
         &atlas.view,
         &atlas.sampler,
     );
-    let mut quad_batch = QuadBatch::new(&device);
+    let mut quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
     let mut content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
 
     let mut ctx = Context::new();
@@ -263,6 +263,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
                     &texts,
                     &textures,
                     ctx,
+                    &mut quad_batch.gradients,
                     &mut quads,
                     &mut batches,
                 );
@@ -280,6 +281,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             &texts,
             &textures,
             ctx,
+            &mut quad_batch.gradients,
             &mut quads,
             &mut batches,
         );
@@ -310,7 +312,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             PhysicalSize::new(w, h),
             &pipelines,
             &text_batch.bind_group,
-            &quad_batch.buffer,
+            &quad_batch,
             &textures,
             &mut content_blur,
             None,
@@ -336,7 +338,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
                 &pipelines,
                 &pipelines.dummy_solid_bind_group,
                 &text_batch.bind_group,
-                &quad_batch.buffer,
+                &quad_batch,
                 &textures,
                 &content_blur.slots,
                 None,
@@ -542,7 +544,7 @@ impl OffscreenReferencePipe {
             &atlas.view,
             &atlas.sampler,
         );
-        let quad_batch = QuadBatch::new(&device);
+        let quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
         let content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
         let scene = SceneTarget::new(
             &device,
@@ -817,7 +819,7 @@ impl OffscreenReferencePipe {
             &mut quads,
             &mut batches,
             &mut batch_bounds,
-            &self.quad_batch,
+            &mut self.quad_batch,
             &mut self.last_uploaded_quads,
             &self.queue,
         ) {
@@ -848,7 +850,7 @@ impl OffscreenReferencePipe {
                 &dirty_nodes,
                 &group_rects,
                 &self.text_batch.bind_group,
-                &self.quad_batch.buffer,
+                &self.quad_batch,
                 &self.textures,
                 &self.content_blur.slots,
                 None,
@@ -871,6 +873,9 @@ impl OffscreenReferencePipe {
             });
 
             quads.clear();
+            if self.quad_batch.gradients.begin_build() {
+                self.scene_signature = None;
+            }
             let mut group_batches = Vec::new();
             if let Some(plan) = &plan {
                 self.content_blur.prepare(
@@ -903,6 +908,7 @@ impl OffscreenReferencePipe {
                             &self.text_batch.retained_ranges,
                             &self.textures,
                             ctx,
+                            &mut self.quad_batch.gradients,
                             &mut quads,
                             &mut b,
                         );
@@ -930,6 +936,7 @@ impl OffscreenReferencePipe {
                         &self.text_batch.retained_ranges,
                         &self.textures,
                         ctx,
+                        &mut self.quad_batch.gradients,
                         &mut quads,
                         b,
                     );
@@ -950,7 +957,7 @@ impl OffscreenReferencePipe {
                         PhysicalSize::new(w, h),
                         &self.pipelines,
                         &self.text_batch.bind_group,
-                        &self.quad_batch.buffer,
+                        &self.quad_batch,
                         &self.textures,
                         &mut self.content_blur,
                         None,
@@ -990,7 +997,7 @@ impl OffscreenReferencePipe {
                             &self.pipelines,
                             &self.pipelines.dummy_solid_bind_group,
                             &self.text_batch.bind_group,
-                            &self.quad_batch.buffer,
+                            &self.quad_batch,
                             &self.textures,
                             &self.content_blur.slots,
                             None,
@@ -1030,7 +1037,7 @@ impl OffscreenReferencePipe {
                     &self.pipelines,
                     blurred_bg,
                     &self.text_batch.bind_group,
-                    &self.quad_batch.buffer,
+                    &self.quad_batch,
                     &self.textures,
                     &self.content_blur.slots,
                     None,
@@ -1049,6 +1056,7 @@ impl OffscreenReferencePipe {
                     &self.text_batch.retained_ranges,
                     &self.textures,
                     ctx,
+                    &mut self.quad_batch.gradients,
                     &mut quads,
                     &mut batches,
                     (!self.no_cache).then_some(&mut self.retained),
@@ -1070,7 +1078,7 @@ impl OffscreenReferencePipe {
                         PhysicalSize::new(w, h),
                         &self.pipelines,
                         &self.text_batch.bind_group,
-                        &self.quad_batch.buffer,
+                        &self.quad_batch,
                         &self.textures,
                         &mut self.content_blur,
                         None,
@@ -1111,7 +1119,7 @@ impl OffscreenReferencePipe {
                     &dirty_nodes,
                     &group_rects,
                     &self.text_batch.bind_group,
-                    &self.quad_batch.buffer,
+                    &self.quad_batch,
                     &self.textures,
                     &self.content_blur.slots,
                     None,
@@ -2852,4 +2860,155 @@ fn test_highlight_tells_the_parts_of_the_box_apart() {
     colors.sort();
     colors.dedup();
     assert_eq!(colors.len(), 5, "{parts:?}");
+}
+
+/// The pixels of a `w`×`h` page with a `background` over all of it.
+fn background_pixels(background: crate::Background, w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
+    let (device, queue) = test_gpu()?;
+    let mut ctx = Context::new();
+    let root = ctx.create_node();
+    Style::new()
+        .width(Size::px(w as f32))
+        .height(Size::px(h as f32))
+        .bg_gradient(background)
+        .apply_to_node(&mut ctx, root);
+    ctx.root_attach(root);
+    let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, true);
+    Some(pipe.render(&mut ctx).0)
+}
+
+/// A linear gradient's angle is one on the screen, whatever the box's shape:
+/// at 45°, going right or up by as much gives the same color.
+#[test]
+fn test_gradient_angle_holds_on_a_wide_box() {
+    let (w, h) = (200u32, 60u32);
+    let gradient = crate::LinearGradient::angled(45.0, Color::black, Color::white);
+    let Some(pixels) = background_pixels(gradient.clone().into(), w, h) else {
+        return;
+    };
+    let at = |x: u32, y: u32| pixels[(y * w + x) as usize][0] as i32;
+    for d in [5, 12, 20] {
+        let (right, up) = (at(100 + d, 30), at(100, 30 - d));
+        assert!((right - up).abs() <= 2, "{d}: {right} vs {up}");
+    }
+    // CSS: the ends are the corners the angle points from and to.
+    assert!(at(2, h - 3) <= 5 && at(w - 3, 2) >= 250);
+}
+
+/// Every stop of a gradient shows, whatever their number.
+#[test]
+fn test_gradient_shows_all_its_stops() {
+    let colors: Vec<Color> = (0..12u32)
+        .map(|i| {
+            Color::from_rgb8(
+                if i % 2 == 0 { 255 } else { 0 },
+                (i * 20) as u8,
+                if i % 3 == 0 { 255 } else { 40 },
+            )
+        })
+        .collect();
+    let stops = colors
+        .iter()
+        .enumerate()
+        .map(|(i, c)| crate::ColorStop::new(i as f32 / 11.0, *c));
+    let (w, h) = (331u32, 20u32);
+    let gradient = crate::LinearGradient::new(90.0, stops);
+    let Some(pixels) = background_pixels(gradient.into(), w, h) else {
+        return;
+    };
+    for (i, c) in colors.iter().enumerate().take(11).skip(1) {
+        let got = pixels[(10 * w + i as u32 * 30) as usize];
+        let want = [c.r, c.g, c.b].map(|v| (v * 255.0) as i32);
+        for k in 0..3 {
+            assert!(
+                (got[k] as i32 - want[k]).abs() <= 6,
+                "stop {i}: {got:?} vs {want:?}"
+            );
+        }
+    }
+}
+
+/// An animated gradient leaves stops behind until they are thrown away, which
+/// moves those of every other box: the cached scene still matches a new one,
+/// under frosted glass too.
+#[test]
+fn test_animated_gradients_match_uncached_when_old_stops_go() {
+    let (w, h) = (120u32, 80u32);
+    let stripes = |shift: usize| {
+        let stops = (0..300).map(|i| {
+            let v = ((i * 7 + shift * 13) % 256) as u8;
+            crate::ColorStop::new(i as f32 / 299.0, Color::from_rgb8(v, 255 - v, 90))
+        });
+        crate::LinearGradient::new(120.0, stops)
+    };
+    for glass in [false, true] {
+        let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+            return;
+        };
+        let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+        let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+        let mut ctx = Context::new();
+        let root = ctx.create_node();
+        Style::new()
+            .width(Size::px(w as f32))
+            .height(Size::px(h as f32))
+            .bg_color(Color::white)
+            .apply_to_node(&mut ctx, root);
+        ctx.root_attach(root);
+        let mut boxed = |x: f32, style: Style| {
+            let n = ctx.create_node();
+            style
+                .position(PositionStrategy::absolute().left(x).top(10.0))
+                .width(Size::px(30.0))
+                .height(Size::px(50.0))
+                .apply_to_node(&mut ctx, n);
+            root.append(&mut ctx, n);
+            n
+        };
+        let moving = boxed(5.0, Style::new().bg_gradient(stripes(0)));
+        boxed(
+            40.0,
+            Style::new().bg_gradient(crate::LinearGradient::angled(30.0, Color::red, Color::blue)),
+        );
+        let pane = boxed(75.0, Style::new().bg_color(Color::from_rgba8(9, 9, 9, 60)));
+        if glass {
+            pane.update_effects(&mut ctx, |e| {
+                e.filters.push(crate::effects::Filter::classic_blur())
+            });
+        }
+        let mut thrown_away = false;
+        for frame in 1..40 {
+            moving.update_effects(&mut ctx, |e| e.background = stripes(frame).into());
+            let before = cached.quad_batch.gradients.len();
+            // Both draw the same change: rendering clears what is dirty.
+            let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+            let a = cached.render(&mut ctx).0;
+            thrown_away |= cached.quad_batch.gradients.len() < before;
+            ctx.dirty_effects = effects;
+            ctx.dirty_text = texts;
+            let b = uncached.render(&mut ctx).0;
+            assert!(a == b, "glass {glass}, frame {frame}");
+        }
+        assert!(thrown_away);
+    }
+}
+
+/// A fade to `transparent`, which is a transparent black, keeps its color all
+/// the way, as in CSS: white over white shows nothing of it.
+#[test]
+fn test_gradient_fades_to_transparent_without_darkening() {
+    let (w, h) = (100u32, 10u32);
+    let gradient = crate::LinearGradient::horizontal(Color::white, Color::transparent);
+    for t in [0.25, 0.5, 0.75] {
+        let c = gradient.sample_at(t);
+        assert!(c.r > 0.999 && (c.a - (1.0 - t)).abs() < 0.001, "{t}: {c:?}");
+    }
+    let Some(pixels) = background_pixels(gradient.into(), w, h) else {
+        return;
+    };
+    // The target holds premultiplied colors: white has them all equal.
+    for x in [25, 50, 75] {
+        let [r, g, b, a] = pixels[(5 * w + x) as usize];
+        assert!(r.abs_diff(a) <= 2 && g == r && b == r, "{x}: {r} {a}");
+    }
 }

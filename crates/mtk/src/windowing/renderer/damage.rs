@@ -577,11 +577,7 @@ fn scrollbar_snapshot(
 
 fn quad_draws_anything(eff: &crate::effects::Effects, computed: crate::layout::Computed) -> bool {
     let draws_background = eff.background_clip != crate::effects::BackgroundClip::Text
-        && match &eff.background {
-            crate::Background::Color(c) => c.a > 0.0,
-            crate::Background::Linear(lin) => lin.stops.iter().take(3).any(|s| s.color.a > 0.0),
-            crate::Background::Radial(rad) => rad.stops.iter().take(3).any(|s| s.color.a > 0.0),
-        };
+        && eff.background.has_visible_color();
     let draws_border = eff.border.color.a > 0.0
         && (computed.border.top > 0.0
             || computed.border.right > 0.0

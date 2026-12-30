@@ -51,6 +51,8 @@ fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 
         });
         pass.set_pipeline(&pipelines.solid);
         pass.set_bind_group(0, &pipelines.dummy_solid_bind_group, &[]);
+        let gradients = GradientBuffer::new(device, &pipelines.gradient_bind_group_layout);
+        pass.set_bind_group(1, &gradients.bind_group, &[]);
         pass.set_immediates(
             0,
             bytemuck::bytes_of(&SolidPushConstants {

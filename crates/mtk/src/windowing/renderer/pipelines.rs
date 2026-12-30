@@ -1,4 +1,5 @@
 use super::clip::css_corner_radii;
+use super::gradients::GradientBuffer;
 use super::quad_batch::{QuadInstance, SolidPushConstants};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
@@ -122,6 +123,7 @@ pub struct Pipelines {
 
     pub solid_bind_group_layout: wgpu::BindGroupLayout,
     pub dummy_solid_bind_group: wgpu::BindGroup,
+    pub gradient_bind_group_layout: wgpu::BindGroupLayout,
     pub text_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_sampler: wgpu::Sampler,
@@ -180,6 +182,8 @@ impl Pipelines {
                     },
                 ],
             });
+
+        let gradient_bind_group_layout = GradientBuffer::bind_group_layout(device);
 
         let text_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -284,7 +288,10 @@ impl Pipelines {
         let solid_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Solid Pipeline Layout"),
-                bind_group_layouts: &[Some(&solid_bind_group_layout)],
+                bind_group_layouts: &[
+                    Some(&solid_bind_group_layout),
+                    Some(&gradient_bind_group_layout),
+                ],
                 immediate_size: std::mem::size_of::<SolidPushConstants>() as u32,
             });
 
@@ -477,6 +484,7 @@ impl Pipelines {
             clear_rect,
             solid_bind_group_layout,
             dummy_solid_bind_group,
+            gradient_bind_group_layout,
             text_bind_group_layout,
             texture_bind_group_layout,
             texture_sampler,

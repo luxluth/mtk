@@ -3,13 +3,14 @@
 use super::clip::{clip_pixels, pack_clip_radii, rounded_clip_radii};
 use super::content_blur::{BlurPlan, ContentBlur, Item};
 use super::damage_pass::quad_screen_bounds;
+use super::gradients::GradientStops;
 use super::pipelines::ImmediateData;
 use super::quad_batch::QuadInstance;
 use super::retained::prepare_items_retained;
 use super::text_batch::RenderTextData;
 use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
-use crate::colors::{Background, ColorStop};
+use crate::colors::Background;
 use crate::effects::{BackgroundClip, BoxShadow, Effects, Filter};
 use crate::render::{RenderCommand, RenderCommandKind};
 use crate::style::{Computed, Rect, ScrollbarVisibility};
@@ -91,6 +92,7 @@ pub(super) fn prepare_command_slice<'a, I>(
         text_ranges,
         textures,
         context,
+        &mut GradientStops::default(),
         quad_instances,
         draw_batches,
     );
@@ -107,6 +109,7 @@ pub(super) fn prepare_commands<'a, I>(
     text_ranges: &HashMap<usize, RenderTextData>,
     textures: &Textures,
     context: &crate::Context,
+    gradients: &mut GradientStops,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) where
@@ -117,6 +120,7 @@ pub(super) fn prepare_commands<'a, I>(
         textures,
         screen: [screen.width as f32, screen.height as f32],
         scale: context.scale_factor.max(0.1),
+        gradients,
         quads: quad_instances,
         batches: draw_batches,
     };
@@ -167,56 +171,6 @@ struct BoxPlace {
     world: Affine,
 }
 
-/// The color and gradient fields of a [`QuadInstance`].
-struct Fill {
-    color: [f32; 4],
-    gradient_color: [f32; 4],
-    gradient_color2: [f32; 4],
-    params: [f32; 4],
-    stops: [f32; 4],
-}
-
-impl Fill {
-    fn new(background: &Background) -> Self {
-        match background {
-            Background::Color(c) => Self {
-                color: (*c).into(),
-                gradient_color: [0.0; 4],
-                gradient_color2: [0.0; 4],
-                params: [0.0; 4],
-                stops: [0.0, 1.0, 1.0, 1.0],
-            },
-            Background::Linear(lin) => Self::gradient(&lin.stops, [1.0, lin.angle, 0.0, 0.0]),
-            Background::Radial(rad) => {
-                Self::gradient(&rad.stops, [2.0, rad.center.0, rad.center.1, rad.radius])
-            }
-        }
-    }
-
-    /// Up to three stops: the shader takes no more.
-    fn gradient(stops: &[ColorStop], params: [f32; 4]) -> Self {
-        let color = |i: usize| stops.get(i).map_or([0.0; 4], |s| s.color.into());
-        let position = |i: usize| stops[i].position;
-        let positions = match stops.len() {
-            0 | 1 => [0.0, 1.0, 1.0],
-            2 => [position(0), position(1), 1.0],
-            _ => [position(0), position(1), position(2)],
-        };
-        Self {
-            color: color(0),
-            gradient_color: color(1),
-            gradient_color2: color(2),
-            params,
-            stops: [
-                positions[0],
-                positions[1],
-                positions[2],
-                stops.len().min(3) as f32,
-            ],
-        }
-    }
-}
-
 /// Appends what commands draw to a frame's quads and batches.
 struct Painter<'a> {
     context: &'a crate::Context,
@@ -225,6 +179,7 @@ struct Painter<'a> {
     screen: [f32; 2],
     /// Physical pixels per logical one.
     scale: f32,
+    gradients: &'a mut GradientStops,
     quads: &'a mut Vec<QuadInstance>,
     batches: &'a mut Vec<DrawBatch>,
 }
@@ -415,15 +370,11 @@ impl Painter<'_> {
         computed: &Computed,
         world: &Affine,
     ) {
-        let fill = Fill::new(&effects.background);
         let clip_to_text = effects.background_clip == BackgroundClip::Text;
         // Most boxes are layout containers that draw nothing, yet a quad would
         // run the box shader over their whole area (and pages nest several
         // window-sized ones): skip them.
-        let draws_background = !clip_to_text
-            && (fill.color[3] > 0.0
-                || fill.gradient_color[3] > 0.0
-                || fill.gradient_color2[3] > 0.0);
+        let draws_background = !clip_to_text && effects.background.has_visible_color();
         let draws_border =
             quad.border_color[3] > 0.0 && quad.border_widths.iter().any(|w| *w > 0.0);
         let draws_shadow = quad.shadow_color[3] > 0.0;
@@ -439,11 +390,20 @@ impl Painter<'_> {
         };
         let p = computed.padding;
         quad.padding_widths = [p.top, p.right, p.bottom, p.left].map(|v| v * self.scale);
-        quad.color = fill.color;
-        quad.gradient_color = fill.gradient_color;
-        quad.gradient_color2 = fill.gradient_color2;
-        quad.gradient_params = fill.params;
-        quad.gradient_stops = fill.stops;
+        // What a border or a shadow is drawn around may have no color itself.
+        if draws_background {
+            match &effects.background {
+                Background::Color(c) => quad.color = (*c).into(),
+                Background::Linear(g) => {
+                    quad.gradient_params = [1.0, g.angle, 0.0, 0.0];
+                    quad.gradient_range = self.gradients.push(&g.stops);
+                }
+                Background::Radial(g) => {
+                    quad.gradient_params = [2.0, g.center.0, g.center.1, g.radius];
+                    quad.gradient_range = self.gradients.push(&g.stops);
+                }
+            }
+        }
         self.push(quad.with_transform(world));
     }
 
@@ -716,6 +676,7 @@ pub(super) fn prepare_items(
     text_ranges: &HashMap<usize, RenderTextData>,
     textures: &Textures,
     context: &crate::Context,
+    gradients: &mut GradientStops,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) {
@@ -731,6 +692,7 @@ pub(super) fn prepare_items(
         text_ranges,
         textures,
         context,
+        gradients,
         quad_instances,
         draw_batches,
         None,

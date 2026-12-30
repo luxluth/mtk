@@ -7,6 +7,7 @@ pub(crate) mod content_blur;
 pub(crate) mod damage;
 mod damage_pass;
 mod execute;
+pub(crate) mod gradients;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
 mod retained;
@@ -300,7 +301,7 @@ impl Renderer {
             &atlas.view,
             &atlas.sampler,
         );
-        let quad_batch = QuadBatch::new(&device);
+        let quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
 
         let svg_pool = SvgRasterPool::new(Arc::clone(&window));
 
@@ -548,7 +549,7 @@ impl Renderer {
             &mut scratch.quads,
             &mut scratch.batches,
             &mut scratch.batch_bounds,
-            &self.quad_batch,
+            &mut self.quad_batch,
             &mut self.last_uploaded_quads,
             &self.queue,
         ) else {
@@ -576,6 +577,9 @@ impl Renderer {
         // drawn into its own texture.
         let plan = content_blur::plan(frame.context, frame.cmds, self.size.width, self.size.height);
         scratch.quads.clear();
+        if self.quad_batch.gradients.begin_build() {
+            self.scene_signature = None;
+        }
         scratch.items.clear();
         for batches in &mut scratch.group_batches {
             batches.clear();
@@ -633,6 +637,7 @@ impl Renderer {
                     &self.text_batch.retained_ranges,
                     &self.textures,
                     frame.context,
+                    &mut self.quad_batch.gradients,
                     &mut scratch.quads,
                     &mut scratch.group_batches[g],
                 );
@@ -660,6 +665,7 @@ impl Renderer {
             &self.text_batch.retained_ranges,
             &self.textures,
             frame.context,
+            &mut self.quad_batch.gradients,
             &mut scratch.quads,
             &mut scratch.batches,
             (!self.no_cache).then_some(&mut self.retained),
@@ -711,6 +717,7 @@ impl Renderer {
                 &self.text_batch.retained_ranges,
                 &self.textures,
                 frame.context,
+                &mut self.quad_batch.gradients,
                 &mut scratch.quads,
                 batches,
             );
@@ -790,7 +797,7 @@ impl Renderer {
                 &self.pipelines,
                 &self.pipelines.dummy_solid_bind_group,
                 &self.text_batch.bind_group,
-                &self.quad_batch.buffer,
+                &self.quad_batch,
                 &self.textures,
                 &self.content_blur.slots,
                 self.gpu_timer.as_mut(),
@@ -844,7 +851,7 @@ impl Renderer {
             &self.pipelines,
             blurred_backdrop,
             &self.text_batch.bind_group,
-            &self.quad_batch.buffer,
+            &self.quad_batch,
             &self.textures,
             &self.content_blur.slots,
             self.gpu_timer.as_mut(),
@@ -883,7 +890,7 @@ impl Renderer {
             frame.dirty_nodes,
             group_rects,
             &self.text_batch.bind_group,
-            &self.quad_batch.buffer,
+            &self.quad_batch,
             &self.textures,
             &self.content_blur.slots,
             self.gpu_timer.as_mut(),

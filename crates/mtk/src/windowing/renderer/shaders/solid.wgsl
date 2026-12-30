@@ -6,6 +6,13 @@ var<immediate> pc: PushConstants;
 @group(0) @binding(0) var blurred_texture: texture_2d<f32>;
 @group(0) @binding(1) var blurred_sampler: sampler;
 
+struct ColorStop {
+    color: vec4<f32>,
+    position: f32,
+}
+// The stops of every gradient: a box's are a range of them.
+@group(1) @binding(0) var<storage, read> color_stops: array<ColorStop>;
+
 struct VertexInput {
     @builtin(vertex_index) in_vertex_index: u32,
     // x, y, w, h of the box in physical layout coordinates.
@@ -22,11 +29,10 @@ struct VertexInput {
     @location(8) shadow_params: vec4<f32>,
     @location(9) effects: vec4<f32>,
     @location(10) clip_rect: vec4<f32>,
-    @location(11) gradient_color: vec4<f32>,
-    @location(12) gradient_color2: vec4<f32>,
-    @location(13) gradient_params: vec4<f32>,
-    @location(14) gradient_stops: vec4<f32>,
-    @location(15) padding_widths: vec4<f32>,
+    @location(11) gradient_params: vec4<f32>,
+    @location(12) padding_widths: vec4<f32>,
+    // Its first stop, and how many there are.
+    @location(13) gradient_range: vec2<u32>,
 }
 
 struct VertexOutput {
@@ -47,11 +53,9 @@ struct VertexOutput {
     // w: background clip.
     @location(9) @interpolate(flat) fragEffects: vec4<f32>,
     @location(10) @interpolate(flat) fragClipRect: vec4<f32>,
-    @location(11) @interpolate(flat) fragGradientColor: vec4<f32>,
-    @location(12) @interpolate(flat) fragGradientColor2: vec4<f32>,
-    @location(13) @interpolate(flat) fragGradientParams: vec4<f32>,
-    @location(14) @interpolate(flat) fragGradientStops: vec4<f32>,
-    @location(15) @interpolate(flat) fragPaddingWidths: vec4<f32>,
+    @location(11) @interpolate(flat) fragGradientParams: vec4<f32>,
+    @location(12) @interpolate(flat) fragPaddingWidths: vec4<f32>,
+    @location(13) @interpolate(flat) fragGradientRange: vec2<u32>,
 }
 
 @vertex
@@ -116,10 +120,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.fragShadowParams = vec4<f32>(in.shadow_params.x, aa, 0.0, in.shadow_params.w);
     out.fragEffects = in.effects;
     out.fragClipRect = in.clip_rect;
-    out.fragGradientColor = in.gradient_color;
-    out.fragGradientColor2 = in.gradient_color2;
     out.fragGradientParams = in.gradient_params;
-    out.fragGradientStops = in.gradient_stops;
+    out.fragGradientRange = in.gradient_range;
     out.fragPaddingWidths = in.padding_widths;
     return out;
 }
@@ -249,6 +251,29 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     return color;
 }
 
+// The color at `t` along the gradient whose stops are `range`, which holds
+// one at least.
+fn gradientColor(range: vec2<u32>, t: f32) -> vec4<f32> {
+    var before = color_stops[range.x];
+    if t <= before.position {
+        return before.color;
+    }
+    for (var i = 1u; i < range.y; i++) {
+        let after = color_stops[range.x + i];
+        if t < after.position {
+            let span = max(after.position - before.position, 0.000001);
+            // Mixed premultiplied, as in CSS: a transparent stop fades the
+            // other's color out without tinting it with its own.
+            let k = (t - before.position) / span;
+            let a = mix(before.color.a, after.color.a, k);
+            let rgb = mix(before.color.rgb * before.color.a, after.color.rgb * after.color.a, k);
+            return vec4<f32>(rgb / max(a, 0.000001), a);
+        }
+        before = after;
+    }
+    return before.color;
+}
+
 fn shade(in: VertexOutput) -> vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
@@ -259,40 +284,21 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     let grad_type = in.fragGradientParams.x;
 
     if grad_type > 0.5 {
-        let uv = (p + b) / in.fragQuadSize;
         var t = 0.0;
-
         if grad_type < 1.5 {
-            // Linear Gradient (type == 1.0)
+            // Linear. As in CSS, the angle is one on the screen, and the line
+            // is as long as it takes for the ends to reach the corners.
             let rad = radians(in.fragGradientParams.y);
             let dir = vec2<f32>(sin(rad), -cos(rad));
-            let half_extent = max(0.0001, 0.5 * (abs(dir.x) + abs(dir.y)));
-            t = clamp(dot(uv - vec2<f32>(0.5, 0.5), dir) / (2.0 * half_extent) + 0.5, 0.0, 1.0);
+            let line = max(dot(abs(dir), in.fragQuadSize), 0.0001);
+            t = dot(p, dir) / line + 0.5;
         } else {
-            // Radial Gradient (type == 2.0)
-            let center = in.fragGradientParams.yz;
+            // Radial, stretched with the box.
+            let uv = (p + b) / in.fragQuadSize;
             let radius = max(in.fragGradientParams.w, 0.0001);
-            let dist_center = length(uv - center);
-            t = clamp(dist_center / radius, 0.0, 1.0);
+            t = length(uv - in.fragGradientParams.yz) / radius;
         }
-
-        let num_stops = in.fragGradientStops.w;
-        let p0 = in.fragGradientStops.x;
-        let p1 = in.fragGradientStops.y;
-        let p2 = in.fragGradientStops.z;
-
-        if num_stops <= 2.0 {
-            let factor = clamp((t - p0) / max(p1 - p0, 0.0001), 0.0, 1.0);
-            base_color = mix(in.fragColor, in.fragGradientColor, factor);
-        } else {
-            if t <= p1 {
-                let factor = clamp((t - p0) / max(p1 - p0, 0.0001), 0.0, 1.0);
-                base_color = mix(in.fragColor, in.fragGradientColor, factor);
-            } else {
-                let factor = clamp((t - p1) / max(p2 - p1, 0.0001), 0.0, 1.0);
-                base_color = mix(in.fragGradientColor, in.fragGradientColor2, factor);
-            }
-        }
+        base_color = gradientColor(in.fragGradientRange, t);
     }
 
     // Fast path: most of a box's pixels sit well inside it, where the

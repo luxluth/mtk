@@ -5,6 +5,7 @@ use super::commands::DrawBatch;
 use super::content_blur::{BlurPlan, ContentBlur};
 use super::execute::execute_draw_batches;
 use super::pipelines::Pipelines;
+use super::quad_batch::QuadBatch;
 use super::signature::group_local_signature;
 use super::textures::Textures;
 use winit::dpi::PhysicalSize;
@@ -73,7 +74,7 @@ pub(super) fn encode_blur_groups(
     screen: PhysicalSize<u32>,
     pipelines: &Pipelines,
     text_bind_group: &wgpu::BindGroup,
-    quad_buffer: &wgpu::Buffer,
+    quad_batch: &QuadBatch,
     textures: &Textures,
     content_blur: &mut ContentBlur,
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
@@ -133,7 +134,7 @@ pub(super) fn encode_blur_groups(
                 pipelines,
                 &pipelines.dummy_solid_bind_group,
                 text_bind_group,
-                quad_buffer,
+                quad_batch,
                 textures,
                 &content_blur.slots,
                 None,
@@ -164,7 +165,7 @@ impl Renderer {
                 self.size,
                 &self.pipelines,
                 &self.text_batch.bind_group,
-                &self.quad_batch.buffer,
+                &self.quad_batch,
                 &self.textures,
                 &mut self.content_blur,
                 self.gpu_timer.as_mut(),

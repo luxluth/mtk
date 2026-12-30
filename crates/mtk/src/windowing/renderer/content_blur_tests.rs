@@ -36,7 +36,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
         &atlas.view,
         &atlas.sampler,
     );
-    let mut quad_batch = QuadBatch::new(&device);
+    let mut quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
     let mut content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
 
     ctx.compute_layout(w as f32, h as f32);
@@ -90,6 +90,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
                 &texts,
                 &textures,
                 ctx,
+                &mut quad_batch.gradients,
                 &mut quads,
                 &mut batches,
             );
@@ -107,6 +108,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
         &texts,
         &textures,
         ctx,
+        &mut quad_batch.gradients,
         &mut quads,
         &mut batches,
     );
@@ -138,7 +140,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
             PhysicalSize::new(w, h),
             &pipelines,
             &text_batch.bind_group,
-            &quad_batch.buffer,
+            &quad_batch,
             &textures,
             &mut content_blur,
             None,
@@ -165,7 +167,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
             &pipelines,
             &pipelines.dummy_solid_bind_group,
             &text_batch.bind_group,
-            &quad_batch.buffer,
+            &quad_batch,
             &textures,
             &content_blur.slots,
             None,
@@ -378,7 +380,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
         &atlas.view,
         &atlas.sampler,
     );
-    let mut quad_batch = QuadBatch::new(&device);
+    let mut quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
     let mut content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
 
     let mut ctx = Context::new();
@@ -438,6 +440,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
                     &texts,
                     &textures,
                     ctx,
+                    &mut quad_batch.gradients,
                     &mut quads,
                     &mut batches,
                 );
@@ -455,6 +458,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             &texts,
             &textures,
             ctx,
+            &mut quad_batch.gradients,
             &mut quads,
             &mut batches,
         );
@@ -485,7 +489,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             PhysicalSize::new(w, h),
             &pipelines,
             &text_batch.bind_group,
-            &quad_batch.buffer,
+            &quad_batch,
             &textures,
             &mut content_blur,
             None,
@@ -511,7 +515,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
                 &pipelines,
                 &pipelines.dummy_solid_bind_group,
                 &text_batch.bind_group,
-                &quad_batch.buffer,
+                &quad_batch,
                 &textures,
                 &content_blur.slots,
                 None,

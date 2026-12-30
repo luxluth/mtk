@@ -1209,6 +1209,37 @@ impl ColorStop {
     }
 }
 
+/// The color at `t` among `stops`, as `gradientColor` in `solid.wgsl`: as in
+/// CSS, a stop placed before the one it follows moves onto it.
+fn sample_stops(stops: &[ColorStop], t: f32) -> Color {
+    let Some((mut before, rest)) = stops.split_first().map(|(s, rest)| (*s, rest)) else {
+        return Color::transparent;
+    };
+    if t <= before.position {
+        return before.color;
+    }
+    for stop in rest {
+        let position = stop.position.max(before.position);
+        if t < position {
+            let span = (position - before.position).max(1e-6);
+            let k = (t - before.position) / span;
+            // Mixed premultiplied: a transparent stop fades the other's color
+            // out without tinting it with its own.
+            let (from, to) = (before.color, stop.color);
+            let a = from.a + (to.a - from.a) * k;
+            let mix = |x: f32, y: f32| (x * from.a * (1.0 - k) + y * to.a * k) / a.max(1e-6);
+            return Color {
+                r: mix(from.r, to.r),
+                g: mix(from.g, to.g),
+                b: mix(from.b, to.b),
+                a,
+            };
+        }
+        before = ColorStop::new(position, stop.color);
+    }
+    before.color
+}
+
 /// A linear color gradient interpolating across a specific angle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinearGradient {
@@ -1242,37 +1273,19 @@ impl LinearGradient {
         Self::new(angle, [ColorStop::new(0.0, from), ColorStop::new(1.0, to)])
     }
 
-    /// Evaluates the interpolated color at normalized position `t` (0.0 to 1.0).
+    /// The color at `t` along the gradient: 0.0 at its start, 1.0 at its end.
     pub fn sample_at(&self, t: f32) -> Color {
-        if self.stops.is_empty() {
-            return Color::transparent;
-        }
-        if self.stops.len() == 1 || t <= self.stops[0].position {
-            return self.stops[0].color;
-        }
-        if t >= self.stops.last().unwrap().position {
-            return self.stops.last().unwrap().color;
-        }
-        for i in 0..self.stops.len() - 1 {
-            let s0 = &self.stops[i];
-            let s1 = &self.stops[i + 1];
-            if t >= s0.position && t <= s1.position {
-                let range = (s1.position - s0.position).max(1e-4);
-                let factor = ((t - s0.position) / range).clamp(0.0, 1.0);
-                return s0.color.lerp(&s1.color, factor as f64);
-            }
-        }
-        self.stops.last().unwrap().color
+        sample_stops(&self.stops, t)
     }
 
-    /// Evaluates the gradient color at normalized UV coordinate `(u, v)` where `(0, 0)` is top-left and `(1, 1)` is bottom-right.
-    pub fn sample_uv(&self, uv: (f32, f32)) -> Color {
-        let rad = self.angle.to_radians();
-        let dir = (rad.sin(), -rad.cos());
-        let half_extent = (0.5 * (dir.0.abs() + dir.1.abs())).max(0.0001);
-        let t = (((uv.0 - 0.5) * dir.0 + (uv.1 - 0.5) * dir.1) / (2.0 * half_extent) + 0.5)
-            .clamp(0.0, 1.0);
-        self.sample_at(t)
+    /// The color at `uv` of a box of `size`, from `(0, 0)` at its top left to
+    /// `(1, 1)` at its bottom right. The size matters: the angle is one on the
+    /// screen, whatever the shape of the box.
+    pub fn sample_uv(&self, uv: (f32, f32), size: (f32, f32)) -> Color {
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let line = (sin.abs() * size.0 + cos.abs() * size.1).max(0.0001);
+        let along = (uv.0 - 0.5) * size.0 * sin - (uv.1 - 0.5) * size.1 * cos;
+        self.sample_at(along / line + 0.5)
     }
 }
 
@@ -1310,27 +1323,9 @@ impl RadialGradient {
         )
     }
 
-    /// Evaluates the interpolated color at normalized distance `t` (0.0 to 1.0).
+    /// The color at `t` from the center: 1.0 at the radius.
     pub fn sample_at(&self, t: f32) -> Color {
-        if self.stops.is_empty() {
-            return Color::transparent;
-        }
-        if self.stops.len() == 1 || t <= self.stops[0].position {
-            return self.stops[0].color;
-        }
-        if t >= self.stops.last().unwrap().position {
-            return self.stops.last().unwrap().color;
-        }
-        for i in 0..self.stops.len() - 1 {
-            let s0 = &self.stops[i];
-            let s1 = &self.stops[i + 1];
-            if t >= s0.position && t <= s1.position {
-                let range = (s1.position - s0.position).max(1e-4);
-                let factor = ((t - s0.position) / range).clamp(0.0, 1.0);
-                return s0.color.lerp(&s1.color, factor as f64);
-            }
-        }
-        self.stops.last().unwrap().color
+        sample_stops(&self.stops, t)
     }
 
     /// Evaluates the radial gradient color at normalized UV coordinate `(u, v)`.
@@ -1338,8 +1333,7 @@ impl RadialGradient {
         let dx = uv.0 - self.center.0;
         let dy = uv.1 - self.center.1;
         let dist = (dx * dx + dy * dy).sqrt();
-        let t = (dist / self.radius.max(0.0001)).clamp(0.0, 1.0);
-        self.sample_at(t)
+        self.sample_at(dist / self.radius.max(0.0001))
     }
 }
 
@@ -1385,11 +1379,22 @@ impl Background {
         }
     }
 
-    /// Evaluates the background color at normalized coordinate `(u, v)` (0.0 to 1.0).
-    pub fn sample_uv(&self, uv: (f32, f32)) -> Color {
+    /// Whether some of it shows, however faint.
+    pub(crate) fn has_visible_color(&self) -> bool {
+        let any = |stops: &[ColorStop]| stops.iter().any(|s| s.color.a > 0.0);
+        match self {
+            Background::Color(c) => c.a > 0.0,
+            Background::Linear(l) => any(&l.stops),
+            Background::Radial(r) => any(&r.stops),
+        }
+    }
+
+    /// The color at `uv` of a box of `size`, from `(0, 0)` at its top left to
+    /// `(1, 1)` at its bottom right.
+    pub fn sample_uv(&self, uv: (f32, f32), size: (f32, f32)) -> Color {
         match self {
             Background::Color(c) => *c,
-            Background::Linear(lin) => lin.sample_uv(uv),
+            Background::Linear(lin) => lin.sample_uv(uv, size),
             Background::Radial(rad) => rad.sample_uv(uv),
         }
     }

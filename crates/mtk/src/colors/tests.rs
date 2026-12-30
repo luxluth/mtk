@@ -108,16 +108,16 @@ fn test_gradient_and_background_primitives() {
     assert_eq!(bg_lin.primary_color(), red);
 
     // Test gradient sampling
-    let mid = bg_lin.sample_uv((0.5, 0.5));
+    let mid = bg_lin.sample_uv((0.5, 0.5), (100.0, 40.0));
     assert!((mid.r - 0.5).abs() < 1e-6);
     assert!((mid.b - 0.5).abs() < 1e-6);
 
-    let top = bg_lin.sample_uv((0.5, 0.0));
+    let top = bg_lin.sample_uv((0.5, 0.0), (100.0, 40.0));
     assert!((top.r - red.r).abs() < 1e-5);
     assert!((top.g - red.g).abs() < 1e-5);
     assert!((top.b - red.b).abs() < 1e-5);
 
-    let bottom = bg_lin.sample_uv((0.5, 1.0));
+    let bottom = bg_lin.sample_uv((0.5, 1.0), (100.0, 40.0));
     assert!((bottom.r - blue.r).abs() < 1e-5);
     assert!((bottom.g - blue.g).abs() < 1e-5);
     assert!((bottom.b - blue.b).abs() < 1e-5);

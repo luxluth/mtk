@@ -1083,9 +1083,7 @@ fn test_gradient_quad_generation() {
     assert!(lin_quad.is_some(), "Linear gradient quad must be generated");
     let lq = lin_quad.unwrap();
     assert_eq!(lq.gradient_params[1], 180.0); // 180 deg (vertical)
-    assert_eq!(lq.color, [1.0, 0.0, 0.0, 1.0]); // red
-    assert_eq!(lq.gradient_color, [0.0, 0.0, 1.0, 1.0]); // blue
-    assert_eq!(lq.gradient_stops[3], 2.0); // 2 stops
+    assert_eq!(lq.gradient_range[1], 2); // 2 stops
 
     let rad_quad = quad_instances.iter().find(|q| q.gradient_params[0] == 2.0);
     assert!(rad_quad.is_some(), "Radial gradient quad must be generated");
@@ -1093,9 +1091,8 @@ fn test_gradient_quad_generation() {
     assert_eq!(rq.gradient_params[1], 0.5); // center.x
     assert_eq!(rq.gradient_params[2], 0.5); // center.y
     assert_eq!(rq.gradient_params[3], 0.5); // radius
-    assert_eq!(rq.color, [1.0, 0.0, 0.0, 1.0]); // red
-    assert_eq!(rq.gradient_color, [0.0, 0.0, 1.0, 1.0]); // blue
-    assert_eq!(rq.gradient_stops[3], 2.0); // 2 stops
+    // The same stops as the linear one.
+    assert_eq!(rq.gradient_range, lq.gradient_range);
 }
 
 #[test]

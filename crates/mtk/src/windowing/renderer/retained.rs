@@ -3,6 +3,7 @@
 use super::commands::{DrawBatch, prepare_commands};
 use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
+use super::gradients::GradientStops;
 use super::quad_batch::{QuadBatch, QuadInstance};
 use super::text_batch::RenderTextData;
 use super::textures::Textures;
@@ -55,6 +56,7 @@ pub(super) fn prepare_items_retained(
     text_ranges: &HashMap<usize, RenderTextData>,
     textures: &Textures,
     context: &crate::Context,
+    gradients: &mut GradientStops,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
     mut retained: Option<&mut RetainedScene>,
@@ -98,6 +100,7 @@ pub(super) fn prepare_items_retained(
                         text_ranges,
                         textures,
                         context,
+                        gradients,
                         quad_instances,
                         draw_batches,
                     );
@@ -139,6 +142,7 @@ pub(super) fn prepare_items_retained(
                     text_ranges,
                     textures,
                     context,
+                    gradients,
                     quad_instances,
                     draw_batches,
                 );
@@ -223,6 +227,7 @@ pub(super) fn upload_quads_diff(
     prev: &mut Vec<QuadInstance>,
     no_cache: bool,
 ) -> usize {
+    quad_batch.upload_gradients(queue);
     if quads.len() > quad_batch.capacity {
         quad_batch.ensure_capacity(device, quads.len());
         prev.clear();
@@ -289,7 +294,7 @@ pub(super) fn try_retain_and_patch_scene(
     quad_instances: &mut [QuadInstance],
     batches: &mut [DrawBatch],
     _batch_bounds: &mut [[f32; 4]],
-    quad_batch: &QuadBatch,
+    quad_batch: &mut QuadBatch,
     last_uploaded_quads: &mut [QuadInstance],
     queue: &wgpu::Queue,
 ) -> Option<RetainPatchResult> {
@@ -307,6 +312,7 @@ pub(super) fn try_retain_and_patch_scene(
         || retained.resource_topology_rev != resource_topology_rev
         || text_out.decorations_changed
         || text_out.full_rebuild
+        || quad_batch.gradients.is_full()
     {
         return None;
     }
@@ -368,6 +374,7 @@ pub(super) fn try_retain_and_patch_scene(
                 text_ranges,
                 textures,
                 context,
+                &mut quad_batch.gradients,
                 &mut patch_quads,
                 &mut patch_batches,
             );
@@ -399,6 +406,7 @@ pub(super) fn try_retain_and_patch_scene(
                 text_ranges,
                 textures,
                 context,
+                &mut quad_batch.gradients,
                 &mut patch_quads,
                 &mut patch_batches,
             );
@@ -412,6 +420,7 @@ pub(super) fn try_retain_and_patch_scene(
         }
     }
 
+    quad_batch.upload_gradients(queue);
     if !dirty_quad_ranges.is_empty() {
         let can_diff = last_uploaded_quads.len() == quad_instances.len();
         let mut upload_spans: Vec<(usize, usize)> = Vec::with_capacity(dirty_quad_ranges.len());

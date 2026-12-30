@@ -6,7 +6,7 @@ use super::content_blur::{BlurPlan, ContentBlur};
 use super::damage::{DamageDecision, DamageTracker};
 use super::execute::execute_draw_batches_inner;
 use super::pipelines::{ImmediateData, Pipelines};
-use super::quad_batch::QuadInstance;
+use super::quad_batch::{QuadBatch, QuadInstance};
 use super::retained::{RetainedScene, collect_descendants, subtree_looks_changed};
 use super::scene::SceneTarget;
 use super::textures::Textures;
@@ -278,7 +278,7 @@ pub(super) fn execute_single_pass_with_damage<'a>(
     dirty_nodes: &std::collections::HashSet<crate::Node>,
     group_rects: &[(crate::Node, [f32; 4], bool)],
     text_bind_group: &'a wgpu::BindGroup,
-    quad_buffer: &'a wgpu::Buffer,
+    quad_batch: &'a QuadBatch,
     textures: &'a Textures,
     blur_slots: &'a [content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
@@ -325,7 +325,7 @@ pub(super) fn execute_single_pass_with_damage<'a>(
                 pipelines,
                 &pipelines.dummy_solid_bind_group,
                 text_bind_group,
-                quad_buffer,
+                quad_batch,
                 textures,
                 blur_slots,
                 timer,
@@ -366,7 +366,7 @@ pub(super) fn execute_single_pass_with_damage<'a>(
                     pipelines,
                     &pipelines.dummy_solid_bind_group,
                     text_bind_group,
-                    quad_buffer,
+                    quad_batch,
                     textures,
                     blur_slots,
                     timer.as_deref_mut(),
@@ -437,7 +437,7 @@ pub(super) fn execute_single_pass_with_damage<'a>(
                         pipelines,
                         &pipelines.dummy_solid_bind_group,
                         text_bind_group,
-                        quad_buffer,
+                        quad_batch,
                         textures,
                         blur_slots,
                         timer.as_deref_mut(),

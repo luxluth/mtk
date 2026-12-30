@@ -1067,7 +1067,10 @@ fn build_glyphs(
                     } else {
                         0.5
                     };
-                    effects.background.sample_uv((uv_x, uv_y)).into()
+                    effects
+                        .background
+                        .sample_uv((uv_x, uv_y), (text_w, text_h))
+                        .into()
                 } else {
                     brush.into()
                 };
