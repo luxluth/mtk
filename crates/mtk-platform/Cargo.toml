@@ -1,0 +1,43 @@
+[package]
+name = "mtk-platform"
+version = "0.1.0-beta.4"
+edition.workspace = true
+authors.workspace = true
+description = "What a desktop offers its apps beyond a window, for MTK"
+license.workspace = true
+repository.workspace = true
+categories = ["gui", "os"]
+
+[dependencies]
+log = { version = "0.4", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "6.11", features = ["tokio"], optional = true }
+tokio = { version = "1.55.1", features = ["rt", "sync"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.101", optional = true }
+windows-time = { version = "0.101", optional = true }
+
+[features]
+default = []
+# The media keys, and the system's panel for what plays.
+media = [
+  "dep:log",
+  "dep:zbus",
+  "dep:tokio",
+  "dep:windows",
+  "dep:windows-time",
+  "windows/Foundation",
+  "windows/Media_Playback",
+  "windows/Storage_Streams",
+  "windows/Win32_System_Com",
+  "windows/Win32_UI_Shell",
+]
+
+[[example]]
+name = "media_session"
+required-features = ["media"]
+
+[lints]
+workspace = true

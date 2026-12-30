@@ -37,7 +37,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install system libraries
         run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev libxkbcommon-dev libwayland-dev
-      - run: cargo test --workspace
+      - run: cargo test --workspace --features mtk-platform/media
 
   build:
     name: build (${{ matrix.os }})
@@ -50,4 +50,4 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --all-targets --features mtk-rs/accessibility,mtk-rs/debugger
+      - run: cargo build --workspace --all-targets --features mtk-rs/accessibility,mtk-rs/debugger,mtk-platform/media
