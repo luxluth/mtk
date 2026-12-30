@@ -19,6 +19,14 @@ pub(crate) fn is_node_invisible(context: &crate::Context, mut node: crate::Node)
     }
 }
 
+/// Whether `node` and all it holds are drawn into a texture first, which then
+/// takes its opacity: it is blurred, or faded with content that overlaps.
+#[inline]
+pub(crate) fn is_group_root(context: &crate::Context, node: crate::Node) -> bool {
+    context.opacity_groups.contains(&node)
+        || context.effects.get(&node).is_some_and(|e| e.blur > 0.0)
+}
+
 #[inline]
 pub(crate) fn compute_effective_opacity(context: &crate::Context, mut node: crate::Node) -> f32 {
     let mut alpha = 1.0;
@@ -35,18 +43,20 @@ pub(crate) fn compute_effective_opacity(context: &crate::Context, mut node: crat
     alpha
 }
 
+/// The opacity `node` is drawn with, without what its group's texture takes
+/// (see [`is_group_root`]), and its whole opacity.
 #[inline]
 pub(crate) fn compute_draw_opacity(context: &crate::Context, mut node: crate::Node) -> (f32, f32) {
     let mut local_alpha = 1.0;
     let mut full_alpha = 1.0;
-    let mut inside_blur = false;
+    let mut inside_group = false;
     loop {
         if let Some(eff) = context.effects.get(&node) {
-            if eff.blur > 0.0 {
-                inside_blur = true;
+            if is_group_root(context, node) {
+                inside_group = true;
             }
             full_alpha *= eff.opacity;
-            if !inside_blur {
+            if !inside_group {
                 local_alpha *= eff.opacity;
             }
         }

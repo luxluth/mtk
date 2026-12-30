@@ -8,6 +8,7 @@ pub(crate) mod damage;
 mod damage_pass;
 mod execute;
 pub(crate) mod gradients;
+pub(crate) mod opacity_groups;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
 mod retained;
@@ -586,7 +587,10 @@ impl Renderer {
         }
         match &plan {
             Some(plan) => self.prepare_blur_groups(frame, plan, scratch),
-            None => scratch.items.extend((0..frame.cmds.len()).map(Item::Cmd)),
+            None => {
+                self.content_blur.release_unused(&[]);
+                scratch.items.extend((0..frame.cmds.len()).map(Item::Cmd));
+            }
         }
 
         let first_glass = top_items(plan.as_ref(), &scratch.items)

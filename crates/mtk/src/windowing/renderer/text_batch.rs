@@ -5,7 +5,7 @@ use crate::style::TextStyle;
 use bytemuck::{Pod, Zeroable};
 use parley::layout::{Affinity, PositionedLayoutItem};
 use parley::{Cursor, Selection};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -85,6 +85,9 @@ pub struct TextBatch {
     node_glyphs: foldhash::HashMap<crate::Node, NodeGlyphs>,
     frame: u64,
     atlas_generation: u64,
+    /// The context's opacity groups in the last frame: text that enters or
+    /// leaves one changes opacity.
+    opacity_groups: HashSet<crate::Node>,
 }
 
 /// The bind group the text pipeline draws `buffer`'s glyphs with.
@@ -155,6 +158,7 @@ impl TextBatch {
             node_glyphs: Default::default(),
             frame: 0,
             atlas_generation: 0,
+            opacity_groups: HashSet::new(),
         }
     }
 
@@ -553,6 +557,15 @@ impl TextBatch {
             self.retained_valid = false;
         }
 
+        let regrouped: HashSet<crate::Node> = self
+            .opacity_groups
+            .symmetric_difference(&context.opacity_groups)
+            .copied()
+            .collect();
+        if !regrouped.is_empty() {
+            self.opacity_groups.clone_from(&context.opacity_groups);
+        }
+
         let can_retain = !no_cache
             && self.retained_valid
             && self.last_scale_factor == scale_factor
@@ -582,7 +595,7 @@ impl TextBatch {
                         && context.render_command(cmd_index).is_some_and(|c| {
                             c.computed() != *prev_comp || c.transform() != prev_tf
                         });
-                    let ancestor_effect_affects = has_dirty_effect_ancestor(context, node)
+                    let ancestor_effect_affects = has_changed_ancestor(context, node, &regrouped)
                         && match self.retained_ranges.get(&cmd_index) {
                             None => true,
                             Some(existing) => {
@@ -886,12 +899,18 @@ impl TextBatch {
     }
 }
 
-fn has_dirty_effect_ancestor(context: &crate::Context, mut node: crate::Node) -> bool {
-    if context.dirty_effects.is_empty() {
+/// Whether the effects of `node` or of a node above it changed, or whether it
+/// is one of `regrouped`.
+fn has_changed_ancestor(
+    context: &crate::Context,
+    mut node: crate::Node,
+    regrouped: &HashSet<crate::Node>,
+) -> bool {
+    if context.dirty_effects.is_empty() && regrouped.is_empty() {
         return false;
     }
     loop {
-        if context.dirty_effects.contains(&node) {
+        if context.dirty_effects.contains(&node) || regrouped.contains(&node) {
             return true;
         }
         let Some(parent) = node.parent(context) else {
@@ -919,15 +938,15 @@ pub(crate) fn node_render_state(
         full_alpha: 1.0,
         clip_text: None,
     };
-    let mut inside_blur = false;
+    let mut inside_group = false;
     let mut curr = Some(node);
     while let Some(n) = curr {
         if let Some(eff) = context.effects.get(&n) {
-            if eff.blur > 0.0 {
-                inside_blur = true;
+            if super::visibility::is_group_root(context, n) {
+                inside_group = true;
             }
             state.full_alpha *= eff.opacity;
-            if !inside_blur {
+            if !inside_group {
                 state.alpha *= eff.opacity;
             }
             if state.clip_text.is_none()

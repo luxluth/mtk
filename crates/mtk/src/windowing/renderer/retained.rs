@@ -23,6 +23,7 @@ pub(super) struct RetainedScene {
     pub(super) focused_node: Option<crate::Node>,
     pub(super) highlight_node: Option<crate::Node>,
     pub(super) morph_suppressed_count: usize,
+    pub(super) opacity_groups: std::collections::HashSet<crate::Node>,
     pub(super) has_backdrop_blur: bool,
     pub(super) resource_topology_rev: u64,
     pub(super) blur_plan: Option<BlurPlan>,
@@ -185,6 +186,7 @@ impl RetainedScene {
         self.focused_node = context.focused_node();
         self.highlight_node = context.highlight_node;
         self.morph_suppressed_count = context.morph_suppressed_nodes.len();
+        self.opacity_groups.clone_from(&context.opacity_groups);
         self.has_backdrop_blur = false;
         self.resource_topology_rev = resource_topology_rev;
         if let Some(ref p) = plan {
@@ -308,6 +310,7 @@ pub(super) fn try_retain_and_patch_scene(
         || retained.focused_node != context.focused_node()
         || retained.highlight_node != context.highlight_node
         || retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
+        || retained.opacity_groups != context.opacity_groups
         || retained.has_backdrop_blur
         || retained.resource_topology_rev != resource_topology_rev
         || text_out.decorations_changed

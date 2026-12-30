@@ -45,10 +45,16 @@ pub(super) fn evaluate_blur_group_caches(
         );
 
         let slot = &mut content_blur.slots[slot_idx];
-        if !no_cache && slot.signature == Some(sig) {
+        let mut dx = group.origin_phys[0] - slot.captured_origin[0];
+        let mut dy = group.origin_phys[1] - slot.captured_origin[1];
+        let mut reusable = !no_cache && slot.signature == Some(sig);
+        if group.sigma == 0.0 {
+            // Between two pixels, a sharp picture would soften.
+            reusable &= (dx - dx.round()).abs() < 0.01 && (dy - dy.round()).abs() < 0.01;
+            (dx, dy) = (dx.round(), dy.round());
+        }
+        if reusable {
             slot.dirty = false;
-            let dx = group.origin_phys[0] - slot.captured_origin[0];
-            let dy = group.origin_phys[1] - slot.captured_origin[1];
             slot.draw_pos = [
                 slot.captured_bounds[0] as f32 + dx,
                 slot.captured_bounds[1] as f32 + dy,

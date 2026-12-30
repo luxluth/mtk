@@ -3012,3 +3012,182 @@ fn test_gradient_fades_to_transparent_without_darkening() {
         assert!(r.abs_diff(a) <= 2 && g == r && b == r, "{x}: {r} {a}");
     }
 }
+
+/// A `w`×`h` white page, and a function to put absolute boxes in it.
+fn white_page(ctx: &mut Context, w: u32, h: u32) -> Node {
+    let root = ctx.create_node();
+    Style::new()
+        .width(Size::px(w as f32))
+        .height(Size::px(h as f32))
+        .bg_color(Color::white)
+        .apply_to_node(ctx, root);
+    ctx.root_attach(root);
+    root
+}
+
+/// A box at (x, y, w, h) of its parent.
+fn put_box(ctx: &mut Context, parent: Node, [x, y, w, h]: [f32; 4], style: Style) -> Node {
+    let n = ctx.create_node();
+    style
+        .position(PositionStrategy::absolute().left(x).top(y))
+        .width(Size::px(w))
+        .height(Size::px(h))
+        .apply_to_node(ctx, n);
+    parent.append(ctx, n);
+    n
+}
+
+/// A faded node fades as one picture: what its content hides stays hidden.
+#[test]
+fn test_fading_a_node_does_not_show_through_its_content() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (100u32, 60u32);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    let card = put_box(
+        &mut ctx,
+        root,
+        [10.0, 10.0, 60.0, 40.0],
+        Style::new()
+            .bg_color(Color::from_rgb8(255, 0, 0))
+            .opacity(0.5),
+    );
+    put_box(
+        &mut ctx,
+        card,
+        [10.0, 10.0, 40.0, 20.0],
+        Style::new().bg_color(Color::from_rgb8(0, 0, 255)),
+    );
+    let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, true);
+    let pixels = pipe.render(&mut ctx).0;
+    let near = |x: u32, y: u32, want: [i32; 3]| {
+        let got = pixels[(y * w + x) as usize];
+        assert!(
+            (0..3).all(|k| (got[k] as i32 - want[k]).abs() <= 2),
+            "({x}, {y}): {got:?} vs {want:?}"
+        );
+    };
+    near(40, 30, [128, 128, 255]);
+    near(14, 14, [255, 128, 128]);
+    near(90, 30, [255, 255, 255]);
+}
+
+/// Fades drawn as one picture keep it from frame to frame: it matches a new
+/// one whatever changes in it, around it, or in what makes it a group.
+#[test]
+fn test_faded_groups_match_uncached_across_mutations() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (240u32, 160u32);
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    let fill = |r, g, b| Style::new().bg_color(Color::from_rgb8(r, g, b));
+
+    // A list that clips its rows, with round corners.
+    let list = put_box(
+        &mut ctx,
+        root,
+        [10.0, 10.0, 120.0, 100.0],
+        fill(230, 230, 240)
+            .overflow(crate::style::Overflow::Hidden)
+            .corner_radius(12.0),
+    );
+    let row = put_box(
+        &mut ctx,
+        list,
+        [-10.0, 60.0, 100.0, 60.0],
+        fill(200, 60, 40),
+    );
+    let label = ctx.create_node();
+    label.set_text(&mut ctx, "Faded");
+    row.append(&mut ctx, label);
+    let badge = put_box(&mut ctx, row, [70.0, 10.0, 50.0, 20.0], fill(20, 90, 220));
+    // One that is no group: its boxes stand apart.
+    let pair = put_box(&mut ctx, root, [140.0, 10.0, 90.0, 40.0], Style::new());
+    put_box(&mut ctx, pair, [0.0, 0.0, 30.0, 30.0], fill(0, 160, 90));
+    let apart = put_box(&mut ctx, pair, [40.0, 0.0, 30.0, 30.0], fill(160, 0, 90));
+    let other = put_box(&mut ctx, root, [150.0, 80.0, 40.0, 40.0], fill(90, 90, 90));
+
+    type Step = (&'static str, Box<dyn Fn(&mut Context)>);
+    let opacity = |n: Node, o: f32| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| n.update_effects(c, |e| e.opacity = o))
+    };
+    let moved = |n: Node, x: f32, y: f32| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| {
+            n.update_effects(c, |e| {
+                e.transform.translate = [crate::Length::Px(x), crate::Length::Px(y)]
+            })
+        })
+    };
+    let steps: Vec<Step> = vec![
+        ("at rest", Box::new(|_| {})),
+        ("fade starts", opacity(row, 0.8)),
+        ("fade goes on", opacity(row, 0.5)),
+        ("nothing", Box::new(|_| {})),
+        ("moves whole pixels", moved(row, 3.0, -20.0)),
+        ("moves part of one", moved(row, 3.4, -20.3)),
+        ("text", Box::new(move |c| label.set_text(c, "Changed"))),
+        (
+            "other box",
+            Box::new(move |c| other.update_effects(c, |e| e.background = Color::red.into())),
+        ),
+        (
+            "inside",
+            Box::new(move |c| badge.update_effects(c, |e| e.background = Color::green.into())),
+        ),
+        ("fade inside", opacity(badge, 0.4)),
+        ("list fades", opacity(list, 0.6)),
+        ("list is back", opacity(list, 1.0)),
+        ("pair fades", opacity(pair, 0.5)),
+        ("pair overlaps", moved(apart, -20.0, 5.0)),
+        ("pair apart", moved(apart, 0.0, 5.0)),
+        (
+            "row scaled",
+            Box::new(move |c| row.update_effects(c, |e| e.transform.scale = [0.9, 0.9])),
+        ),
+        (
+            "row blurred",
+            Box::new(move |c| row.update_effects(c, |e| e.blur = 3.0)),
+        ),
+        (
+            "row sharp",
+            Box::new(move |c| row.update_effects(c, |e| e.blur = 0.0)),
+        ),
+        ("row gone", opacity(row, 0.0)),
+        ("row back", opacity(row, 1.0)),
+        ("scale factor", Box::new(|c| c.scale_factor = 1.25)),
+        ("fades at it", opacity(row, 0.3)),
+        ("scale factor back", Box::new(|c| c.scale_factor = 1.0)),
+        ("pair out of the window", moved(pair, 60.0, 0.0)),
+        ("pair out, overlapping", moved(apart, -20.0, 5.0)),
+        ("pair comes in", moved(pair, 30.0, 0.0)),
+        ("pair is in", moved(pair, 0.0, 0.0)),
+        ("pair leaves above", moved(pair, 0.0, -25.0)),
+    ];
+    for (name, change) in &steps {
+        change(&mut ctx);
+        let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+        let a = cached.render(&mut ctx).0;
+        ctx.dirty_effects = effects;
+        ctx.dirty_text = texts;
+        let b = uncached.render(&mut ctx).0;
+        let worst = a
+            .iter()
+            .zip(&b)
+            .flat_map(|(a, b)| (0..4).map(|k| a[k].abs_diff(b[k])))
+            .max();
+        assert!(worst <= Some(1), "{name}: {worst:?}");
+    }
+
+    // An opacity alone draws nothing again but the picture.
+    ctx.scale_factor = 1.0;
+    cached.render(&mut ctx);
+    row.update_effects(&mut ctx, |e| e.opacity = 0.7);
+    let (_, (_, redrawn, reused, _)) = cached.render(&mut ctx);
+    assert!(redrawn == 0 && reused > 0, "{redrawn} drawn, {reused} kept");
+}

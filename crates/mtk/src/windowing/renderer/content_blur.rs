@@ -1,8 +1,10 @@
 //! Content blurs ([`Style::blur`](crate::Style::blur)), as CSS's
 //! `filter: blur()`: a node and everything it holds are drawn into an
 //! offscreen texture, blurred there, and laid over the page in their place.
+//! So are, but for the blur, the faded nodes whose content would show through
+//! itself (see [`super::opacity_groups`]).
 //!
-//! Each blurred node makes a *group*: the render commands of its subtree,
+//! Each of these nodes makes a *group*: the render commands of its subtree,
 //! minus those of blurred descendants, which are groups of their own drawn
 //! into it as one already blurred texture. A group takes the place of its
 //! first command in its parent's list, so, like a CSS filter, it is a
@@ -14,6 +16,7 @@
 //! bounds; `out` is what the page draws.
 
 use super::pipelines::ImmediateData;
+use super::visibility::is_group_root;
 use crate::Node;
 use crate::render::{RenderCommand, RenderCommandKind};
 use crate::style::Rect;
@@ -90,7 +93,7 @@ struct Pending {
     clip_from: usize,
 }
 
-fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
+pub(super) fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
     Some(match a {
         None => b,
         Some(a) => {
@@ -108,7 +111,7 @@ fn union(a: Option<Rect>, b: Rect) -> Option<Rect> {
     })
 }
 
-fn grow(r: Rect, by: f32) -> Rect {
+pub(super) fn grow(r: Rect, by: f32) -> Rect {
     Rect {
         x: r.x - by,
         y: r.y - by,
@@ -117,7 +120,7 @@ fn grow(r: Rect, by: f32) -> Rect {
     }
 }
 
-fn intersect(a: Rect, b: Rect) -> Rect {
+pub(super) fn intersect(a: Rect, b: Rect) -> Rect {
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = (a.x + a.w).min(b.x + b.w);
@@ -165,20 +168,44 @@ fn blur_of(context: &crate::Context, node: Node) -> f32 {
     context.effects.get(&node).map_or(0.0, |e| e.blur)
 }
 
-/// Sorts the render list into blurred groups, or returns `None` when no node
-/// is blurred.
+/// Where `cmd` paints on the screen, its shadows included and `margin` around
+/// its box, in logical pixels.
+pub(super) fn painted_rect(
+    context: &crate::Context,
+    cmd: &RenderCommand<'_>,
+    units: &crate::style::UnitContext,
+    margin: f32,
+) -> Rect {
+    let c = cmd.computed();
+    let [l, t, r, b] = context
+        .layout
+        .ink
+        .get(cmd.node().0)
+        .map(|ink| ink.shadow_outsets(c.w, c.h, units))
+        .unwrap_or([0.0; 4]);
+    cmd.transform().bounds(Rect {
+        x: c.x - l - margin,
+        y: c.y - t - margin,
+        w: c.w + l + r + 2.0 * margin,
+        h: c.h + t + b + 2.0 * margin,
+    })
+}
+
+/// Sorts the render list into groups, or returns `None` when no node makes
+/// one.
 pub(crate) fn plan(
     context: &crate::Context,
     cmds: &[RenderCommand<'_>],
     screen_w: u32,
     screen_h: u32,
 ) -> Option<BlurPlan> {
-    if !context.effects.values().any(|e| e.blur > 0.0) {
+    if context.opacity_groups.is_empty() && !context.effects.values().any(|e| e.blur > 0.0) {
         return None;
     }
     let scale = context.scale_factor.max(0.1);
+    let units = context.units();
 
-    // The innermost blurred node at or above each node, memoized.
+    // The innermost group root at or above each node, memoized.
     let mut owners: HashMap<Node, Option<Node>> = HashMap::new();
     let mut owner_of = |node: Node| -> Option<Node> {
         let mut path = Vec::new();
@@ -189,7 +216,7 @@ pub(crate) fn plan(
                 found = *o;
                 break;
             }
-            if blur_of(context, n) > 0.0 && !super::visibility::is_node_invisible(context, n) {
+            if is_group_root(context, n) && !super::visibility::is_node_invisible(context, n) {
                 found = Some(n);
                 break;
             }
@@ -287,21 +314,16 @@ pub(crate) fn plan(
             pending[g].clip_from = i;
         }
 
-        // What the command paints, its shadows included, in logical pixels.
-        let c = cmd.computed();
-        let [l, t, r, b] = context
-            .layout
-            .ink
-            .get(cmd.node().0)
-            .map(|ink| ink.shadow_outsets(c.w, c.h, &context.units()))
-            .unwrap_or([0.0; 4]);
         // A pixel around for anti-aliased edges and text past its box.
-        let painted = cmd.transform().bounds(Rect {
-            x: c.x - l - 1.0,
-            y: c.y - t - 1.0,
-            w: c.w + l + r + 2.0,
-            h: c.h + t + b + 2.0,
-        });
+        let mut painted = painted_rect(context, cmd, &units, 1.0);
+        // Not to the window's clip, that of no node: `truncation` needs to know
+        // of what lies past it.
+        if groups[g].sigma == 0.0 && cmd.has_clip() && cmd.clip_node().is_some() {
+            painted = intersect(painted, cmd.clip());
+            if painted.w <= 0.0 || painted.h <= 0.0 {
+                continue;
+            }
+        }
         pending[g].bounds = union(pending[g].bounds, painted);
     }
 
@@ -351,8 +373,10 @@ pub(crate) fn plan(
         let ux1 = (unclipped.x + unclipped.w).ceil();
         let uy1 = (unclipped.y + unclipped.h).ceil();
 
+        // Without a blur nothing spreads past a clip: each command keeps its
+        // own, and the group needs none.
         let from = &cmds[pending[g].clip_from];
-        if from.has_clip() {
+        if sigma > 0.0 && from.has_clip() {
             let c = from.clip();
             let clip = Rect {
                 x: c.x * scale,
@@ -574,8 +598,8 @@ impl Target {
     }
 }
 
-/// The textures of one group: after the blur along x, and the result.
-/// Both exist once the slot is prepared.
+/// The textures of one group: after the blur along x, for a blurred one, and
+/// the result. They exist once the slot is prepared.
 pub(crate) struct Slot {
     /// Blurred root node currently owning this slot's cached `out` texture.
     pub owner: Option<Node>,
@@ -593,6 +617,8 @@ pub(crate) struct Slot {
     pub draw_pos: [f32; 2],
     tmp: Option<Target>,
     out: Option<Target>,
+    /// How many plans in a row had no use for this slot.
+    idle: u32,
 }
 
 impl Slot {
@@ -704,15 +730,7 @@ impl ContentBlur {
             self.scratch_needs_clear = true;
         }
 
-        // Release slots whose blurred root node is no longer in this frame's plan.
-        for slot in &mut self.slots {
-            if let Some(owner) = slot.owner
-                && !groups.iter().any(|g| g.root == owner)
-            {
-                slot.owner = None;
-                slot.signature = None;
-            }
-        }
+        self.release_unused(groups);
 
         self.group_slots.clear();
         self.group_slots.reserve(groups.len());
@@ -722,7 +740,7 @@ impl ContentBlur {
             let slot_idx =
                 if let Some(idx) = self.slots.iter().position(|s| s.owner == Some(group.root)) {
                     idx
-                } else if let Some(idx) = self.slots.iter().position(|s| s.owner.is_none()) {
+                } else if let Some(idx) = self.free_slot(group) {
                     self.slots[idx].owner = Some(group.root);
                     self.slots[idx].signature = None;
                     self.slots[idx].dirty = true;
@@ -739,6 +757,7 @@ impl ContentBlur {
                         draw_pos: [0.0; 2],
                         tmp: None,
                         out: None,
+                        idle: 0,
                     });
                     idx
                 };
@@ -749,18 +768,20 @@ impl ContentBlur {
                 slot.captured_origin = group.origin_phys;
                 slot.captured_bounds = group.bounds;
             }
-            let (tmp_w, tmp_h) = group.tmp_size();
-            Target::ensure(
-                &mut slot.tmp,
-                device,
-                texture_layout,
-                sampler,
-                format,
-                tmp_w.max(1),
-                tmp_h.max(1),
-                false,
-                "Content Blur Tmp",
-            );
+            if group.sigma > 0.0 {
+                let (tmp_w, tmp_h) = group.tmp_size();
+                Target::ensure(
+                    &mut slot.tmp,
+                    device,
+                    texture_layout,
+                    sampler,
+                    format,
+                    tmp_w.max(1),
+                    tmp_h.max(1),
+                    false,
+                    "Content Blur Tmp",
+                );
+            }
             let (out_w, out_h) = group.out_size();
             let out_reallocated = Target::ensure(
                 &mut slot.out,
@@ -781,6 +802,49 @@ impl ContentBlur {
         }
     }
 
+    /// Frees the slots whose root is not in `groups`, and in time the textures
+    /// that no group takes again. For every new plan, an empty one too.
+    pub fn release_unused(&mut self, groups: &[GroupPlan]) {
+        const KEPT_IDLE: u32 = 120;
+        for slot in &mut self.slots {
+            if let Some(owner) = slot.owner
+                && !groups.iter().any(|g| g.root == owner)
+            {
+                slot.owner = None;
+                slot.signature = None;
+                slot.idle = 0;
+            }
+            if slot.owner.is_none() {
+                slot.idle = slot.idle.saturating_add(1);
+                if slot.idle > KEPT_IDLE {
+                    for unused in [slot.tmp.take(), slot.out.take()].into_iter().flatten() {
+                        unused.texture.destroy();
+                    }
+                }
+            }
+        }
+    }
+
+    /// A free slot for `group`: one whose texture is about its size, or that
+    /// has none. Any other would leave small groups with window-sized textures.
+    fn free_slot(&self, group: &GroupPlan) -> Option<usize> {
+        let (w, h) = group.out_size();
+        let area = |w: u32, h: u32| w as u64 * h as u64;
+        let needed = area(w.next_multiple_of(128), h.next_multiple_of(128));
+        let free = || {
+            let slots = self.slots.iter().enumerate();
+            slots.filter(|(_, s)| s.owner.is_none())
+        };
+        free()
+            .filter_map(|(i, s)| Some((i, s.out.as_ref()?)))
+            .filter(|(_, t)| t.width >= w && t.height >= h)
+            .map(|(i, t)| (i, area(t.width, t.height)))
+            .filter(|(_, size)| *size <= needed * 4)
+            .min_by_key(|(_, size)| *size)
+            .map(|(i, _)| i)
+            .or_else(|| free().find(|(_, s)| s.out.is_none()).map(|(i, _)| i))
+    }
+
     /// The scratch texture, for the pass that draws a group.
     pub fn scratch_view(&self) -> &wgpu::TextureView {
         &self.scratch.as_ref().expect("prepared").view
@@ -791,7 +855,7 @@ impl ContentBlur {
     }
 
     /// Blurs what was drawn into the scratch texture for `group` into
-    /// `slots[slot_idx].out`.
+    /// `slots[slot_idx].out`, or only takes it there without a blur.
     pub fn blur(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -801,48 +865,41 @@ impl ContentBlur {
     ) {
         let scratch = self.scratch.as_ref().expect("prepared");
         let slot = &self.slots[slot_idx];
-        let (tmp, out) = (slot.tmp(), slot.out());
+        let out = slot.out();
         let [x, y, w, h] = group.bounds;
         let k = group.downscale as f32;
-        let (tmp_w, tmp_h) = group.tmp_size();
-        let passes = [
-            // Along x, from the group's place in the scratch texture (all of
-            // it this group's), reduced along x.
-            (
-                scratch,
-                tmp,
-                group.tmp_size(),
-                wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                BlurParams {
-                    src_origin: [x as f32, y as f32],
-                    src_scale: [k, 1.0],
-                    src_size: [scratch.width as f32, scratch.height as f32],
-                    dir: [1.0, 0.0],
-                    src_valid: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
-                    sigma: group.sigma,
-                    _pad: [0.0; 3],
-                },
-            ),
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        // Along x, from the group's place in the scratch texture (all of it
+        // this group's), reduced along x. A sigma of 0 copies.
+        let from_scratch = BlurParams {
+            src_origin: [x as f32, y as f32],
+            src_scale: [k, 1.0],
+            src_size: [scratch.width as f32, scratch.height as f32],
+            dir: [1.0, 0.0],
+            src_valid: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
+            sigma: group.sigma,
+            _pad: [0.0; 3],
+        };
+        let mut passes = Vec::with_capacity(2);
+        if group.sigma > 0.0 {
+            let tmp = slot.tmp();
+            let (tmp_w, tmp_h) = group.tmp_size();
+            let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
+            passes.push((scratch, tmp, (tmp_w, tmp_h), load, from_scratch, "blur x"));
             // Along y, from the used part of `tmp`, reduced along y.
-            (
-                tmp,
-                out,
-                group.out_size(),
-                wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                BlurParams {
-                    src_origin: [0.0, 0.0],
-                    src_scale: [1.0, k],
-                    src_size: [tmp.width as f32, tmp.height as f32],
-                    dir: [0.0, 1.0],
-                    src_valid: [0.0, 0.0, tmp_w as f32, tmp_h as f32],
-                    sigma: group.sigma,
-                    _pad: [0.0; 3],
-                },
-            ),
-        ];
-        for ((src, dst, (w, h), load, params), label) in
-            passes.into_iter().zip(["blur x", "blur y"])
-        {
+            let from_tmp = BlurParams {
+                src_origin: [0.0, 0.0],
+                src_scale: [1.0, k],
+                src_size: [tmp.width as f32, tmp.height as f32],
+                dir: [0.0, 1.0],
+                src_valid: [0.0, 0.0, tmp_w as f32, tmp_h as f32],
+                ..from_scratch
+            };
+            passes.push((tmp, out, group.out_size(), clear, from_tmp, "blur y"));
+        } else {
+            passes.push((scratch, out, (w, h), clear, from_scratch, "group copy"));
+        }
+        for (src, dst, (w, h), load, params, label) in passes {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Content Blur Pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

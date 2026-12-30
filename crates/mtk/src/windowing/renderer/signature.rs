@@ -310,6 +310,7 @@ pub(super) fn group_local_signature(
                 c.border.bottom.to_bits().hash(&mut h);
                 c.border.left.to_bits().hash(&mut h);
 
+                // A clip of no node is the window's: `truncation` tells what it cuts.
                 if cmd.has_clip() && cmd.clip_node() != group.unclip {
                     1u8.hash(&mut h);
                     let cl = cmd.clip();
