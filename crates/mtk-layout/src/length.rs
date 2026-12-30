@@ -374,6 +374,31 @@ impl Length {
     }
 }
 
+/// A number as CSS writes it, with at most three decimals.
+fn css_number(v: f32) -> f32 {
+    let rounded = (v * 1000.0).round() / 1000.0;
+    // Not "-0".
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+/// As CSS writes it: `12px`, `50%`, `calc(100% - 12px)`.
+impl fmt::Display for Length {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = css_number;
+        match self.kind() {
+            LengthKind::Px(v) => write!(f, "{}px", n(v)),
+            LengthKind::Percent(v) => write!(f, "{}%", n(v * 100.0)),
+            LengthKind::Vw(v) => write!(f, "{}vw", n(v * 100.0)),
+            LengthKind::Vh(v) => write!(f, "{}vh", n(v * 100.0)),
+            LengthKind::Vmin(v) => write!(f, "{}vmin", n(v * 100.0)),
+            LengthKind::Vmax(v) => write!(f, "{}vmax", n(v * 100.0)),
+            LengthKind::Rem(v) => write!(f, "{}rem", n(v)),
+            LengthKind::Calc(p) => write!(f, "calc({p})"),
+            LengthKind::Auto => write!(f, "auto"),
+        }
+    }
+}
+
 impl fmt::Debug for Length {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind() {
@@ -500,6 +525,17 @@ impl Size {
     }
 }
 
+/// As CSS writes it; `fill` and `fit` for the sizes it has no word for.
+impl fmt::Display for Size {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind() {
+            SizeKind::Length(l) => l.fmt(f),
+            SizeKind::Fill => write!(f, "fill"),
+            SizeKind::Fit => write!(f, "fit"),
+        }
+    }
+}
+
 impl fmt::Debug for Size {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind() {
@@ -614,6 +650,74 @@ pub struct CalcProgram {
     ops: Box<[CalcOp]>,
     depth: usize,
     relative: bool,
+}
+
+/// The expression in infix order, with only the parentheses it needs.
+impl fmt::Display for CalcProgram {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const SUM: u8 = 1;
+        const PRODUCT: u8 = 2;
+        const VALUE: u8 = 3;
+        let group = |(text, level): (String, u8), needed: u8| {
+            if level < needed {
+                format!("({text})")
+            } else {
+                text
+            }
+        };
+        let mut stack: Vec<(String, u8)> = Vec::new();
+        for op in &self.ops {
+            let length = match *op {
+                CalcOp::Px(v) => Some(Length::Px(v)),
+                CalcOp::Percent(v) => Some(Length::Percent(v)),
+                CalcOp::Vw(v) => Some(Length::Vw(v)),
+                CalcOp::Vh(v) => Some(Length::Vh(v)),
+                CalcOp::Vmin(v) => Some(Length::Vmin(v)),
+                CalcOp::Vmax(v) => Some(Length::Vmax(v)),
+                CalcOp::Rem(v) => Some(Length::Rem(v)),
+                _ => None,
+            };
+            if let Some(length) = length {
+                stack.push((length.to_string(), VALUE));
+                continue;
+            }
+            if let CalcOp::Num(v) = *op {
+                stack.push((css_number(v).to_string(), VALUE));
+                continue;
+            }
+            let b = stack.pop().ok_or(fmt::Error)?;
+            if *op == CalcOp::Neg {
+                stack.push((format!("-{}", group(b, VALUE)), PRODUCT));
+                continue;
+            }
+            let a = stack.pop().ok_or(fmt::Error)?;
+            stack.push(match *op {
+                CalcOp::Add => (format!("{} + {}", group(a, SUM), group(b, SUM)), SUM),
+                CalcOp::Sub => (format!("{} - {}", group(a, SUM), group(b, PRODUCT)), SUM),
+                CalcOp::Mul => (
+                    format!("{} * {}", group(a, PRODUCT), group(b, PRODUCT)),
+                    PRODUCT,
+                ),
+                CalcOp::Div => (
+                    format!("{} / {}", group(a, PRODUCT), group(b, VALUE)),
+                    PRODUCT,
+                ),
+                CalcOp::Min => (format!("min({}, {})", a.0, b.0), VALUE),
+                CalcOp::Max => (format!("max({}, {})", a.0, b.0), VALUE),
+                CalcOp::Round(mode) => {
+                    let mode = match mode {
+                        Rounding::Nearest => "nearest",
+                        Rounding::Up => "up",
+                        Rounding::Down => "down",
+                        Rounding::ToZero => "to-zero",
+                    };
+                    (format!("round({mode}, {}, {})", a.0, b.0), VALUE)
+                }
+                _ => return Err(fmt::Error),
+            });
+        }
+        f.write_str(&stack.pop().ok_or(fmt::Error)?.0)
+    }
 }
 
 impl CalcProgram {
@@ -962,6 +1066,33 @@ mod tests {
         assert_eq!(std::mem::size_of::<Length>(), 8);
         assert_eq!(std::mem::size_of::<Size>(), 8);
         assert_eq!(std::mem::size_of::<Option<Length>>(), 16);
+    }
+
+    #[test]
+    fn test_displays_as_css() {
+        let calc = |l: LengthArithmetic| Length::from(l).to_string();
+        assert_eq!(Length::Px(12.0).to_string(), "12px");
+        assert_eq!(Length::Percent(1.0 / 3.0).to_string(), "33.333%");
+        assert_eq!(Length::Rem(-1.5).to_string(), "-1.5rem");
+        assert_eq!(Length::Auto.to_string(), "auto");
+        assert_eq!(Size::Fill.to_string(), "fill");
+        assert_eq!(Size::px(3.0).to_string(), "3px");
+        assert_eq!(
+            calc(Length::Percent(1.0) - Length::Px(12.0)),
+            "calc(100% - 12px)"
+        );
+        assert_eq!(
+            calc((Length::Percent(1.0) - Length::Px(12.0)) / 2.0),
+            "calc((100% - 12px) / 2)"
+        );
+        assert_eq!(
+            calc(Length::Percent(1.0) - (Length::Vw(0.1) + Length::Px(2.0))),
+            "calc(100% - (10vw + 2px))"
+        );
+        assert_eq!(
+            calc(Length::Percent(0.5).min(Length::Px(300.0))),
+            "calc(min(50%, 300px))"
+        );
     }
 
     #[test]
