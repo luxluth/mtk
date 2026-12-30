@@ -13,8 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as CEvent, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as CEvent, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -34,6 +34,7 @@ use super::{
     SourceLocation,
 };
 use editor::{Editor, Outcome};
+use field::{TextField, is_command};
 
 /// The shortest time between two trees: a window that never rests would
 /// otherwise copy its tree at every frame.
@@ -42,6 +43,7 @@ const TREE_INTERVAL: Duration = Duration::from_millis(100);
 const INPUT_WAIT: Duration = Duration::from_millis(30);
 
 mod editor;
+mod field;
 mod frames;
 mod inspector;
 
@@ -52,6 +54,7 @@ impl Drop for TerminalGuard {
         let _ = disable_raw_mode();
         let _ = execute!(
             stdout(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen,
             crossterm::cursor::Show
@@ -100,7 +103,7 @@ struct TuiAppState {
     flat_items: Vec<FlatTreeItem>,
     selected_index: usize,
     scroll_offset: usize,
-    filter_query: String,
+    filter: TextField,
     is_searching: bool,
     /// The user is choosing an element in the window.
     is_picking: bool,
@@ -127,7 +130,7 @@ impl TuiAppState {
             flat_items: Vec::new(),
             selected_index: 0,
             scroll_offset: 0,
-            filter_query: String::new(),
+            filter: TextField::default(),
             is_searching: false,
             is_picking: false,
             status_message: Some("Ready".to_string()),
@@ -155,10 +158,10 @@ impl TuiAppState {
         if let Some(snapshot) = &self.snapshot
             && let Some(root) = &snapshot.root
         {
-            if self.filter_query.is_empty() {
+            if self.filter.text().is_empty() {
                 flatten_node(root, 0, &self.collapsed_nodes, &mut self.flat_items);
             } else {
-                let query = self.filter_query.to_lowercase();
+                let query = self.filter.text().to_lowercase();
                 flatten_matches(root, 0, &query, &mut self.flat_items);
             }
         }
@@ -170,7 +173,7 @@ impl TuiAppState {
         let row_of = |id: Node| self.flat_items.iter().position(|item| item.id == id);
         let row = row_of(selected).or_else(|| match self.path_to(selected) {
             // Hidden in a collapsed node: that node.
-            Some(path) if self.filter_query.is_empty() => {
+            Some(path) if self.filter.text().is_empty() => {
                 path.iter().rev().find_map(|&ancestor| row_of(ancestor))
             }
             Some(_) => self.flat_items.iter().position(|item| item.is_match),
@@ -211,7 +214,7 @@ impl TuiAppState {
         for ancestor in &path[..path.len() - 1] {
             self.collapsed_nodes.remove(ancestor);
         }
-        self.filter_query.clear();
+        self.filter = TextField::default();
         self.is_searching = false;
         self.selected_node_id = Some(id);
         self.rebuild_flat_tree();
@@ -221,7 +224,7 @@ impl TuiAppState {
     /// Shows the whole tree again, still at the selected node.
     fn clear_filter(&mut self) {
         if !self.selected_node_id.is_some_and(|id| self.reveal(id)) {
-            self.filter_query.clear();
+            self.filter = TextField::default();
             self.is_searching = false;
             self.rebuild_flat_tree();
         }
@@ -230,7 +233,7 @@ impl TuiAppState {
     /// The filter was typed: goes to its first match, unless at one already.
     fn filter_changed(&mut self, commander: &DebugCommander) {
         self.rebuild_flat_tree();
-        if self.filter_query.is_empty() {
+        if self.filter.text().is_empty() {
             return;
         }
         let at_match = self
@@ -339,8 +342,8 @@ impl TuiAppState {
         if key.kind == KeyEventKind::Release {
             return true;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return key.code != KeyCode::Char('c');
+        if is_command(key) && key.code == KeyCode::Char('c') {
+            return false;
         }
 
         if self.is_searching {
@@ -349,20 +352,19 @@ impl TuiAppState {
                 KeyCode::Esc => self.clear_filter(),
                 KeyCode::Up => self.move_to_match(false, commander),
                 KeyCode::Down => self.move_to_match(true, commander),
-                KeyCode::Backspace => {
-                    self.filter_query.pop();
-                    self.filter_changed(commander);
+                _ => {
+                    if self.filter.on_key(key) {
+                        self.filter_changed(commander);
+                    }
                 }
-                KeyCode::Char(c) => {
-                    self.filter_query.push(c);
-                    self.filter_changed(commander);
-                }
-                _ => {}
             }
             return true;
         }
 
         let is_typing = self.editor.as_ref().is_some_and(Editor::is_typing);
+        if is_command(key) && !is_typing {
+            return true;
+        }
         if key.code == KeyCode::Tab && !self.is_picking && !is_typing {
             self.shows_frames = !self.shows_frames;
             commander.send(DebugCommand::WatchFrames(self.shows_frames));
@@ -374,10 +376,10 @@ impl TuiAppState {
         }
 
         if self.editor.is_some() {
-            return self.on_editor_key(key.code, commander);
+            return self.on_editor_key(key, commander);
         }
 
-        let is_filtered = !self.filter_query.is_empty();
+        let is_filtered = !self.filter.text().is_empty();
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => return false,
             KeyCode::Char('p') if !self.is_picking => {
@@ -420,18 +422,35 @@ impl TuiAppState {
         true
     }
 
+    /// Pasted text goes to the field being typed in, if there is one.
+    fn on_paste(&mut self, text: &str, commander: &DebugCommander) {
+        if self.shows_frames {
+            return;
+        }
+        if self.is_searching {
+            if self.filter.paste(text) {
+                self.filter_changed(commander);
+            }
+        } else if let Some(editor) = &mut self.editor
+            && let Some(node) = self.details.as_deref()
+            && Some(node.id) == self.selected_node_id
+        {
+            editor.paste(text, node, commander);
+        }
+    }
+
     /// Returns `false` to quit.
-    fn on_editor_key(&mut self, key: KeyCode, commander: &DebugCommander) -> bool {
+    fn on_editor_key(&mut self, key: KeyEvent, commander: &DebugCommander) -> bool {
         let Some(editor) = &mut self.editor else {
             return true;
         };
-        if matches!(key, KeyCode::Char('q' | 'Q')) && !editor.is_typing() {
+        if matches!(key.code, KeyCode::Char('q' | 'Q')) && !editor.is_typing() {
             return false;
         }
         // Of the element selected now, not of the one before.
         let selected = self.selected_node_id;
         let Some(node) = self.details.as_deref().filter(|d| Some(d.id) == selected) else {
-            if key == KeyCode::Esc {
+            if key.code == KeyCode::Esc {
                 self.editor = None;
             }
             return true;
@@ -579,6 +598,7 @@ fn run_tui_app(
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
+        EnableBracketedPaste,
         crossterm::cursor::Hide
     )?;
     let _guard = TerminalGuard;
@@ -636,6 +656,7 @@ fn run_tui_app(
                         return Ok(());
                     }
                 }
+                CEvent::Paste(text) => state.on_paste(&text, commander),
                 CEvent::Mouse(mouse) => state.on_mouse(mouse, commander),
                 _ => {}
             }
@@ -810,16 +831,18 @@ fn render_outliner_pane(f: &mut ratatui::Frame, area: Rect, state: &mut TuiAppSt
         }
     }
 
-    let title = if state.is_searching || !state.filter_query.is_empty() {
+    let title = if state.is_searching || !state.filter.text().is_empty() {
         let matches = state.flat_items.iter().filter(|item| item.is_match);
-        format!(
-            " Hierarchy Outliner [Filter: {}{}] {} found ",
-            state.filter_query,
-            if state.is_searching { "▏" } else { "" },
-            matches.count()
-        )
+        let mut spans = vec![Span::raw(" Hierarchy Outliner [Filter: ")];
+        if state.is_searching {
+            spans.extend(state.filter.spans());
+        } else {
+            spans.push(Span::raw(state.filter.text().to_string()));
+        }
+        spans.push(Span::raw(format!("] {} found ", matches.count())));
+        Line::from(spans)
     } else {
-        " Hierarchy Outliner (Click / ↑↓) ".to_string()
+        Line::from(" Hierarchy Outliner (Click / ↑↓) ")
     };
 
     let block = Block::default()
@@ -968,8 +991,8 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
                 "The window shows the value as you type",
                 &[
                     ("Enter", "Keep"),
-                    ("Esc", "Undo"),
-                    ("→", "Add to the value"),
+                    ("Esc", "Cancel"),
+                    ("Ctrl+Z", "Undo typing"),
                 ],
             )
         } else {
@@ -996,7 +1019,7 @@ fn render_status_bar(f: &mut ratatui::Frame, area: Rect, state: &TuiAppState) {
             ],
         )
     } else {
-        let shortcuts: &[_] = if state.filter_query.is_empty() {
+        let shortcuts: &[_] = if state.filter.text().is_empty() {
             &[
                 ("↑/↓", "Navigate"),
                 ("Enter", "Fold/Expand"),
@@ -1081,6 +1104,7 @@ fn copy_to_terminal_clipboard(text: &str) {
 mod tests {
     use super::*;
     use crate::Context;
+    use crossterm::event::KeyModifiers;
     use std::sync::mpsc::channel;
 
     /// A root, a folded row with the texts "Play" and "Pause", and a "Title".
@@ -1130,6 +1154,26 @@ mod tests {
         for &code in codes {
             assert!(state.on_key(KeyEvent::new(code, KeyModifiers::NONE), commander));
         }
+    }
+
+    #[test]
+    fn test_the_search_is_edited_in_place_and_pasted_into() {
+        let (mut state, [root, row, play, pause, _]) = state();
+        let (tx, _commands) = channel();
+        let commander = DebugCommander::new(tx, || {});
+
+        state.on_paste("q", &commander);
+        assert_eq!(state.filter.text(), "", "nothing is being typed");
+        press(&mut state, &commander, &[KeyCode::Char('/')]);
+        state.on_paste("ay\n", &commander);
+        assert_eq!(rows(&state), [root, row, play]);
+        press(&mut state, &commander, &[KeyCode::Home, KeyCode::Char('p')]);
+        assert_eq!(state.filter.text(), "pay");
+        press(&mut state, &commander, &[KeyCode::End, KeyCode::Backspace]);
+        assert_eq!(rows(&state), [root, row, pause]);
+
+        let quit = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(!state.on_key(quit, &commander), "even while typing");
     }
 
     #[test]

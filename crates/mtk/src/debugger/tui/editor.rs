@@ -1,10 +1,11 @@
 //! Editing the selected element's style: a list of properties, and a field
 //! whose value shows in the window as it is typed.
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::field::{TextField, is_command};
 use crate::debugger::{
     DebugCommand, DebugCommander, NodeDetails, Property, PropertyValue, StyleEdit,
 };
@@ -20,9 +21,7 @@ pub(super) struct Editor {
 }
 
 struct Field {
-    text: String,
-    /// The first key replaces the whole value, rather than adding to it.
-    is_untouched: bool,
+    text: TextField,
     /// The edit to go back to on Escape.
     before: Option<PropertyValue>,
     error: Option<String>,
@@ -53,70 +52,73 @@ impl Editor {
 
     pub(super) fn on_key(
         &mut self,
-        key: KeyCode,
+        key: KeyEvent,
         node: &NodeDetails,
         commander: &DebugCommander,
     ) -> Outcome {
         let property = self.property();
-        let send = |value| {
-            commander.send(DebugCommand::EditStyle {
-                node: node.id,
-                property,
-                value,
-            });
-        };
         if let Some(field) = &mut self.field {
-            match key {
+            match key.code {
                 // A wrong value was never shown: the last right one stays.
                 KeyCode::Enter => self.field = None,
                 KeyCode::Esc => {
-                    send(field.before.take());
+                    send(property, field.before.take(), node, commander);
                     self.field = None;
                 }
-                KeyCode::Backspace | KeyCode::Char(_) => {
-                    if let KeyCode::Char(c) = key {
-                        if field.is_untouched {
-                            field.text.clear();
-                        }
-                        field.text.push(c);
-                    } else {
-                        field.text.pop();
-                    }
-                    field.is_untouched = false;
-                    match property.parse(&field.text) {
-                        Ok(value) => {
-                            field.error = None;
-                            send(Some(value));
-                        }
-                        Err(error) => field.error = Some(error),
+                _ => {
+                    if field.text.on_key(key) {
+                        self.text_changed(node, commander);
                     }
                 }
-                // To add to the value rather than replace it.
-                KeyCode::Right | KeyCode::End => field.is_untouched = false,
-                _ => {}
             }
+            return Outcome::Stay;
+        }
+        if is_command(key) {
             return Outcome::Stay;
         }
 
         let last = Property::ALL.len() - 1;
-        match key {
+        match key.code {
             KeyCode::Up | KeyCode::Char('k') => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => self.cursor = (self.cursor + 1).min(last),
             KeyCode::Enter => {
                 self.field = Some(Field {
-                    text: value_of(node, property).to_string(),
-                    is_untouched: true,
+                    text: TextField::new(&value_of(node, property).to_string()),
                     before: edit_of(node, property).map(|edit| edit.value.clone()),
                     error: None,
                 });
             }
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => send(None),
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                send(property, None, node, commander);
+            }
             KeyCode::Char('R') => commander.send(DebugCommand::ResetStyle(node.id)),
             KeyCode::Char('y') if !node.edits.is_empty() => return Outcome::Copy(code(node)),
             KeyCode::Char('e') | KeyCode::Esc => return Outcome::Close,
             _ => {}
         }
         Outcome::Stay
+    }
+
+    pub(super) fn paste(&mut self, text: &str, node: &NodeDetails, commander: &DebugCommander) {
+        if let Some(field) = &mut self.field
+            && field.text.paste(text)
+        {
+            self.text_changed(node, commander);
+        }
+    }
+
+    /// Shows the value in the window, if it is one.
+    fn text_changed(&mut self, node: &NodeDetails, commander: &DebugCommander) {
+        let property = self.property();
+        if let Some(field) = &mut self.field {
+            match property.parse(field.text.text()) {
+                Ok(value) => {
+                    field.error = None;
+                    send(property, Some(value), node, commander);
+                }
+                Err(error) => field.error = Some(error),
+            }
+        }
     }
 
     pub(super) fn lines(&self, node: &NodeDetails) -> Vec<Line<'static>> {
@@ -138,13 +140,7 @@ impl Editor {
             )];
             let field = self.field.as_ref().filter(|_| is_selected);
             if let Some(field) = field {
-                let style = if field.is_untouched {
-                    Style::default().add_modifier(Modifier::REVERSED)
-                } else {
-                    Style::default().add_modifier(Modifier::UNDERLINED)
-                };
-                spans.push(Span::styled(field.text.clone(), style));
-                spans.push(Span::raw("▏"));
+                spans.extend(field.text.spans());
             } else {
                 spans.push(Span::styled(
                     value_of(node, property).to_string(),
@@ -174,6 +170,19 @@ impl Editor {
     pub(super) fn cursor(&self) -> usize {
         self.cursor
     }
+}
+
+fn send(
+    property: Property,
+    value: Option<PropertyValue>,
+    node: &NodeDetails,
+    commander: &DebugCommander,
+) {
+    commander.send(DebugCommand::EditStyle {
+        node: node.id,
+        property,
+        value,
+    });
 }
 
 /// Which elements an edit changes, given how many come from the same line.
@@ -241,7 +250,7 @@ mod tests {
         /// Presses `key`, and has the window answer.
         fn press(&mut self, key: KeyCode) -> Outcome {
             let details = self.ctx.debug_node_details(self.node).unwrap();
-            let outcome = self.editor.on_key(key, &details, &self.commander);
+            let outcome = self.editor.on_key(key.into(), &details, &self.commander);
             for command in self.commands.try_iter() {
                 match command {
                     DebugCommand::EditStyle {
@@ -304,16 +313,16 @@ mod tests {
     }
 
     #[test]
-    fn test_a_value_can_be_added_to() {
+    fn test_a_value_is_edited_in_its_middle() {
         let mut window = Window::new();
         window.press(KeyCode::Enter);
-        window.typed("1");
-        window.press(KeyCode::Enter);
-        window.press(KeyCode::Enter);
-        window.press(KeyCode::Backspace);
-        window.press(KeyCode::Backspace);
-        window.typed("2px");
-        assert_eq!(window.width(), "12px");
+        window.typed("12px");
+        window.press(KeyCode::Home);
+        window.press(KeyCode::Right);
+        window.press(KeyCode::Char('5'));
+        assert_eq!(window.width(), "152px");
+        window.press(KeyCode::Delete);
+        assert_eq!(window.width(), "15px");
     }
 
     #[test]
