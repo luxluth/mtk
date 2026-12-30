@@ -9,6 +9,7 @@ repository.workspace = true
 categories = ["gui", "os"]
 
 [dependencies]
+bitflags = { version = "2.13", optional = true }
 log = { version = "0.4", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -23,6 +24,7 @@ windows-time = { version = "0.101", optional = true }
 default = []
 # The media keys, and the system's panel for what plays.
 media = [
+  "dep:bitflags",
   "dep:log",
   "dep:zbus",
   "dep:tokio",

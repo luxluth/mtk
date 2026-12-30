@@ -2715,6 +2715,7 @@ dependencies = [
 name = "mtk-platform"
 version = "0.1.0-beta.4"
 dependencies = [
+ "bitflags 2.13.2",
  "log",
  "tokio",
  "windows 0.101.0",

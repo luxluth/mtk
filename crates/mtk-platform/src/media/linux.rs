@@ -5,13 +5,19 @@ use std::{
     collections::HashMap,
     fmt::Write,
     path::Path,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use tokio::sync::mpsc;
-use zbus::{ObjectPath, OwnedVariant, Variant, interface, object_server::SignalEmitter};
+use zbus::{
+    ObjectPath, OwnedVariant, Variant, fdo, interface, names::InterfaceName,
+    object_server::SignalEmitter,
+};
 
-use super::{Command, Event, Listener, Playback, Repeat, State, Track, timeline::Timeline};
+use super::{
+    Command, Controls, Event, Listener, Playback, Repeat, State, Track, timeline::Timeline,
+};
 use crate::App;
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -26,7 +32,7 @@ pub fn channel() -> (Sender, Receiver) {
 pub fn run(
     app: App,
     commands: Receiver,
-    listener: Listener,
+    listener: Arc<Listener>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -35,13 +41,20 @@ pub fn run(
     Ok(())
 }
 
-async fn serve(app: App, mut commands: Receiver, listener: Listener) -> zbus::Result<()> {
+async fn serve(app: App, mut commands: Receiver, listener: Arc<Listener>) -> zbus::Result<()> {
     let conn = zbus::conn::Builder::session()
         .name(format!("org.mpris.MediaPlayer2.{}", app.desktop_entry))
-        .serve_at(PATH, Root { app })
-        .serve_at(PATH, Player::new(listener))
+        .serve_at(
+            PATH,
+            Root {
+                app,
+                listener: listener.clone(),
+            },
+        )
+        .serve_at(PATH, Player::new(listener.clone()))
         .build()
         .await?;
+    let root = conn.object_server().interface::<_, Root>(PATH).await?;
     let player = conn.object_server().interface::<_, Player>(PATH).await?;
 
     while let Some(command) = commands.recv().await {
@@ -49,10 +62,20 @@ async fn serve(app: App, mut commands: Receiver, listener: Listener) -> zbus::Re
         let emitter = player.signal_emitter();
         let told = match command {
             Command::Track(track) => iface.show_track(track.map(|track| *track), emitter).await,
-            Command::State(state) => iface.show_state(state, emitter).await,
+            Command::State(state) => {
+                let old = std::mem::replace(&mut *listener.state(), state);
+                let changed = old.controls ^ state.controls;
+                if changed.contains(Controls::RAISE) {
+                    let _ = root.get().await.can_raise_changed(emitter).await;
+                }
+                if changed.contains(Controls::QUIT) {
+                    let _ = root.get().await.can_quit_changed(emitter).await;
+                }
+                iface.show_state(state, emitter).await
+            }
             Command::Position(position) => {
-                let playing = iface.timeline.is_playing();
-                iface.show_position(position, playing, emitter).await
+                let speed = iface.timeline.speed();
+                iface.show_position(position, speed, emitter).await
             }
         };
         if let Err(e) = told {
@@ -64,21 +87,27 @@ async fn serve(app: App, mut commands: Receiver, listener: Listener) -> zbus::Re
 
 struct Root {
     app: App,
+    listener: Arc<Listener>,
 }
 
 #[interface(name = "org.mpris.MediaPlayer2")]
 impl Root {
-    fn raise(&self) {}
-    fn quit(&self) {}
+    fn raise(&self) {
+        self.listener.tell(Event::Raise);
+    }
+
+    fn quit(&self) {
+        self.listener.tell(Event::Quit);
+    }
 
     #[zbus(property)]
     fn can_quit(&self) -> bool {
-        false
+        self.listener.state().allows(Event::Quit)
     }
 
     #[zbus(property)]
     fn can_raise(&self) -> bool {
-        false
+        self.listener.state().allows(Event::Raise)
     }
 
     #[zbus(property)]
@@ -109,27 +138,21 @@ impl Root {
 }
 
 struct Player {
-    listener: Listener,
+    listener: Arc<Listener>,
     track: Option<Track>,
     metadata: HashMap<String, OwnedVariant>,
-    playback: Playback,
-    shuffle: bool,
-    repeat: Repeat,
-    volume: f64,
+    state: State,
     timeline: Timeline,
 }
 
 impl Player {
-    fn new(listener: Listener) -> Self {
+    fn new(listener: Arc<Listener>) -> Self {
         Self {
             listener,
             track: None,
             metadata: metadata(None),
-            playback: Playback::Stopped,
-            shuffle: false,
-            repeat: Repeat::Off,
-            volume: 1.0,
-            timeline: Timeline::new(Duration::ZERO, false, Instant::now()),
+            state: State::default(),
+            timeline: Timeline::new(Duration::ZERO, 0.0, Instant::now()),
         }
     }
 
@@ -143,8 +166,8 @@ impl Player {
         }
         let id = |track: &Option<Track>| track.as_ref().map(|track| track.id.clone());
         if id(&self.track) != id(&track) {
-            let playing = self.timeline.is_playing();
-            self.timeline = Timeline::new(Duration::ZERO, playing, Instant::now());
+            let speed = self.timeline.speed();
+            self.timeline = Timeline::new(Duration::ZERO, speed, Instant::now());
         }
         self.metadata = metadata(track.as_ref());
         self.track = track;
@@ -152,37 +175,78 @@ impl Player {
     }
 
     async fn show_state(&mut self, state: State, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
-        if self.playback != state.playback {
-            self.playback = state.playback;
+        let old = std::mem::replace(&mut self.state, state);
+        let toggled = old.controls ^ state.controls;
+
+        if old.playback != state.playback {
             self.playback_status_changed(emitter).await?;
         }
-        let volume = f64::from(state.volume);
-        if self.volume != volume {
-            self.volume = volume;
-            self.volume_changed(emitter).await?;
+        if old.rate != state.rate {
+            self.rate_changed(emitter).await?;
         }
-        if self.shuffle != state.shuffle {
-            self.shuffle = state.shuffle;
+        if old.min_rate != state.min_rate {
+            self.minimum_rate_changed(emitter).await?;
+        }
+        if old.max_rate != state.max_rate {
+            self.maximum_rate_changed(emitter).await?;
+        }
+
+        if can_control(&old) != can_control(&state) {
+            self.can_control_changed(emitter).await?;
+        }
+        if toggled.contains(Controls::PLAY) {
+            self.can_play_changed(emitter).await?;
+        }
+        if toggled.contains(Controls::PAUSE) {
+            self.can_pause_changed(emitter).await?;
+        }
+        if toggled.contains(Controls::NEXT) {
+            self.can_go_next_changed(emitter).await?;
+        }
+        if toggled.contains(Controls::PREVIOUS) {
+            self.can_go_previous_changed(emitter).await?;
+        }
+        if toggled.contains(Controls::SEEK) {
+            self.can_seek_changed(emitter).await?;
+        }
+
+        // These are there only with their control.
+        if !state.controls.contains(Controls::SHUFFLE) {
+            if toggled.contains(Controls::SHUFFLE) {
+                withdraw("Shuffle", emitter).await?;
+            }
+        } else if toggled.contains(Controls::SHUFFLE) || old.shuffle != state.shuffle {
             self.shuffle_changed(emitter).await?;
         }
-        if self.repeat != state.repeat {
-            self.repeat = state.repeat;
+        if !state.controls.contains(Controls::REPEAT) {
+            if toggled.contains(Controls::REPEAT) {
+                withdraw("LoopStatus", emitter).await?;
+            }
+        } else if toggled.contains(Controls::REPEAT) || old.repeat != state.repeat {
             self.loop_status_changed(emitter).await?;
         }
-        let playing = state.playback == Playback::Playing;
-        self.show_position(state.position, playing, emitter).await
+        if !state.controls.contains(Controls::VOLUME) {
+            if toggled.contains(Controls::VOLUME) {
+                withdraw("Volume", emitter).await?;
+            }
+        } else if toggled.contains(Controls::VOLUME) || old.volume != state.volume {
+            self.volume_changed(emitter).await?;
+        }
+
+        self.show_position(state.position, state.speed(), emitter)
+            .await
     }
 
     /// The position is read when it is needed: only a jump is signalled.
     async fn show_position(
         &mut self,
         position: Duration,
-        playing: bool,
+        speed: f64,
         emitter: &SignalEmitter<'_>,
     ) -> zbus::Result<()> {
         let now = Instant::now();
         let jump = self.timeline.is_jump(position, now);
-        self.timeline = Timeline::new(position, playing, now);
+        self.timeline = Timeline::new(position, speed, now);
         if jump {
             Self::seeked(emitter, position.as_micros() as i64).await?;
         }
@@ -190,8 +254,34 @@ impl Player {
     }
 
     fn tell(&self, event: Event) {
-        (self.listener)(event);
+        self.listener.tell(event);
     }
+
+    /// Fails without `control`, which leaves the property out.
+    fn with(&self, control: Controls) -> fdo::Result<&State> {
+        if self.state.controls.contains(control) {
+            Ok(&self.state)
+        } else {
+            Err(fdo::Error::NotSupported(
+                "the app does not offer it".to_string(),
+            ))
+        }
+    }
+}
+
+fn can_control(state: &State) -> bool {
+    !state.controls.is_empty() || state.has_rates()
+}
+
+/// Tells that a property of the player is there no more.
+async fn withdraw(property: &str, emitter: &SignalEmitter<'_>) -> zbus::Result<()> {
+    fdo::Properties::properties_changed(
+        emitter,
+        InterfaceName::from_static_str_unchecked("org.mpris.MediaPlayer2.Player"),
+        HashMap::new(),
+        vec![property].into(),
+    )
+    .await
 }
 
 #[interface(name = "org.mpris.MediaPlayer2.Player")]
@@ -206,6 +296,10 @@ impl Player {
 
     fn play_pause(&self) {
         self.tell(Event::PlayPause);
+    }
+
+    fn stop(&self) {
+        self.tell(Event::Stop);
     }
 
     fn next(&self) {
@@ -233,26 +327,48 @@ impl Player {
     }
 
     #[zbus(property)]
-    fn set_volume(&mut self, volume: f64) {
-        self.volume = volume.clamp(0.0, 1.0);
-        self.tell(Event::SetVolume(self.volume as f32));
+    fn set_volume(&mut self, volume: f64) -> fdo::Result<()> {
+        self.with(Controls::VOLUME)?;
+        self.state.volume = volume.clamp(0.0, 1.0) as f32;
+        self.tell(Event::SetVolume(self.state.volume));
+        Ok(())
     }
 
     #[zbus(property)]
-    fn set_shuffle(&mut self, shuffle: bool) {
-        self.shuffle = shuffle;
+    fn set_shuffle(&mut self, shuffle: bool) -> fdo::Result<()> {
+        self.with(Controls::SHUFFLE)?;
+        self.state.shuffle = shuffle;
         self.tell(Event::SetShuffle(shuffle));
+        Ok(())
     }
 
     #[zbus(property)]
-    fn set_loop_status(&mut self, status: &str) {
-        self.repeat = match status {
+    fn set_loop_status(&mut self, status: &str) -> fdo::Result<()> {
+        self.with(Controls::REPEAT)?;
+        self.state.repeat = match status {
             "None" => Repeat::Off,
             "Track" => Repeat::Track,
             "Playlist" => Repeat::Queue,
-            _ => return,
+            _ => return Err(fdo::Error::InvalidArgs(format!("no such loop: {status}"))),
         };
-        self.tell(Event::SetRepeat(self.repeat));
+        self.tell(Event::SetRepeat(self.state.repeat));
+        Ok(())
+    }
+
+    // The app may play at another rate than asked: it changes once it says so.
+    #[zbus(property)]
+    fn set_rate(&mut self, rate: f64) -> fdo::Result<()> {
+        // As the specification has it.
+        if rate == 0.0 {
+            self.tell(Event::Pause);
+            return Ok(());
+        }
+        let event = Event::SetRate(rate);
+        if !self.state.allows(event) {
+            return Err(fdo::Error::InvalidArgs(format!("cannot play at {rate}")));
+        }
+        self.tell(event);
+        Ok(())
     }
 
     #[zbus(signal)]
@@ -260,7 +376,7 @@ impl Player {
 
     #[zbus(property)]
     fn playback_status(&self) -> &str {
-        match self.playback {
+        match self.state.playback {
             Playback::Stopped => "Stopped",
             Playback::Paused => "Paused",
             Playback::Playing => "Playing",
@@ -268,22 +384,22 @@ impl Player {
     }
 
     #[zbus(property)]
-    fn loop_status(&self) -> &str {
-        match self.repeat {
+    fn loop_status(&self) -> fdo::Result<&str> {
+        Ok(match self.with(Controls::REPEAT)?.repeat {
             Repeat::Off => "None",
             Repeat::Track => "Track",
             Repeat::Queue => "Playlist",
-        }
+        })
     }
 
     #[zbus(property)]
-    fn shuffle(&self) -> bool {
-        self.shuffle
+    fn shuffle(&self) -> fdo::Result<bool> {
+        Ok(self.with(Controls::SHUFFLE)?.shuffle)
     }
 
     #[zbus(property)]
-    fn volume(&self) -> f64 {
-        self.volume
+    fn volume(&self) -> fdo::Result<f64> {
+        Ok(f64::from(self.with(Controls::VOLUME)?.volume))
     }
 
     #[zbus(property(emits_changed_signal = "false"))]
@@ -298,47 +414,49 @@ impl Player {
 
     #[zbus(property)]
     fn rate(&self) -> f64 {
-        1.0
+        self.state.rate
     }
 
     #[zbus(property)]
     fn minimum_rate(&self) -> f64 {
-        1.0
+        self.state.min_rate
     }
 
     #[zbus(property)]
     fn maximum_rate(&self) -> f64 {
-        1.0
+        self.state.max_rate
     }
 
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        true
+        self.state.controls.contains(Controls::NEXT)
     }
 
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        true
+        self.state.controls.contains(Controls::PREVIOUS)
     }
 
     #[zbus(property)]
     fn can_play(&self) -> bool {
-        true
+        self.state.controls.contains(Controls::PLAY)
     }
 
     #[zbus(property)]
     fn can_pause(&self) -> bool {
-        true
+        self.state.controls.contains(Controls::PAUSE)
     }
 
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        true
+        self.state.controls.contains(Controls::SEEK)
     }
 
-    #[zbus(property(emits_changed_signal = "false"))]
+    // The specification has it never change, but an app may have nothing to
+    // offer until it has loaded something.
+    #[zbus(property)]
     fn can_control(&self) -> bool {
-        true
+        can_control(&self.state)
     }
 }
 

@@ -8,7 +8,7 @@ use std::{
 
 use mtk_platform::{
     App,
-    media::{self, Event, Playback, State, Track},
+    media::{self, Controls, Event, Playback, State, Track},
 };
 
 const APP: App = App {
@@ -29,6 +29,9 @@ fn main() {
 
     let mut number = 1;
     let mut state = State {
+        controls: Controls::all() - Controls::RAISE - Controls::PREVIOUS,
+        min_rate: 0.5,
+        max_rate: 2.0,
         playback: Playback::Playing,
         ..Default::default()
     };
@@ -46,7 +49,7 @@ fn main() {
             }
         };
         if state.playback == Playback::Playing {
-            state.position += last.elapsed();
+            state.position += last.elapsed().mul_f64(state.rate);
         }
         last = Instant::now();
 
@@ -69,13 +72,22 @@ fn main() {
                     Event::Next => number + 1,
                     _ => (number - 1).max(1),
                 };
+                // There is nothing before the first one.
+                state.controls.set(Controls::PREVIOUS, number > 1);
                 state.position = Duration::ZERO;
                 session.set_track(Some(track(number)));
+            }
+            Event::Stop => {
+                state.playback = Playback::Stopped;
+                state.position = Duration::ZERO;
             }
             Event::Seek(position) => state.position = position,
             Event::SetShuffle(shuffle) => state.shuffle = shuffle,
             Event::SetRepeat(repeat) => state.repeat = repeat,
             Event::SetVolume(volume) => state.volume = volume,
+            Event::SetRate(rate) => state.rate = rate,
+            Event::Raise => {}
+            Event::Quit => return,
         }
         session.set_state(state);
     }

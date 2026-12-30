@@ -3,7 +3,7 @@
 
 use std::{
     path::Path,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
@@ -12,8 +12,9 @@ use windows::{
     Media::{
         AutoRepeatModeChangeRequestedEventArgs, MediaPlaybackAutoRepeatMode, MediaPlaybackStatus,
         MediaPlaybackType, Playback::MediaPlayer, PlaybackPositionChangeRequestedEventArgs,
-        ShuffleEnabledChangeRequestedEventArgs, SystemMediaTransportControls,
-        SystemMediaTransportControlsButton, SystemMediaTransportControlsButtonPressedEventArgs,
+        PlaybackRateChangeRequestedEventArgs, ShuffleEnabledChangeRequestedEventArgs,
+        SystemMediaTransportControls, SystemMediaTransportControlsButton,
+        SystemMediaTransportControlsButtonPressedEventArgs,
         SystemMediaTransportControlsTimelineProperties,
     },
     Storage::{StorageFile, Streams::RandomAccessStreamReference},
@@ -22,7 +23,9 @@ use windows::{
 };
 use windows_time::TimeSpan;
 
-use super::{Command, Event, Listener, Playback, Repeat, State, Track, timeline::Timeline};
+use super::{
+    Command, Controls, Event, Kind, Listener, Playback, Repeat, State, Track, timeline::Timeline,
+};
 use crate::App;
 
 /// How often the position is told while a track plays without a jump: Windows
@@ -37,20 +40,20 @@ pub fn channel() -> (Sender, Receiver) {
 }
 
 // Windows finds the app's name by itself: see `App::register`.
-pub fn run(_: App, commands: Receiver, listener: Listener) -> Result<()> {
+pub fn run(_: App, commands: Receiver, listener: Arc<Listener>) -> Result<()> {
     // SAFETY: nothing to uphold; it fails if the thread already has another
     // model, and COM works all the same.
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let mut controls = Controls::new(listener)?;
+    let mut panel = Panel::new(listener.clone())?;
 
     while let Ok(command) = commands.recv() {
         let told = match command {
-            Command::Track(track) => controls.show_track(track.map(|track| *track)),
-            Command::State(state) => controls.show_state(state),
-            Command::Position(position) => {
-                let playing = controls.timeline.is_playing();
-                controls.show_position(position, playing)
+            Command::Track(track) => panel.show_track(track.map(|track| *track)),
+            Command::State(state) => {
+                *listener.state() = state;
+                panel.show_state(state)
             }
+            Command::Position(position) => panel.show_position(position, panel.timeline.speed()),
         };
         if let Err(e) = told {
             log::warn!("cannot update the media controls: {e}");
@@ -59,36 +62,32 @@ pub fn run(_: App, commands: Receiver, listener: Listener) -> Result<()> {
     Ok(())
 }
 
-struct Controls {
+struct Panel {
     // Never plays anything: it is what gives a thread without a window its
     // controls, and they last as long as it.
     _player: MediaPlayer,
     controls: SystemMediaTransportControls,
     track: Option<Track>,
-    playback: Playback,
+    state: State,
     timeline: Timeline,
 }
 
-impl Controls {
-    fn new(listener: Listener) -> Result<Self> {
+impl Panel {
+    fn new(listener: Arc<Listener>) -> Result<Self> {
         let player = MediaPlayer::new()?;
         // It would drive the controls by its own playback.
         player.CommandManager()?.SetIsEnabled(false)?;
         let controls = player.SystemMediaTransportControls()?;
 
         controls.SetIsEnabled(false)?;
-        controls.SetIsPlayEnabled(true)?;
-        controls.SetIsPauseEnabled(true)?;
-        controls.SetIsNextEnabled(true)?;
-        controls.SetIsPreviousEnabled(true)?;
         listen(&controls, listener)?;
 
         Ok(Self {
             _player: player,
             controls,
             track: None,
-            playback: Playback::Stopped,
-            timeline: Timeline::new(Duration::ZERO, false, Instant::now()),
+            state: State::default(),
+            timeline: Timeline::new(Duration::ZERO, 0.0, Instant::now()),
         })
     }
 
@@ -112,13 +111,25 @@ impl Controls {
         self.controls.SetIsEnabled(self.track.is_some())?;
         self.show_playback()?;
         if let Some(track) = &self.track {
-            updater.SetType(MediaPlaybackType::Music)?;
-            let music = updater.MusicProperties()?;
-            music.SetTitle(&HSTRING::from(&track.title))?;
-            music.SetArtist(&HSTRING::from(track.artists.join(", ")))?;
-            music.SetAlbumTitle(&HSTRING::from(&track.album))?;
-            music.SetAlbumArtist(&HSTRING::from(&track.album_artist))?;
-            music.SetTrackNumber(track.number)?;
+            let title = HSTRING::from(&track.title);
+            let artists = HSTRING::from(track.artists.join(", "));
+            match track.kind {
+                Kind::Music => {
+                    updater.SetType(MediaPlaybackType::Music)?;
+                    let music = updater.MusicProperties()?;
+                    music.SetTitle(&title)?;
+                    music.SetArtist(&artists)?;
+                    music.SetAlbumTitle(&HSTRING::from(&track.album))?;
+                    music.SetAlbumArtist(&HSTRING::from(&track.album_artist))?;
+                    music.SetTrackNumber(track.number)?;
+                }
+                Kind::Video => {
+                    updater.SetType(MediaPlaybackType::Video)?;
+                    let video = updater.VideoProperties()?;
+                    video.SetTitle(&title)?;
+                    video.SetSubtitle(&artists)?;
+                }
+            }
             if let Some(cover) = &track.cover {
                 // The rest is worth telling without it.
                 match picture(cover) {
@@ -128,20 +139,39 @@ impl Controls {
             }
         }
         updater.Update()?;
-        self.write_position(position, self.timeline.is_playing(), now)
+        self.write_position(position, self.timeline.speed(), now)
     }
 
     fn show_state(&mut self, state: State) -> Result<()> {
-        self.playback = state.playback;
-        self.show_playback()?;
-        self.controls.SetShuffleEnabled(state.shuffle)?;
+        let old = std::mem::replace(&mut self.state, state);
+        let has = |control| state.controls.contains(control);
+        self.controls.SetIsPlayEnabled(has(Controls::PLAY))?;
+        self.controls.SetIsPauseEnabled(has(Controls::PAUSE))?;
+        self.controls.SetIsStopEnabled(has(Controls::STOP))?;
+        self.controls.SetIsNextEnabled(has(Controls::NEXT))?;
         self.controls
-            .SetAutoRepeatMode(auto_repeat_mode(state.repeat))?;
-        self.show_position(state.position, state.playback == Playback::Playing)
+            .SetIsPreviousEnabled(has(Controls::PREVIOUS))?;
+
+        self.show_playback()?;
+        self.controls
+            .SetShuffleEnabled(state.shuffle && has(Controls::SHUFFLE))?;
+        self.controls
+            .SetAutoRepeatMode(auto_repeat_mode(if has(Controls::REPEAT) {
+                state.repeat
+            } else {
+                Repeat::Off
+            }))?;
+        self.controls.SetPlaybackRate(state.rate)?;
+
+        if (old.controls ^ state.controls).contains(Controls::SEEK) {
+            self.write_position(state.position, state.speed(), Instant::now())
+        } else {
+            self.show_position(state.position, state.speed())
+        }
     }
 
     fn show_playback(&self) -> Result<()> {
-        self.controls.SetPlaybackStatus(match self.playback {
+        self.controls.SetPlaybackStatus(match self.state.playback {
             _ if self.track.is_none() => MediaPlaybackStatus::Closed,
             Playback::Stopped => MediaPlaybackStatus::Stopped,
             Playback::Paused => MediaPlaybackStatus::Paused,
@@ -149,76 +179,93 @@ impl Controls {
         })
     }
 
-    fn show_position(&mut self, position: Duration, playing: bool) -> Result<()> {
+    fn show_position(&mut self, position: Duration, speed: f64) -> Result<()> {
         let now = Instant::now();
-        if self.timeline.is_playing() != playing
+        if self.timeline.speed() != speed
             || self.timeline.is_jump(position, now)
             || self.timeline.played_on(now) >= TIMELINE_EVERY
         {
-            self.write_position(position, playing, now)?;
+            self.write_position(position, speed, now)?;
         }
         Ok(())
     }
 
-    fn write_position(&mut self, position: Duration, playing: bool, now: Instant) -> Result<()> {
+    fn write_position(&mut self, position: Duration, speed: f64, now: Instant) -> Result<()> {
         let duration = self.track.as_ref().map_or(Duration::ZERO, |t| t.duration);
         let position = position.min(duration);
-        self.timeline = Timeline::new(position, playing, now);
+        self.timeline = Timeline::new(position, speed, now);
+
+        // Where it can be asked to go: nowhere else, without the control.
+        let (from, to) = if self.state.controls.contains(Controls::SEEK) {
+            (Duration::ZERO, duration)
+        } else {
+            (position, position)
+        };
 
         let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
         timeline.SetStartTime(time_span(Duration::ZERO))?;
-        timeline.SetMinSeekTime(time_span(Duration::ZERO))?;
+        timeline.SetMinSeekTime(time_span(from))?;
         timeline.SetPosition(time_span(position))?;
-        timeline.SetMaxSeekTime(time_span(duration))?;
+        timeline.SetMaxSeekTime(time_span(to))?;
         timeline.SetEndTime(time_span(duration))?;
         self.controls.UpdateTimelineProperties(&timeline)
     }
 }
 
 /// Tells the app what is asked of it on the controls.
-fn listen(controls: &SystemMediaTransportControls, listener: Listener) -> Result<()> {
-    type Controls = SystemMediaTransportControls;
+fn listen(controls: &SystemMediaTransportControls, listener: Arc<Listener>) -> Result<()> {
+    type Source = SystemMediaTransportControls;
 
-    let tell = listener.clone();
+    let app = listener.clone();
     controls.ButtonPressed(&TypedEventHandler::<
-        Controls,
+        Source,
         SystemMediaTransportControlsButtonPressedEventArgs,
     >::new(move |_, args| {
         match args.ok()?.Button()? {
-            SystemMediaTransportControlsButton::Play => tell(Event::Play),
-            SystemMediaTransportControlsButton::Pause => tell(Event::Pause),
-            SystemMediaTransportControlsButton::Next => tell(Event::Next),
-            SystemMediaTransportControlsButton::Previous => tell(Event::Previous),
+            SystemMediaTransportControlsButton::Play => app.tell(Event::Play),
+            SystemMediaTransportControlsButton::Pause => app.tell(Event::Pause),
+            SystemMediaTransportControlsButton::Stop => app.tell(Event::Stop),
+            SystemMediaTransportControlsButton::Next => app.tell(Event::Next),
+            SystemMediaTransportControlsButton::Previous => app.tell(Event::Previous),
             _ => {}
         }
         Ok(())
     }))?;
 
-    let tell = listener.clone();
+    let app = listener.clone();
     controls.PlaybackPositionChangeRequested(&TypedEventHandler::<
-        Controls,
+        Source,
         PlaybackPositionChangeRequestedEventArgs,
     >::new(move |_, args| {
         let position = args.ok()?.RequestedPlaybackPosition()?;
-        tell(Event::Seek(duration(position)));
+        app.tell(Event::Seek(duration(position)));
         Ok(())
     }))?;
 
-    let tell = listener.clone();
+    let app = listener.clone();
     controls.ShuffleEnabledChangeRequested(&TypedEventHandler::<
-        Controls,
+        Source,
         ShuffleEnabledChangeRequestedEventArgs,
     >::new(move |_, args| {
-        tell(Event::SetShuffle(args.ok()?.RequestedShuffleEnabled()?));
+        app.tell(Event::SetShuffle(args.ok()?.RequestedShuffleEnabled()?));
+        Ok(())
+    }))?;
+
+    let app = listener.clone();
+    controls.PlaybackRateChangeRequested(&TypedEventHandler::<
+        Source,
+        PlaybackRateChangeRequestedEventArgs,
+    >::new(move |_, args| {
+        app.tell(Event::SetRate(args.ok()?.RequestedPlaybackRate()?));
         Ok(())
     }))?;
 
     controls.AutoRepeatModeChangeRequested(&TypedEventHandler::<
-        Controls,
+        Source,
         AutoRepeatModeChangeRequestedEventArgs,
     >::new(move |_, args| {
         let mode = args.ok()?.RequestedAutoRepeatMode()?;
-        listener(Event::SetRepeat(repeat(mode)));
+        listener.tell(Event::SetRepeat(repeat(mode)));
         Ok(())
     }))?;
     Ok(())
