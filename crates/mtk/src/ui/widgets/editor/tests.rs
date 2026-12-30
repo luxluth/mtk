@@ -237,3 +237,17 @@ fn test_editor_undo_deletion() {
     assert!(editor.undo());
     assert_eq!(editor.text(), "testing");
 }
+
+#[test]
+fn test_a_word_of_one_letter_is_stepped_over_alone() {
+    let mut editor = Editor::new();
+    editor.set_text("ab c");
+    editor.move_word_left(false);
+    assert_eq!(editor.cursor(), 3);
+    editor.move_word_left(false);
+    assert_eq!(editor.cursor(), 0);
+
+    editor.set_text("ab c");
+    editor.delete_word_backward();
+    assert_eq!(editor.text(), "ab ");
+}

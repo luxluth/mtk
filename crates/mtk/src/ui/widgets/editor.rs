@@ -478,9 +478,9 @@ impl Editor {
         // Skip trailing non-alphanumeric chars
         for c in chars.by_ref() {
             if c.is_alphanumeric() {
-                // Found alphanumeric, step back one to put it back conceptually
-                // though we just break and handle below
+                // The word's last character; the rest is skipped below.
                 self.cursor -= c.len_utf8();
+                skipped_any = true;
                 break;
             } else {
                 self.cursor -= c.len_utf8();
