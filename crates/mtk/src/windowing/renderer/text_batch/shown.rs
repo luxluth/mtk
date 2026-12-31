@@ -3,9 +3,7 @@
 
 use crate::render::RenderCommand;
 use crate::style::{Rect, TextStyle, UnitContext};
-use crate::text::TextSpan;
-use parley::layout::{Affinity, Line};
-use parley::{Cursor, Layout, Selection};
+use crate::text::{Paragraphs, PlacedLine, TextSpan};
 
 /// Bytes from which a text is worth looking for what shows of it.
 const LONG: usize = 2048;
@@ -79,69 +77,28 @@ pub(super) fn needed(
     })
 }
 
-/// The first line that ends below `y`.
-fn line_at<B: parley::Brush>(layout: &Layout<B>, y: f32) -> usize {
-    let (mut from, mut to) = (0, layout.len());
-    while from < to {
-        let middle = (from + to) / 2;
-        let ends_above = layout
-            .get(middle)
-            .is_some_and(|line| line.metrics().block_max_coord < y);
-        if ends_above {
-            from = middle + 1;
-        } else {
-            to = middle;
-        }
-    }
-    from
-}
-
 /// The lines in `area`.
-pub(super) fn lines<'a, B: parley::Brush>(
-    layout: &'a Layout<B>,
+pub(super) fn lines<'a>(
+    layout: &'a Paragraphs,
     area: Option<&Area>,
-) -> impl Iterator<Item = Line<'a, B>> {
-    let first = area.map_or(0, |area| line_at(layout, area.y0));
+) -> impl Iterator<Item = PlacedLine<'a>> {
+    let first = area.map_or(0, |area| layout.line_at(area.y0));
     let end = area.map_or(f32::INFINITY, |area| area.y1);
-    (first..layout.len())
-        .filter_map(|i| layout.get(i))
-        .take_while(move |line| line.metrics().block_min_coord <= end)
+    layout
+        .lines_from(first)
+        .take_while(move |line| line.block()[0] <= end)
 }
 
 /// The boxes `[x, y, w, h]` around the bytes `start..end`, those in `area` at
 /// least.
-pub(super) fn range_rects<B: parley::Brush>(
-    layout: &Layout<B>,
-    (mut start, mut end): (usize, usize),
+pub(super) fn range_rects(
+    layout: &Paragraphs,
+    (start, end): (usize, usize),
     area: Option<&Area>,
 ) -> Vec<[f32; 4]> {
-    if let Some(area) = area {
-        // To a line further each way: the first and last lines of a range are
-        // measured in another way than those between.
-        let first = line_at(layout, area.y0).saturating_sub(1);
-        let last = line_at(layout, area.y1) + 1;
-        if let Some(line) = layout.get(first) {
-            start = start.max(line.text_range().start);
-        }
-        if let Some(line) = layout.get(last) {
-            end = end.min(line.text_range().end);
-        }
-    }
-    if start >= end {
-        return Vec::new();
-    }
-    let selection = Selection::new(
-        Cursor::from_byte_index(layout, start, Affinity::Downstream),
-        Cursor::from_byte_index(layout, end, Affinity::Upstream),
-    );
-    let mut rects = Vec::new();
-    selection.geometry_with(layout, |b, _| {
-        rects.push([
-            b.x0 as f32,
-            b.y0 as f32,
-            (b.x1 - b.x0) as f32,
-            (b.y1 - b.y0) as f32,
-        ]);
-    });
-    rects
+    let among = match area {
+        Some(area) => layout.line_at(area.y0)..layout.line_at(area.y1) + 1,
+        None => 0..layout.line_count(),
+    };
+    layout.range_rects(start..end, among)
 }

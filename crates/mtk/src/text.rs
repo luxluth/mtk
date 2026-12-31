@@ -1,11 +1,14 @@
 mod elide;
+mod paragraphs;
+
+pub use paragraphs::{Paragraph, Paragraphs, PlacedLine};
 
 use crate::Node;
 use crate::colors::Color;
 use crate::style::{Ellipsis, TextStyle};
 use parley::fontique::Blob;
 use parley::style::{FontStyle, LineHeight, StyleProperty};
-use parley::{BreakReason, Cluster, ClusterSide, Cursor, FontContext, LayoutContext};
+use parley::{BreakReason, FontContext, LayoutContext};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -284,6 +287,8 @@ pub struct TextLayoutCacheKey {
     pub inner_w_bits: u32,
     /// How lines are placed among themselves: 0 when from the start.
     pub alignment: u8,
+    /// Whether a word can be broken to fit.
+    pub overflow_wrap: u8,
     pub spans_hash: u64,
 }
 
@@ -303,6 +308,8 @@ pub struct TextLayoutLookupKey<'a> {
     pub inner_w_bits: u32,
     /// How lines are placed among themselves: 0 when from the start.
     pub alignment: u8,
+    /// Whether a word can be broken to fit.
+    pub overflow_wrap: u8,
     pub spans_hash: u64,
 }
 
@@ -321,12 +328,20 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
         self.underline.hash(state);
         self.inner_w_bits.hash(state);
         self.alignment.hash(state);
+        self.overflow_wrap.hash(state);
         self.spans_hash.hash(state);
     }
 }
 
 impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
     fn equivalent(&self, key: &TextLayoutCacheKey) -> bool {
+        self.same_look(key) && self.spans_hash == key.spans_hash && self.text == key.text
+    }
+}
+
+impl TextLayoutLookupKey<'_> {
+    /// Whether another text is laid out in the same way.
+    fn same_look(&self, key: &TextLayoutCacheKey) -> bool {
         self.font_size_bits == key.font_size_bits
             && self.line_height_bits == key.line_height_bits
             && self.font_family == key.font_family
@@ -339,8 +354,7 @@ impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
             && self.underline == key.underline
             && self.inner_w_bits == key.inner_w_bits
             && self.alignment == key.alignment
-            && self.spans_hash == key.spans_hash
-            && self.text == key.text
+            && self.overflow_wrap == key.overflow_wrap
     }
 }
 
@@ -360,13 +374,14 @@ impl<'a> TextLayoutLookupKey<'a> {
             underline: self.underline,
             inner_w_bits: self.inner_w_bits,
             alignment: self.alignment,
+            overflow_wrap: self.overflow_wrap,
             spans_hash: self.spans_hash,
         }
     }
 }
 
 pub struct TextLayoutCacheEntry {
-    pub layout: parley::Layout<Color>,
+    pub layout: Paragraphs,
     pub actual_text_width: f32,
     pub actual_text_height: f32,
     /// What was left out to make the text fit, when something was.
@@ -420,7 +435,7 @@ pub struct TextContext {
     /// Bytes of text in `current_cache`: a generation is full of them too.
     current_bytes: usize,
     /// The layouts of each node with a long text, the last used at the end.
-    /// They are of one text: a new one drops those of the old.
+    /// The layout of an edited text takes the place of the one before.
     owned: hashbrown::HashMap<Node, Vec<(TextLayoutCacheKey, Arc<TextLayoutCacheEntry>)>>,
     /// What font sizes in `rem`, viewport units or calcs refer to: the units
     /// of the last layout (`Context` keeps it up to date).
@@ -551,6 +566,7 @@ impl TextContext {
             underline: text_style.underline,
             inner_w_bits,
             alignment: line_alignment(text_style).map_or(0, |at| at as u8),
+            overflow_wrap: text_style.overflow_wrap as u8,
             spans_hash,
         };
 
@@ -569,26 +585,38 @@ impl TextContext {
         }
 
         // 1. Check current active generation (fast path, zero allocation)
-        if let Some(entry) = self.current_cache.get(&lookup_key) {
+        if owner.is_none()
+            && let Some(entry) = self.current_cache.get(&lookup_key)
+        {
             return Arc::clone(entry);
         }
 
         // 2. Check previous generation; if found, promote to current generation (zero allocation)
-        if let Some((prev_key, entry)) = self.previous_cache.remove_entry(&lookup_key) {
+        if owner.is_none()
+            && let Some((prev_key, entry)) = self.previous_cache.remove_entry(&lookup_key)
+        {
             self.share(prev_key, Arc::clone(&entry));
             return entry;
         }
 
+        // What the node showed before, in the same way: most of a long text is
+        // still there after an edit.
+        let old = owner.and_then(|owner| {
+            let layouts = self.owned.get_mut(&owner)?;
+            let at = layouts.iter().position(|(k, _)| lookup_key.same_look(k))?;
+            Some(layouts.remove(at))
+        });
         let entry = Arc::new(match (ellipsis, natural) {
             (Some(at), Some(natural)) => {
                 self.elide(&natural.layout, text, text_style, at, avail_w, spans)
             }
             _ => {
                 let max_advance = wraps.then_some(avail_w + WRAP_ROOM);
-                let layout = self.shape(text, text_style, max_advance, spans);
+                let old = old.as_ref().map(|(key, entry)| (&*key.text, &entry.layout));
+                let layout = self.lay_out(text, text_style, max_advance, spans, old);
                 TextLayoutCacheEntry {
-                    actual_text_width: layout.width(),
-                    actual_text_height: layout.height(),
+                    actual_text_width: layout.width,
+                    actual_text_height: layout.height,
                     layout,
                     elision: None,
                 }
@@ -598,7 +626,6 @@ impl TextContext {
         let key = lookup_key.to_cache_key();
         if let Some(owner) = owner {
             let layouts = self.owned.entry(owner).or_default();
-            layouts.retain(|(k, _)| k.text == text);
             if layouts.len() >= OWNED_LAYOUTS {
                 layouts.remove(0);
             }
@@ -609,7 +636,7 @@ impl TextContext {
         entry
     }
 
-    /// Shapes `text` and breaks it into lines at most `max_advance` wide.
+    /// Shapes one paragraph and breaks it into lines at most `max_advance` wide.
     fn shape(
         &mut self,
         text: &str,
@@ -719,7 +746,7 @@ pub fn measure_text(
             .layout
             .lines()
             .next()
-            .map(|l| l.metrics().inline_min_coord)
+            .map(|l| l.line.metrics().inline_min_coord)
             .unwrap_or(text_style.font_px(&ctx_guard.units)),
     }
 }
@@ -763,30 +790,7 @@ pub fn hit_test_text(
     let rel_x = x - horizontal_offset;
     let rel_y = y - vertical_offset;
 
-    entry.full_index(index_at(layout, rel_x, rel_y))
-}
-
-/// The byte of the letter edge nearest to a point of `layout`.
-fn index_at(layout: &parley::Layout<Color>, x: f32, y: f32) -> usize {
-    if let Some((cluster, side)) = Cluster::from_point(layout, x, y) {
-        let is_leading = side == ClusterSide::Left;
-        if cluster.is_rtl() {
-            if is_leading {
-                cluster.text_range().end
-            } else {
-                cluster.text_range().start
-            }
-        } else {
-            if is_leading || cluster.is_line_break() == Some(BreakReason::Explicit) {
-                cluster.text_range().start
-            } else {
-                cluster.text_range().end
-            }
-        }
-    } else {
-        let cursor = Cursor::from_point(layout, x, y);
-        cursor.index()
-    }
+    entry.full_index(layout.index_at(rel_x, rel_y))
 }
 
 /// Where a caret goes from the byte `from`, `lines` lines down, or up when
@@ -808,32 +812,22 @@ pub(crate) fn move_by_lines(
     let mut ctx_guard = shared_ctx.lock().unwrap();
     let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, &[]);
     let layout = &entry.layout;
-    let caret = Cursor::from_byte_index(layout, from, parley::layout::Affinity::Downstream)
-        .geometry(layout, 1.0);
-    let x = x.unwrap_or(caret.x0 as f32);
-    let middle = ((caret.y0 + caret.y1) * 0.5) as f32;
-    let last = layout.len().checked_sub(1)?;
-    let at = (0..=last)
-        .find(|&i| {
-            layout
-                .get(i)
-                .is_some_and(|l| middle < l.metrics().block_max_coord)
-        })
-        .unwrap_or(last);
+    let [caret_x, y, _, h] = layout.caret(from);
+    let x = x.unwrap_or(caret_x);
+    let last = layout.line_count().checked_sub(1)?;
+    let at = layout.line_at(y + h * 0.5).min(last);
     let to = at.saturating_add_signed(lines).min(last);
     if to == at {
         return None;
     }
-    let line = layout.get(to)?;
-    let metrics = line.metrics();
-    let y = (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
-    let mut index = index_at(layout, x, y);
+    let line = layout.line(to)?;
+    let [top, bottom] = line.block();
+    let mut index = layout.index_at(x, (top + bottom) * 0.5);
     // The end of a line that wraps is the start of the next: stay before the
     // last letter.
     let range = line.text_range();
-    if to != last && line.break_reason() != BreakReason::Explicit && index >= range.end {
-        let ends = Cluster::from_byte_index(layout, range.end.saturating_sub(1));
-        index = ends.map_or(range.start, |cluster| cluster.text_range().start);
+    if to != last && line.line.break_reason() != BreakReason::Explicit && index >= range.end {
+        index = line.last_letter();
     }
     Some((index, x))
 }
@@ -858,17 +852,13 @@ fn line_alignment(style: &TextStyle) -> Option<parley::Alignment> {
 }
 
 /// How far right a layout is placed in `avail_w`.
-pub(crate) fn horizontal_offset(
-    style: &TextStyle,
-    layout: &parley::Layout<Color>,
-    avail_w: f32,
-) -> f32 {
+pub(crate) fn horizontal_offset(style: &TextStyle, layout: &Paragraphs, avail_w: f32) -> f32 {
     // Lines that wrap are placed in the whole width already, others in the
     // widest of them.
     let room = if wraps(style, avail_w) {
         -WRAP_ROOM
     } else if avail_w.is_finite() {
-        (avail_w - layout.width()).max(0.0)
+        (avail_w - layout.width).max(0.0)
     } else {
         0.0
     };
@@ -921,21 +911,10 @@ pub fn get_range_geometry(
     if start >= end {
         return Vec::new();
     }
-    let std::ops::Range { start, end } = entry.shown_range(start..end);
-
-    use parley::Selection;
-    let start_cursor = Cursor::from_byte_index(layout, start, parley::layout::Affinity::Downstream);
-    let end_cursor = Cursor::from_byte_index(layout, end, parley::layout::Affinity::Upstream);
-    let selection_obj = Selection::new(start_cursor, end_cursor);
-
-    let mut rects = Vec::new();
-    for (bbox, _line_idx) in selection_obj.geometry(layout) {
-        rects.push([
-            horizontal_offset + bbox.x0 as f32,
-            vertical_offset + bbox.y0 as f32,
-            (bbox.x1 - bbox.x0) as f32,
-            (bbox.y1 - bbox.y0) as f32,
-        ]);
+    let mut rects = layout.range_rects(entry.shown_range(start..end), 0..layout.line_count());
+    for rect in &mut rects {
+        rect[0] += horizontal_offset;
+        rect[1] += vertical_offset;
     }
     rects
 }
@@ -956,11 +935,8 @@ pub fn get_cursor_geometry(
 
     let horizontal_offset = horizontal_offset(text_style, layout, avail_w);
 
-    let cursor_layout =
-        Cursor::from_byte_index(layout, cursor_index, parley::layout::Affinity::Downstream);
-    let geom = cursor_layout.geometry(layout, 1.0);
-    let h = (geom.y1 - geom.y0) as f32;
-    (geom.x0 as f32 + horizontal_offset, geom.y0 as f32, h)
+    let [x, y, _, h] = layout.caret(cursor_index);
+    (x + horizontal_offset, y, h)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1043,7 +1019,7 @@ mod tests {
             .lines()
             .next()
             .expect("Expected at least one line");
-        let items: Vec<_> = line.items().collect();
+        let items: Vec<_> = line.line.items().collect();
         assert!(!items.is_empty());
 
         let mut found_underlined_blue = false;

@@ -1084,7 +1084,7 @@ mod tests {
                 let lines = {
                     let mut cx = ctx.text_context.lock().unwrap();
                     let entry = cx.get_or_create_layout(Some(node), text, &style, width, &[]);
-                    entry.layout.len()
+                    entry.layout.line_count()
                 };
                 let press = |key, element: &mut TextAreaInner, ctx: &mut Context| {
                     let event = Event::KeyboardInput {

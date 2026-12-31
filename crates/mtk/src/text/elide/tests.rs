@@ -125,7 +125,7 @@ fn each_line_is_shortened_by_itself() {
     let elision = entry.elision.as_ref().unwrap();
     assert_eq!(elision.cuts.len(), 1);
     assert_eq!(elision.cuts[0].hidden.end, text.len() - 3);
-    assert_eq!(entry.layout.len(), 3);
+    assert_eq!(entry.layout.line_count(), 3);
     assert_eq!(entry.actual_text_height, natural.actual_text_height);
 }
 
@@ -135,7 +135,7 @@ fn text_that_wraps_is_not_shortened() {
     let style = style(Ellipsis::End).wrap(true);
     let entry = cx.get_or_create_layout(None, "some words to wrap", &style, 50.0, &[]);
     assert!(!entry.is_elided());
-    assert!(entry.layout.len() > 1);
+    assert!(entry.layout.line_count() > 1);
 }
 
 #[test]

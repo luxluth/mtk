@@ -4,8 +4,7 @@ use crate::TextRenderInfo;
 use crate::render::RenderCommandKind;
 use crate::style::TextStyle;
 use bytemuck::{Pod, Zeroable};
-use parley::Cursor;
-use parley::layout::{Affinity, PositionedLayoutItem};
+use parley::layout::PositionedLayoutItem;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -286,8 +285,11 @@ impl TextBatch {
 
         let world = cmd.transform().scaled_space(scale_factor);
         let zoom = zooms.raster_zoom(node, &world, || {
-            let runs = layout.lines().flat_map(|line| line.runs());
-            let largest = runs.map(|run| run.font_size()).fold(0.0, f32::max);
+            let runs = layout.lines().map(|line| {
+                let sizes = line.line.runs().map(|run| run.font_size());
+                sizes.fold(0.0, f32::max)
+            });
+            let largest = runs.fold(0.0, f32::max);
             MAX_FONT_PX / (largest * scale_factor).max(1.0)
         });
         let raster_scale = scale_factor * zoom;
@@ -341,17 +343,14 @@ impl TextBatch {
         // Finding a place walks its whole line: both are kept.
         if anew || entry.caret.map(|(at, _)| at) != cursor {
             entry.caret = cursor.map(|at| {
-                let geom =
-                    Cursor::from_byte_index(layout, at, Affinity::Downstream).geometry(layout, 1.0);
-                let mut h = (geom.y1 - geom.y0) as f32;
+                let [x, y, w, mut h] = layout.caret(at);
                 if h <= 0.0 {
-                    h = layout.height();
+                    h = layout.height;
                 }
                 if h <= 0.0 {
                     h = text_style.font_px(&units);
                 }
-                let w = (geom.x1 - geom.x0) as f32;
-                (at, [geom.x0 as f32, geom.y0 as f32, w, h])
+                (at, [x, y, w, h])
             });
         }
         let reselected = anew || entry.area != area || entry.selection != selection;
@@ -464,13 +463,14 @@ impl TextBatch {
         let mut underlines: Vec<DecorationLine> = Vec::new();
         if need_strike || need_under {
             for line in shown::lines(layout, area.as_ref()) {
-                for item in line.items() {
+                let paragraph = line.paragraph;
+                for item in line.line.items() {
                     let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                         continue;
                     };
                     let font_size = glyph_run.run().font_size();
-                    let base_y = glyph_run.baseline();
-                    let run = [glyph_run.offset(), glyph_run.advance()];
+                    let base_y = glyph_run.baseline() + paragraph.y;
+                    let run = [glyph_run.offset() + paragraph.x, glyph_run.advance()];
                     if run[1] <= 0.0 {
                         continue;
                     }
@@ -1082,7 +1082,7 @@ fn push_decoration(lines: &mut Vec<DecorationLine>, rect: [f32; 4], color: [f32;
 #[allow(clippy::too_many_arguments)]
 fn build_glyphs(
     out: &mut Vec<CachedGlyph>,
-    layout: &parley::Layout<crate::Color>,
+    layout: &crate::text::Paragraphs,
     raster_scale: f32,
     phase: u8,
     clip_text: Option<(&crate::effects::Effects, f32, f32)>,
@@ -1093,11 +1093,12 @@ fn build_glyphs(
     scale_cx: &mut swash::scale::ScaleContext,
 ) {
     for line in shown::lines(layout, area) {
-        for item in line.items() {
+        let paragraph = line.paragraph;
+        for item in line.line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
-            let (run_x, run_w) = (glyph_run.offset(), glyph_run.advance());
+            let (run_x, run_w) = (glyph_run.offset() + paragraph.x, glyph_run.advance());
             if area.is_some_and(|area| !area.meets_x(run_x, run_x + run_w)) {
                 continue;
             }
@@ -1106,7 +1107,9 @@ fn build_glyphs(
             let font_size = glyph_run.run().font_size() * raster_scale;
             let brush = glyph_run.style().brush;
             let selection: Vec<[f32; 2]> = if brush == selected.from {
-                selected.on_line(glyph_run.baseline()).collect()
+                selected
+                    .on_line(glyph_run.baseline() + paragraph.y)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -1123,7 +1126,9 @@ fn build_glyphs(
             };
 
             let mut scaler = None;
-            for glyph in glyph_run.positioned_glyphs() {
+            for mut glyph in glyph_run.positioned_glyphs() {
+                glyph.x += paragraph.x;
+                glyph.y += paragraph.y;
                 if area.is_some_and(|area| !area.meets_x(glyph.x, glyph.x + glyph.advance)) {
                     continue;
                 }

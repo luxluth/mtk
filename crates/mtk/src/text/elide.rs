@@ -4,8 +4,7 @@
 //! translates between the two, so that everything else (spans, clicks,
 //! selections, screen readers) keeps speaking of the full text.
 
-use super::{TextContext, TextLayoutCacheEntry, TextSpan};
-use crate::colors::Color;
+use super::{Paragraphs, TextContext, TextLayoutCacheEntry, TextSpan};
 use crate::style::{Ellipsis, TextStyle};
 use std::ops::Range;
 
@@ -141,20 +140,23 @@ struct Letter {
 }
 
 /// The letters of each line of `layout` that is wider than `width`.
-fn wide_lines(layout: &parley::Layout<Color>, text: &str, width: f32) -> Vec<Vec<Letter>> {
+fn wide_lines(layout: &Paragraphs, text: &str, width: f32) -> Vec<Vec<Letter>> {
     layout
         .lines()
         .filter(|line| {
-            let metrics = line.metrics();
+            let metrics = line.line.metrics();
             metrics.advance - metrics.hanging_advance > width + TOLERANCE
         })
         .map(|line| {
+            let start = line.paragraph.start();
             let mut letters: Vec<Letter> = line
+                .line
                 .runs()
                 .flat_map(|run| run.clusters())
                 .filter(|cluster| !cluster.is_hard_line_break())
                 .map(|cluster| {
                     let range = cluster.text_range();
+                    let range = range.start + start..range.end + start;
                     Letter {
                         space: text[range.clone()].chars().all(char::is_whitespace),
                         range,
@@ -228,7 +230,7 @@ impl TextContext {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn elide(
         &mut self,
-        natural: &parley::Layout<Color>,
+        natural: &Paragraphs,
         text: &str,
         style: &TextStyle,
         at: Ellipsis,
@@ -247,12 +249,12 @@ impl TextContext {
         loop {
             let hidden = lines.iter().map(|line| cut(line, at, room)).collect();
             let (shown, elision) = Elision::new(text, hidden, at, mark);
-            let layout = self.shape(&shown, style, None, &elision.spans(spans));
-            let excess = layout.width() - width;
+            let layout = self.lay_out(&shown, style, None, &elision.spans(spans), None);
+            let excess = layout.width - width;
             if excess <= TOLERANCE || mark.is_empty() {
                 return TextLayoutCacheEntry {
-                    actual_text_width: layout.width(),
-                    actual_text_height: layout.height(),
+                    actual_text_width: layout.width,
+                    actual_text_height: layout.height,
                     layout,
                     elision: Some(elision),
                 };
