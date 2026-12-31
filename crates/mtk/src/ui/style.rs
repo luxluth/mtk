@@ -74,6 +74,8 @@ pub struct StyledViewState {
     pub transitions: Vec<StyleTransition>,
     /// This view's slot in the node's style layers.
     pub layer: Option<(Node, usize)>,
+    /// What the node was when the style was last applied to it, for this state.
+    applied: Option<Applied>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -672,6 +674,25 @@ impl StyleTransition {
     }
 }
 
+/// See [`StyledViewState::applied`].
+#[derive(Clone, Copy, PartialEq)]
+struct Applied {
+    node: Node,
+    /// See [`LayoutEngine::style_writes`](crate::layout::LayoutEngine::style_writes).
+    writes: u32,
+    suppressed: bool,
+}
+
+impl Applied {
+    fn now(ctx: &Context, node: Node) -> Self {
+        Self {
+            node,
+            writes: ctx.layout.style_writes(node.0),
+            suppressed: ctx.morph_suppressed_nodes.contains(&node),
+        }
+    }
+}
+
 impl StyledViewState {
     /// Creates a new unhovered, inactive [`StyledViewState`].
     pub fn new() -> Self {
@@ -683,6 +704,7 @@ impl StyledViewState {
             is_animating: false,
             transitions: Vec::new(),
             layer: None,
+            applied: None,
         }
     }
 }
@@ -779,6 +801,7 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         node.set_effects(ctx, style.base_effects.clone());
         style.sync_grid_template(ctx, node);
         style.sync_cursor(ctx, node);
+        Self::apply_scrollbar(ctx, node, style);
 
         if let Some(text) = node.get_text(ctx) {
             let text_owned = text.to_string();
@@ -806,17 +829,20 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
             });
         }
 
+        // Applied here for a view that has no focus.
+        if !view_state.is_focused {
+            view_state.applied = Some(Applied::now(ctx, node));
+        }
+
         (child_el, view_state)
     }
 
     fn rebuild(&self, prev: &Self, ctx: &mut Context, element: &mut Self::Element) {
         self.inner.rebuild(&prev.inner, ctx, &mut element.0);
         let node = self.inner.get_node(&element.0);
-        element.1.is_focused = Some(node) == ctx.focused_node();
-        element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
-
-        if element.1.is_animating {
-            ctx.request_frame();
+        if self.style != prev.style || !Self::still_applied(ctx, &element.1, node) {
+            element.1.is_focused = Some(node) == ctx.focused_node();
+            element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
         }
     }
 
@@ -831,11 +857,9 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         self.inner
             .rebuild_with_parent(&prev.inner, ctx, &mut element.0, parent, next_sibling);
         let node = self.inner.get_node(&element.0);
-        element.1.is_focused = Some(node) == ctx.focused_node();
-        element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
-
-        if element.1.is_animating {
-            ctx.request_frame();
+        if self.style != prev.style || !Self::still_applied(ctx, &element.1, node) {
+            element.1.is_focused = Some(node) == ctx.focused_node();
+            element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
         }
     }
 
@@ -935,12 +959,24 @@ impl<State, V: View<State>> View<State> for StyledView<V> {
         if ctx.reactive.evaluations() == evaluations || !node.is_valid() {
             return;
         }
-        element.1.is_focused = Some(node) == ctx.focused_node();
-        element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
+        if !Self::still_applied(ctx, &element.1, node) {
+            element.1.is_focused = Some(node) == ctx.focused_node();
+            element.1.is_animating = self.apply_style(ctx, &mut element.1, node);
+        }
     }
 }
 
 impl<V> StyledView<V> {
+    /// Whether `node` still looks as the style last made it, so that applying
+    /// the same style again would change nothing.
+    fn still_applied(ctx: &Context, view_state: &StyledViewState, node: Node) -> bool {
+        !view_state.is_animating
+            && view_state.is_focused == (Some(node) == ctx.focused_node())
+            && view_state.applied == Some(Applied::now(ctx, node))
+            // Among several, each is applied over the others.
+            && ctx.style_layer_count(node) == 1
+    }
+
     fn compute_target_style(&self, view_state: &StyledViewState) -> Style {
         if self.style.interaction.is_none() {
             return self.style.clone();
@@ -974,6 +1010,15 @@ impl<V> StyledView<V> {
         }
 
         target
+    }
+
+    fn apply_scrollbar(ctx: &mut Context, node: Node, style: &Style) {
+        if let Some(sb) = &style.scrollbar {
+            node.set_scrollbar_style(ctx, (**sb).clone());
+            node.update_constraints(ctx, |c| {
+                c.scrollbar_visible = sb.visibility != ScrollbarVisibility::Never;
+            });
+        }
     }
 
     fn apply_resolved_style(ctx: &mut Context, node: Node, active_style: &Style) {
@@ -1031,12 +1076,7 @@ impl<V> StyledView<V> {
         active_style.sync_grid_template(ctx, node);
         active_style.sync_cursor(ctx, node);
 
-        if let Some(sb) = &active_style.scrollbar {
-            node.set_scrollbar_style(ctx, (**sb).clone());
-            node.update_constraints(ctx, |c| {
-                c.scrollbar_visible = sb.visibility != ScrollbarVisibility::Never;
-            });
-        }
+        Self::apply_scrollbar(ctx, node, active_style);
 
         node.sync_text_style(ctx, &active_style.base_text_style);
     }
@@ -1113,6 +1153,7 @@ impl<V> StyledView<V> {
         };
 
         Self::commit_style(ctx, view_state, node, active_style);
+        view_state.applied = Some(Applied::now(ctx, node));
 
         if is_animating {
             ctx.request_frame();

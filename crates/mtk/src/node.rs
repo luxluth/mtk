@@ -209,6 +209,7 @@ impl Node {
         let ink = ink_of(&effects);
         ctxt.effects.insert(*self, effects);
         ctxt.dirty_effects.insert(*self);
+        ctxt.layout.style_written(self.0);
         self.sync_transform(ctxt, &transform);
         ctxt.layout.set_ink(self.0, ink);
     }
@@ -260,6 +261,7 @@ impl Node {
             };
         if changed {
             ctxt.dirty_effects.insert(*self);
+            ctxt.layout.style_written(self.0);
             if transform_changed {
                 self.sync_transform(ctxt, &after_transform);
             }
@@ -280,6 +282,7 @@ impl Node {
         }
         ctxt.scrollbars.insert(*self, style);
         ctxt.dirty_effects.insert(*self);
+        ctxt.layout.style_written(self.0);
     }
 
     /// Gets the scrollbar style on this node, if configured.
@@ -305,6 +308,7 @@ impl Node {
         };
         if changed {
             ctxt.dirty_effects.insert(*self);
+            ctxt.layout.style_written(self.0);
         }
     }
 

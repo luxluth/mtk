@@ -851,6 +851,7 @@ impl Context {
             Some(icon) => self.node_cursors.insert(node, icon),
             None => self.node_cursors.remove(&node),
         };
+        self.layout.style_written(node.0);
     }
 
     /// Records that `node`'s handler takes the current mouse press, unless a

@@ -28,6 +28,8 @@ pub struct LayoutEngine {
     /// See [`LayoutEngine::set_text_width`].
     pub(crate) text_widths: SparseSet<f32>,
     pub grids: SparseSet<GridTemplate>,
+    /// See [`LayoutEngine::style_writes`].
+    style_writes: SparseSet<u32>,
     /// Each transformed node's own transform (see [`LayoutEngine::set_transform`]).
     pub transforms: SparseSet<NodeTransform>,
     /// World transforms of the nodes the last render list drew transformed:
@@ -76,6 +78,7 @@ impl LayoutEngine {
             texts: SparseSet::new(),
             text_widths: SparseSet::new(),
             grids: SparseSet::new(),
+            style_writes: SparseSet::new(),
             transforms: SparseSet::new(),
             world_transforms: SparseSet::new(),
             ink: SparseSet::new(),
@@ -160,6 +163,7 @@ impl LayoutEngine {
         self.texts.remove(node);
         self.text_widths.remove(node);
         self.grids.remove(node);
+        self.style_writes.remove(node);
         self.transforms.remove(node);
         self.world_transforms.remove(node);
         self.ink.remove(node);
@@ -514,7 +518,27 @@ impl LayoutEngine {
     pub fn set_constraints(&mut self, node: NodeId, constraints: Constraints) {
         if self.is_valid(node) {
             self.constraints.insert(node, constraints);
+            self.style_written(node);
             self.set_dirty(node);
+        }
+    }
+
+    /// How many times the look of `node` was written: its constraints, its
+    /// text's style, or what its owner reports with [`Self::style_written`].
+    /// While it stays the same, a style applied to the node still holds.
+    pub fn style_writes(&self, node: NodeId) -> u32 {
+        self.style_writes.get(node).copied().unwrap_or(0)
+    }
+
+    /// Counts a write to the look of `node` that the engine does not see.
+    pub fn style_written(&mut self, node: NodeId) {
+        // A view may have no node yet.
+        if !self.is_valid(node) {
+            return;
+        }
+        match self.style_writes.get_mut(node) {
+            Some(writes) => *writes = writes.wrapping_add(1),
+            None => self.style_writes.insert(node, 1),
         }
     }
 
@@ -523,6 +547,7 @@ impl LayoutEngine {
     }
 
     pub fn get_constraints_mut(&mut self, node: NodeId) -> Option<&mut Constraints> {
+        self.style_written(node);
         self.constraints.get_mut(node)
     }
 
@@ -537,6 +562,7 @@ impl LayoutEngine {
     pub fn set_grid(&mut self, node: NodeId, template: GridTemplate) {
         if self.is_valid(node) {
             self.grids.insert(node, template);
+            self.style_written(node);
             self.set_dirty(node);
         }
     }
@@ -548,6 +574,7 @@ impl LayoutEngine {
     pub fn unset_grid(&mut self, node: NodeId) {
         if self.is_valid(node) {
             self.grids.remove(node);
+            self.style_written(node);
             self.set_dirty(node);
         }
     }
@@ -567,6 +594,7 @@ impl LayoutEngine {
                     cache: None,
                 },
             );
+            self.style_written(node);
             self.set_dirty(node);
         }
     }
@@ -594,6 +622,7 @@ impl LayoutEngine {
                 t.cache = None;
                 self.set_dirty(node);
             }
+            self.style_written(node);
         }
     }
 
@@ -639,6 +668,7 @@ impl LayoutEngine {
     }
 
     pub fn get_text_userdata_mut<T: 'static>(&mut self, node: NodeId) -> Option<&mut T> {
+        self.style_written(node);
         self.texts
             .get_mut(node)
             .and_then(|t| t.userdata.as_mut())

@@ -1284,3 +1284,83 @@ fn a_padded_text_area_scrolls_no_further_than_its_text() {
         assert_eq!(computed.content_h > computed.h, overflows);
     }
 }
+
+/// A rebuild with the same style writes nothing, unless something else wrote to
+/// the node since: then the style goes back on top.
+#[test]
+fn test_an_unchanged_style_is_applied_again_only_over_other_writes() {
+    use crate::Effects;
+    use crate::style::{ScrollbarStyle, Size};
+    let view = |size: f32| {
+        text::<_, ()>("label").style(
+            Style::new()
+                .width(Size::px(size))
+                .bg_color(Color::red)
+                .text_color(Color::blue)
+                .cursor(crate::CursorIcon::Pointer)
+                .scrollbar(ScrollbarStyle::default())
+                .on_hover(|s| s.bg_color(Color::green)),
+        )
+    };
+    type Look = (
+        Option<crate::style::Constraints>,
+        Option<Effects>,
+        Option<TextStyle>,
+        Option<crate::CursorIcon>,
+        Option<ScrollbarStyle>,
+    );
+    let look = |ctx: &Context, node: Node| -> Look {
+        (
+            node.get_constraints(ctx),
+            node.get_effects(ctx),
+            node.get_text_userdata::<TextStyle>(ctx).cloned(),
+            ctx.node_cursors.get(&node).copied(),
+            node.get_scrollbar_style(ctx),
+        )
+    };
+
+    let mut ctx = Context::new();
+    let mut element = View::<()>::build(&view(50.0), &mut ctx);
+    let node = element.0;
+    let expected = look(&ctx, node);
+    assert!(expected.4.is_some());
+    let mut rebuild = |ctx: &mut Context, from: f32, to: f32| {
+        View::<()>::rebuild(&view(to), &view(from), ctx, &mut element);
+    };
+
+    let writes = ctx.layout.style_writes(node.0);
+    ctx.layout.dirties.clear();
+    ctx.dirty_effects.clear();
+    rebuild(&mut ctx, 50.0, 50.0);
+    assert_eq!(ctx.layout.style_writes(node.0), writes);
+    assert!(!ctx.has_dirties() && ctx.dirty_effects.is_empty());
+
+    let others: [(&str, fn(&mut Context, Node)); 6] = [
+        ("constraints", |ctx, n| {
+            n.update_constraints(ctx, |c| c.width = Size::px(7.0));
+        }),
+        ("effects", |ctx, n| {
+            n.update_effects(ctx, |e| e.background = Color::black.into());
+        }),
+        ("all effects", |ctx, n| {
+            n.set_effects(ctx, Effects::default());
+        }),
+        ("text", |ctx, n| {
+            n.set_text_with_userdata(ctx, "label", TextStyle::new().font_size(40.0));
+        }),
+        ("cursor", |ctx, n| ctx.set_node_cursor(n, None)),
+        ("scrollbar", |ctx, n| {
+            n.update_scrollbar_style(ctx, |s| s.width += 5.0);
+        }),
+    ];
+    for (name, write) in others {
+        write(&mut ctx, node);
+        assert!(look(&ctx, node) != expected, "{name}");
+        rebuild(&mut ctx, 50.0, 50.0);
+        assert!(look(&ctx, node) == expected, "{name}");
+    }
+
+    rebuild(&mut ctx, 50.0, 60.0);
+    let width = |ctx: &Context| node.get_constraints(ctx).unwrap().width;
+    assert_eq!(width(&ctx), Size::px(60.0));
+}
