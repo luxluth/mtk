@@ -1711,4 +1711,19 @@ fn test_swipe_scrolls_a_text_input() {
     let (still, further) = scrolled(&window);
     assert_eq!(still, along);
     assert!(further > down, "{further} {down}");
+
+    // With Shift, the wheel turns sideways.
+    for _ in 0..400 {
+        window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+    }
+    let (_, down) = scrolled(&window);
+    window.context.modifiers = winit::keyboard::ModifiersState::SHIFT;
+    step(&mut window, [0.0, -20.0], false, Moved);
+    for _ in 0..10 {
+        window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+        layout(&mut window);
+    }
+    let (further, still) = scrolled(&window);
+    assert_eq!(still, down);
+    assert!(further > along, "{further} {along}");
 }

@@ -128,8 +128,9 @@ impl Container {
     fn new(node: Node, ctx: &Context) -> Option<Self> {
         let constraints = node.get_constraints(ctx)?;
         // Its `overflow` hides what does not fit, but it does scroll.
-        let is_input = ctx.layout.text_width(node.0).is_some();
-        if !is_input && !matches!(constraints.overflow, Overflow::Scroll | Overflow::Auto) {
+        let scrolls = matches!(constraints.overflow, Overflow::Scroll | Overflow::Auto);
+        let is_input = !scrolls && ctx.layout.text_width(node.0).is_some();
+        if !scrolls && !is_input {
             return None;
         }
         let computed = node.get_computed(ctx)?;
@@ -469,6 +470,9 @@ impl ScrollState {
         ctx: &mut Context,
         scrolls: &mut Vec<Event>,
     ) {
+        // With Shift, a wheel scrolls sideways. Some systems turn it already.
+        let turned = !is_touchpad && delta[0] == 0.0 && ctx.modifiers().shift_key();
+        let delta = if turned { [delta[1], 0.0] } else { delta };
         self.swipes
             .retain(|_, swipe| swipe.last_move.elapsed() < SWIPE_TIMEOUT);
         if !is_touchpad
