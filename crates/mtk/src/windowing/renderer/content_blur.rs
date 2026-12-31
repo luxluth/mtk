@@ -890,29 +890,23 @@ impl ContentBlur {
         } else {
             passes.push((scratch, out, (w, h), from_scratch, "group copy"));
         }
-        for (src, dst, size, params, label) in passes {
-            let src = &src.bind_group;
-            self.pass(
-                encoder,
-                src,
-                dst,
-                size,
-                &params,
-                label,
-                timer.as_deref_mut(),
-            );
+        for (src, dst, (w, h), params, label) in passes {
+            let (src, to) = (&src.bind_group, [0, 0, w, h]);
+            let timer = timer.as_deref_mut();
+            self.pass(encoder, src, dst, to, false, &params, label, timer);
         }
     }
 
-    /// Blurs `src` in one direction into the `w` × `h` top-left corner of
-    /// `dst`.
+    /// Blurs `src` in one direction into the rectangle (x, y, w, h) of `dst`,
+    /// whose other pixels stay if `keep`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         src: &wgpu::BindGroup,
         dst: &Target,
-        (w, h): (u32, u32),
+        [x, y, w, h]: [u32; 4],
+        keep: bool,
         params: &BlurParams,
         label: &'static str,
         timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
@@ -923,7 +917,11 @@ impl ContentBlur {
                 view: &dst.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load: if keep {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    },
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -933,7 +931,7 @@ impl ContentBlur {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_scissor_rect(0, 0, w.min(dst.width), h.min(dst.height));
+        pass.set_scissor_rect(x, y, w.min(dst.width - x), h.min(dst.height - y));
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, src, &[]);
         pass.set_immediates(0, bytemuck::bytes_of(params));

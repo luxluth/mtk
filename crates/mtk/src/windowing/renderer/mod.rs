@@ -23,18 +23,17 @@ mod visibility;
 
 use self::atlas::Atlas;
 use self::blur_groups::evaluate_blur_group_caches;
-use self::commands::{DrawBatch, prepare_debug_highlight, prepare_items};
+use self::commands::{DrawBatch, prepare_items};
 use self::content_blur::{BlurPlan, ContentBlur, Item};
 use self::damage::DamageTracker;
 use self::damage_pass::{
-    collect_dirty_damage_nodes, collect_group_rects, compute_batch_bounds,
-    execute_single_pass_with_damage,
+    Changed, collect_dirty_damage_nodes, collect_group_rects, compute_layer_bounds, draw_page,
 };
-use self::glass::Glass;
+use self::glass::{Glass, Layers};
 use self::pipelines::Pipelines;
 use self::quad_batch::{QuadBatch, QuadInstance};
 use self::retained::{
-    RetainedScene, prepare_items_retained, try_retain_and_patch_scene, upload_quads_diff,
+    RetainedScene, prepare_layers, try_retain_and_patch_scene, upload_quads_diff,
 };
 use self::scene::SceneTarget;
 use self::svg_cache::SvgRasterPool;
@@ -111,11 +110,10 @@ struct Scratch {
     items: Vec<Item>,
     /// The batches of each blurred group.
     group_batches: Vec<Vec<DrawBatch>>,
-    /// The batches drawn straight to the window.
-    batches: Vec<DrawBatch>,
-    batch_bounds: Vec<[f32; 4]>,
-    /// Those of each layer of a page with frosted glass.
-    layer_batches: Vec<Vec<DrawBatch>>,
+    layers: Layers,
+    /// The batches of each layer, and where each of them draws.
+    batches: Vec<Vec<DrawBatch>>,
+    bounds: Vec<Vec<[f32; 4]>>,
 }
 
 /// What every way of drawing a frame needs to know about it.
@@ -559,7 +557,6 @@ impl Renderer {
             &self.textures,
             &mut scratch.quads,
             &mut scratch.batches,
-            &mut scratch.batch_bounds,
             &mut self.quad_batch,
             &mut self.last_uploaded_quads,
             &self.queue,
@@ -599,14 +596,39 @@ impl Renderer {
             }
         }
 
-        let items = top_items(plan.as_ref(), &scratch.items);
-        let layers = glass::layers(frame.context, frame.cmds, plan.as_ref(), items, self.size);
-        if layers.is_empty() {
-            self.glass.release();
-            self.draw_single_pass(frame, plan, scratch, encoder);
+        let top = plan.as_ref().map_or(&scratch.items[..], |plan| &plan.top);
+        scratch.layers = Layers::of(frame.context, frame.cmds, plan.as_ref(), top, self.size);
+        prepare_layers(
+            top,
+            &scratch.layers.list,
+            frame.cmds,
+            plan.as_ref(),
+            &self.content_blur,
+            self.size,
+            &self.text_batch.retained_ranges,
+            &self.textures,
+            frame.context,
+            &mut self.quad_batch.scene_data,
+            &mut scratch.quads,
+            &mut scratch.batches,
+            (!self.no_cache).then_some(&mut self.retained),
+        );
+        self.upload_quads(&scratch.quads);
+        self.draw_blur_groups(encoder, plan.as_ref(), &scratch.group_batches);
+
+        let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
+        if self.no_cache {
+            self.retained.valid = false;
         } else {
-            self.draw_frosted_glass(frame, plan.as_ref(), &layers, scratch, encoder);
+            self.retained.finish_build(
+                frame.context,
+                scratch.layers.list.clone(),
+                plan,
+                self.size,
+                self.resource_topology_rev,
+            );
         }
+        self.draw_damaged(frame, scratch, &group_rects, encoder);
     }
 
     /// Prepares the batches of the blurred groups whose texture is out of date.
@@ -654,89 +676,21 @@ impl Renderer {
         }
     }
 
-    /// Draws a scene without frosted glass straight to the window, only where
-    /// it changed.
-    fn draw_single_pass(
+    /// Draws the page's batches where the window changed.
+    fn draw_damaged(
         &mut self,
         frame: &Frame<'_>,
-        plan: Option<BlurPlan>,
         scratch: &mut Scratch,
+        group_rects: &[(crate::Node, [f32; 4], bool)],
         encoder: &mut wgpu::CommandEncoder,
     ) {
-        scratch.batches.clear();
-        prepare_items_retained(
-            top_items(plan.as_ref(), &scratch.items),
-            None,
-            frame.cmds,
-            plan.as_ref(),
-            &self.content_blur,
+        compute_layer_bounds(
+            &scratch.batches,
+            &scratch.quads,
+            &self.text_batch.scratch_instances,
             self.size,
-            &self.text_batch.retained_ranges,
-            &self.textures,
-            frame.context,
-            &mut self.quad_batch.scene_data,
-            &mut scratch.quads,
-            &mut scratch.batches,
-            (!self.no_cache).then_some(&mut self.retained),
+            &mut scratch.bounds,
         );
-        prepare_debug_highlight(frame.context, &mut scratch.quads, &mut scratch.batches);
-        self.upload_quads(&scratch.quads);
-        self.draw_blur_groups(encoder, plan.as_ref(), &scratch.group_batches);
-
-        let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
-        if self.no_cache {
-            self.retained.valid = false;
-        } else {
-            self.retained
-                .finish_build(frame.context, plan, self.size, self.resource_topology_rev);
-        }
-        self.draw_damaged(frame, scratch, &group_rects, encoder);
-    }
-
-    /// Draws a scene with frosted glass (see [`glass`]).
-    fn draw_frosted_glass(
-        &mut self,
-        frame: &Frame<'_>,
-        plan: Option<&BlurPlan>,
-        layers: &[glass::Layer],
-        scratch: &mut Scratch,
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        self.retained.valid = false;
-        self.damage.invalidate();
-
-        let Scratch {
-            quads,
-            items,
-            group_batches,
-            layer_batches,
-            ..
-        } = scratch;
-        let items = top_items(plan, items);
-        layer_batches.resize_with(layers.len() + 1, Vec::new);
-        for (i, batches) in layer_batches.iter_mut().enumerate() {
-            let start = i.checked_sub(1).map_or(0, |i| layers[i].first);
-            let end = layers.get(i).map_or(items.len(), |next| next.first);
-            batches.clear();
-            prepare_items(
-                &items[start..end],
-                None,
-                frame.cmds,
-                plan,
-                &self.content_blur,
-                self.size,
-                &self.text_batch.retained_ranges,
-                &self.textures,
-                frame.context,
-                &mut self.quad_batch.scene_data,
-                quads,
-                batches,
-            );
-        }
-        prepare_debug_highlight(frame.context, quads, &mut layer_batches[layers.len()]);
-        self.upload_quads(quads);
-        self.draw_blur_groups(encoder, plan, group_batches);
-
         let sources = glass::Sources {
             device: &self.device,
             pipelines: &self.pipelines,
@@ -745,60 +699,32 @@ impl Renderer {
             text_instances: &self.text_batch.scratch_instances,
             atlas_generation: self.atlas.generation,
             quad_batch: &self.quad_batch,
-            quads,
+            quads: &scratch.quads,
             textures: &self.textures,
             screen: self.size,
             no_cache: self.no_cache,
         };
-        self.timings.backdrop_cached = self.glass.draw(
+        let drawn = draw_page(
             encoder,
             &sources,
-            &mut self.scene,
-            frame.view,
-            layers,
-            layer_batches,
-            self.gpu_timer.as_mut(),
-        );
-    }
-
-    /// Draws the frame's batches where the window changed.
-    fn draw_damaged(
-        &mut self,
-        frame: &Frame<'_>,
-        scratch: &mut Scratch,
-        group_rects: &[(crate::Node, [f32; 4], bool)],
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        compute_batch_bounds(
-            &scratch.batches,
-            &scratch.quads,
-            &self.text_batch.scratch_instances,
-            self.size,
-            &mut scratch.batch_bounds,
-        );
-        (self.timings.damage_pct, self.timings.damage_rects) = execute_single_pass_with_damage(
-            encoder,
-            &self.device,
-            &self.pipelines,
+            &scratch.layers.page(&scratch.batches, &scratch.bounds),
+            &Changed {
+                context: frame.context,
+                cmds: frame.cmds,
+                cmd_layers: &scratch.layers.of_commands,
+                dirty_nodes: frame.dirty_nodes,
+                group_rects,
+            },
+            &mut self.glass,
             &mut self.scene,
             &mut self.damage,
             frame.view,
-            &scratch.batches,
-            &scratch.batch_bounds,
-            self.size,
-            self.atlas.generation,
-            self.no_cache,
-            frame.context,
-            frame.cmds,
-            frame.dirty_nodes,
-            group_rects,
-            &self.text_batch.bind_group,
-            &self.quad_batch,
-            &self.textures,
-            &self.content_blur.slots,
             self.gpu_timer.as_mut(),
         );
-        self.timings.draw_batches = scratch.batches.len() as u32;
+        self.timings.damage_pct = drawn.damage_pct;
+        self.timings.damage_rects = drawn.damage_rects;
+        self.timings.backdrop_cached = drawn.backdrops_kept;
+        self.timings.draw_batches = scratch.batches.iter().map(Vec::len).sum::<usize>() as u32;
     }
 
     /// Sends the quads that changed since the last frame to the GPU.
@@ -837,11 +763,6 @@ impl Renderer {
         self.timings.quads = quads.len() as u32;
         self.timings.quad_area = area / window;
     }
-}
-
-/// The window's draw list: the blur plan's, or `items` without blurred groups.
-fn top_items<'a>(plan: Option<&'a BlurPlan>, items: &'a [Item]) -> &'a [Item] {
-    plan.map_or(items, |plan| &plan.top)
 }
 
 #[cfg(test)]

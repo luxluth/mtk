@@ -1,15 +1,13 @@
 //! Redraws only the parts of the window that changed.
 
 use super::commands::DrawBatch;
-use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur};
 use super::damage::{DamageDecision, DamageTracker};
-use super::execute::execute_draw_batches_inner;
-use super::pipelines::{ImmediateData, Pipelines};
-use super::quad_batch::{QuadBatch, QuadInstance};
+use super::glass::{Glass, Last, Page, Sources};
+use super::pipelines::ImmediateData;
+use super::quad_batch::QuadInstance;
 use super::retained::{RetainedScene, collect_descendants, subtree_looks_changed};
 use super::scene::SceneTarget;
-use super::textures::Textures;
 use winit::dpi::PhysicalSize;
 
 #[inline]
@@ -115,7 +113,21 @@ pub(super) fn immediate_screen_bounds(
     [x0, y0, x1, y1]
 }
 
-pub(super) fn compute_batch_bounds(
+/// Where each batch of each layer draws.
+pub(super) fn compute_layer_bounds(
+    layers: &[Vec<DrawBatch>],
+    quads: &[QuadInstance],
+    text_instances: &[super::text_batch::TextInstance],
+    screen: PhysicalSize<u32>,
+    out: &mut Vec<Vec<[f32; 4]>>,
+) {
+    out.resize_with(layers.len(), Vec::new);
+    for (batches, out) in layers.iter().zip(out) {
+        compute_batch_bounds(batches, quads, text_instances, screen, out);
+    }
+}
+
+fn compute_batch_bounds(
     batches: &[DrawBatch],
     quads: &[QuadInstance],
     text_instances: &[super::text_batch::TextInstance],
@@ -266,235 +278,84 @@ pub(super) fn collect_group_rects(
         .collect()
 }
 
+/// What [`draw_page`] looks at to tell what changed since the last frame.
+pub(super) struct Changed<'a> {
+    pub context: &'a crate::Context,
+    pub cmds: &'a [crate::render::RenderCommand<'a>],
+    /// The layer of each command.
+    pub cmd_layers: &'a [usize],
+    pub dirty_nodes: &'a std::collections::HashSet<crate::Node>,
+    pub group_rects: &'a [(crate::Node, [f32; 4], bool)],
+}
+
+/// What [`draw_page`] had to draw.
+pub(super) struct Drawn {
+    /// How much of the window, in percent.
+    pub damage_pct: f32,
+    pub damage_rects: u32,
+    /// Whether there is frosted glass, and none of it was blurred again.
+    pub backdrops_kept: bool,
+}
+
+/// Draws the page to `view`, only where it changed if that is little.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn execute_single_pass_with_damage<'a>(
+pub(super) fn draw_page(
     encoder: &mut wgpu::CommandEncoder,
-    device: &wgpu::Device,
-    pipelines: &'a Pipelines,
-    scene: &'a mut SceneTarget,
+    from: &Sources<'_>,
+    page: &Page<'_>,
+    changed: &Changed<'_>,
+    glass: &mut Glass,
+    scene: &mut SceneTarget,
     damage: &mut DamageTracker,
-    surface_view: &wgpu::TextureView,
-    batches: &[DrawBatch],
-    batch_bounds: &[[f32; 4]],
-    screen: PhysicalSize<u32>,
-    atlas_gen: u64,
-    no_cache: bool,
-    context: &crate::Context,
-    cmds: &[crate::render::RenderCommand<'_>],
-    dirty_nodes: &std::collections::HashSet<crate::Node>,
-    group_rects: &[(crate::Node, [f32; 4], bool)],
-    text_bind_group: &'a wgpu::BindGroup,
-    quad_batch: &'a QuadBatch,
-    textures: &'a Textures,
-    blur_slots: &'a [content_blur::Slot],
-    mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
-) -> (f32, u32) {
+    view: &wgpu::TextureView,
+    timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
+) -> Drawn {
+    let has_glass = !page.layers.is_empty();
+    if !has_glass {
+        glass.release();
+    }
+    let screen = from.screen;
+    let mut tiles = Vec::new();
     let decision = damage.compute_damage(
-        context,
-        cmds,
-        dirty_nodes,
-        group_rects,
+        changed.context,
+        changed.cmds,
+        if has_glass { changed.cmd_layers } else { &[] },
+        changed.dirty_nodes,
+        changed.group_rects,
         screen.width,
         screen.height,
-        context.scale_factor.max(0.1),
-        atlas_gen,
-        no_cache,
+        changed.context.scale_factor.max(0.1),
+        from.atlas_generation,
+        from.no_cache,
+        |changes| tiles = glass.spread(page, changes),
     );
 
-    let w = screen.width.max(1);
-    let h = screen.height.max(1);
-
-    match decision {
+    let (damage_pct, damage_rects, kept) = match decision {
         DamageDecision::FullDirect => {
-            let mut surface_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Surface Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: surface_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timer.as_deref_mut().map(|t| t.pass("surface pass")),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            execute_draw_batches_inner(
-                &mut surface_pass,
-                batches,
-                None,
-                screen,
-                None,
-                pipelines,
-                pipelines.no_backdrop(),
-                text_bind_group,
-                quad_batch,
-                textures,
-                blur_slots,
-                timer,
-            );
-            (100.0, 1)
+            let last = Last::Window;
+            let kept = glass.draw_full(encoder, from, scene, view, page, last, timer);
+            (100.0, 1, kept)
         }
         DamageDecision::WarmScene => {
-            scene.resize(
-                device,
-                &pipelines.texture_bind_group_layout,
-                &pipelines.texture_sampler,
-                w,
-                h,
-            );
-            {
-                let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Scene Warm Pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &scene.view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: timer.as_deref_mut().map(|t| t.pass("scene warm")),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                execute_draw_batches_inner(
-                    &mut scene_pass,
-                    batches,
-                    None,
-                    screen,
-                    None,
-                    pipelines,
-                    pipelines.no_backdrop(),
-                    text_bind_group,
-                    quad_batch,
-                    textures,
-                    blur_slots,
-                    timer.as_deref_mut(),
-                );
-            }
-            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Surface Blit Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: surface_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timer.map(|t| t.pass("surface blit")),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            blit_pass.set_scissor_rect(0, 0, w, h);
-            blit_pass.set_pipeline(&pipelines.blit);
-            blit_pass.set_bind_group(0, &scene.blit_bind_group, &[]);
-            blit_pass.draw(0..3, 0..1);
-            (100.0, 1)
+            let last = Last::Scene;
+            let kept = glass.draw_full(encoder, from, scene, view, page, last, timer);
+            (100.0, 1, kept)
         }
         DamageDecision::Partial(rects) => {
-            scene.resize(
-                device,
-                &pipelines.texture_bind_group_layout,
-                &pipelines.texture_sampler,
-                w,
-                h,
-            );
-            let total_area: u64 = rects.iter().map(|r| r.area()).sum();
-            let pct = (total_area as f32 / (w as f32 * h as f32)) * 100.0;
-            let num_rects = rects.len() as u32;
-
-            {
-                let mut scene_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Scene Damage Pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &scene.view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                        depth_slice: None,
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: timer.as_deref_mut().map(|t| t.pass("scene damage")),
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                for dr in &rects {
-                    scene_pass.set_scissor_rect(dr.x, dr.y, dr.w, dr.h);
-                    scene_pass.set_pipeline(&pipelines.clear_rect);
-                    scene_pass.draw(0..3, 0..1);
-
-                    execute_draw_batches_inner(
-                        &mut scene_pass,
-                        batches,
-                        Some(batch_bounds),
-                        screen,
-                        Some((dr.x, dr.y, dr.w, dr.h)),
-                        pipelines,
-                        pipelines.no_backdrop(),
-                        text_bind_group,
-                        quad_batch,
-                        textures,
-                        blur_slots,
-                        timer.as_deref_mut(),
-                    );
-                }
-            }
-
-            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Surface Blit Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: surface_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timer.map(|t| t.pass("surface blit")),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            blit_pass.set_scissor_rect(0, 0, w, h);
-            blit_pass.set_pipeline(&pipelines.blit);
-            blit_pass.set_bind_group(0, &scene.blit_bind_group, &[]);
-            blit_pass.draw(0..3, 0..1);
-            (pct, num_rects)
+            glass.draw_changes(encoder, from, scene, view, page, &rects, &tiles, timer);
+            let area: u64 = rects.iter().map(|r| r.area()).sum();
+            let window = screen.width.max(1) as f32 * screen.height.max(1) as f32;
+            let kept = tiles.iter().all(Option::is_none);
+            (area as f32 / window * 100.0, rects.len() as u32, kept)
         }
         DamageDecision::Unchanged => {
-            let mut blit_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Surface Blit Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: surface_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timer.map(|t| t.pass("surface blit")),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            blit_pass.set_scissor_rect(0, 0, w, h);
-            blit_pass.set_pipeline(&pipelines.blit);
-            blit_pass.set_bind_group(0, &scene.blit_bind_group, &[]);
-            blit_pass.draw(0..3, 0..1);
-            (0.0, 0)
+            from.blit(encoder, scene, view, timer);
+            (0.0, 0, true)
         }
+    };
+    Drawn {
+        damage_pct,
+        damage_rects,
+        backdrops_kept: has_glass && kept,
     }
 }

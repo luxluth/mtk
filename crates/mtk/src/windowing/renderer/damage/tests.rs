@@ -46,13 +46,37 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
 
     // 1. Initial frame -> WarmScene
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
 
     // 2. Stable focused_node -> Unchanged (must not damage focused node)
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::Unchanged
     ));
 
@@ -60,11 +84,35 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
     let mut big_dirty = HashSet::new();
     big_dirty.insert(big);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &big_dirty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &big_dirty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::FullDirect
     ));
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &big_dirty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &big_dirty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::FullDirect
     ));
 
@@ -72,11 +120,35 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
     let mut small_dirty = HashSet::new();
     small_dirty.insert(focused);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &small_dirty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &small_dirty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &small_dirty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &small_dirty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::Partial(_)
     ));
 }
@@ -111,14 +183,38 @@ fn test_transparent_container_dirty_effects_does_not_damage() {
     let mut tracker = DamageTracker::default();
     let empty = HashSet::new();
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
 
     let mut dirty = HashSet::new();
     dirty.insert(wrapper);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &dirty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &dirty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::Unchanged
     ));
 }
@@ -169,7 +265,19 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
     let mut tracker = DamageTracker::default();
     let empty = HashSet::new();
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
 
@@ -184,7 +292,19 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
     root.append(&mut ctx, c);
     let cmds = rebuild!(ctx);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::Partial(_)
     ));
 
@@ -192,7 +312,19 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
     b.remove(&mut ctx);
     let cmds = rebuild!(ctx);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::Partial(_)
     ));
 
@@ -200,7 +332,19 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
     c.put_before(&mut ctx, a);
     let cmds = rebuild!(ctx);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
 }
@@ -249,13 +393,37 @@ fn test_scrollbar_scroll_damages_only_scrollbar_strip() {
     let mut tracker = DamageTracker::default();
     let empty = HashSet::new();
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
 
     root.update_constraints(&mut ctx, |c| c.scroll.y = 120.0);
     let cmds = rebuild!();
-    let decision = tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false);
+    let decision = tracker.compute_damage(
+        &ctx,
+        &cmds,
+        &[],
+        &empty,
+        &[],
+        200,
+        200,
+        1.0,
+        1,
+        false,
+        |_| (),
+    );
     match decision {
         DamageDecision::Partial(rects) => {
             assert_eq!(rects.len(), 1);
@@ -320,7 +488,19 @@ fn test_zero_opacity_subtree_and_scrollbar_culled_from_damage() {
     let mut tracker = DamageTracker::default();
     let empty = HashSet::new();
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &empty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &empty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::WarmScene
     ));
 
@@ -329,7 +509,19 @@ fn test_zero_opacity_subtree_and_scrollbar_culled_from_damage() {
     let mut dirty = HashSet::new();
     dirty.insert(child);
     assert!(matches!(
-        tracker.compute_damage(&ctx, &cmds, &dirty, &[], 200, 200, 1.0, 1, false),
+        tracker.compute_damage(
+            &ctx,
+            &cmds,
+            &[],
+            &dirty,
+            &[],
+            200,
+            200,
+            1.0,
+            1,
+            false,
+            |_| ()
+        ),
         DamageDecision::Unchanged
     ));
 }

@@ -1,9 +1,10 @@
 //! The scene kept from one frame to the next, patched in place when little changed.
 
 use super::clip;
-use super::commands::{DrawBatch, prepare_commands};
+use super::commands::{DrawBatch, prepare_commands, prepare_debug_highlight};
 use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
+use super::glass::{self, Layer};
 use super::quad_batch::{QuadBatch, QuadInstance};
 use super::scene_data::SceneData;
 use super::text_batch::RenderTextData;
@@ -24,13 +25,16 @@ pub(super) struct RetainedScene {
     pub(super) highlight_node: Option<crate::Node>,
     pub(super) morph_suppressed_count: usize,
     pub(super) opacity_groups: std::collections::HashSet<crate::Node>,
-    pub(super) has_backdrop_blur: bool,
+    /// See [`super::glass`].
+    pub(super) layers: Vec<Layer>,
+    /// The layer being prepared.
+    layer: usize,
     pub(super) resource_topology_rev: u64,
     pub(super) blur_plan: Option<BlurPlan>,
     /// `node -> (cmd_index, quad_start, quad_count, batch_idx)` for `DrawQuad` in `top`.
     quad_slots: HashMap<crate::Node, (usize, usize, usize, usize)>,
-    /// `node -> (cmd_index, batch_idx)` for textured `DrawQuad` in `top`.
-    tex_slots: HashMap<crate::Node, (usize, usize)>,
+    /// `node -> (cmd_index, layer, batch_idx)` for textured `DrawQuad` in `top`.
+    tex_slots: HashMap<crate::Node, (usize, usize, usize)>,
     /// Cached effective opacity per node, to detect ancestor opacity changes.
     node_opacity: HashMap<crate::Node, f32>,
     /// Cached `BackgroundClip::Text` flag per node.
@@ -49,6 +53,60 @@ pub(super) struct RetainPatchResult {
     pub(super) blur_cached: u32,
 }
 
+/// Prepares the draw list `top` into the batches of each of its layers.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_layers(
+    top: &[Item],
+    layers: &[Layer],
+    cmds: &[crate::render::RenderCommand<'_>],
+    plan: Option<&BlurPlan>,
+    content_blur: &ContentBlur,
+    screen: PhysicalSize<u32>,
+    text_ranges: &HashMap<usize, RenderTextData>,
+    textures: &Textures,
+    context: &crate::Context,
+    scene_data: &mut SceneData,
+    quads: &mut Vec<QuadInstance>,
+    batches: &mut Vec<Vec<DrawBatch>>,
+    mut retained: Option<&mut RetainedScene>,
+) {
+    if let Some(ret) = retained.as_deref_mut() {
+        ret.quad_slots.clear();
+        ret.tex_slots.clear();
+        ret.node_opacity.clear();
+        ret.node_clip_text.clear();
+        ret.clip_radii.clear();
+        ret.blur_roots.clear();
+        ret.blurred_members.clear();
+        ret.scrollbar_nodes.clear();
+    }
+    batches.resize_with(layers.len() + 1, Vec::new);
+    for (i, batches) in batches.iter_mut().enumerate() {
+        let start = i.checked_sub(1).map_or(0, |i| layers[i].first);
+        let end = layers.get(i).map_or(top.len(), |next| next.first);
+        if let Some(ret) = retained.as_deref_mut() {
+            ret.layer = i;
+        }
+        batches.clear();
+        prepare_items_retained(
+            &top[start..end],
+            None,
+            cmds,
+            plan,
+            content_blur,
+            screen,
+            text_ranges,
+            textures,
+            context,
+            scene_data,
+            quads,
+            batches,
+            retained.as_deref_mut(),
+        );
+    }
+    prepare_debug_highlight(context, quads, &mut batches[layers.len()]);
+}
+
 pub(super) fn prepare_items_retained(
     items: &[Item],
     unclip: Option<crate::Node>,
@@ -64,17 +122,6 @@ pub(super) fn prepare_items_retained(
     draw_batches: &mut Vec<DrawBatch>,
     mut retained: Option<&mut RetainedScene>,
 ) {
-    if let Some(ret) = retained.as_deref_mut() {
-        ret.quad_slots.clear();
-        ret.tex_slots.clear();
-        ret.node_opacity.clear();
-        ret.node_clip_text.clear();
-        ret.clip_radii.clear();
-        ret.blur_roots.clear();
-        ret.blurred_members.clear();
-        ret.scrollbar_nodes.clear();
-    }
-
     let mut k = 0;
     while k < items.len() {
         let start = k;
@@ -125,7 +172,7 @@ pub(super) fn prepare_items_retained(
                                     | DrawBatch::SvgTexture { .. }
                             )
                         {
-                            ret.tex_slots.insert(node, (i, b_start));
+                            ret.tex_slots.insert(node, (i, ret.layer, b_start));
                         } else {
                             // Empty DrawQuad (e.g. transparent container): still track it.
                             ret.quad_slots.insert(node, (i, q_start, 0, b_start));
@@ -194,6 +241,7 @@ impl RetainedScene {
     pub(super) fn finish_build(
         &mut self,
         context: &crate::Context,
+        layers: Vec<Layer>,
         plan: Option<BlurPlan>,
         screen: PhysicalSize<u32>,
         resource_topology_rev: u64,
@@ -207,7 +255,7 @@ impl RetainedScene {
         self.highlight_node = context.highlight_node;
         self.morph_suppressed_count = context.morph_suppressed_nodes.len();
         self.opacity_groups.clone_from(&context.opacity_groups);
-        self.has_backdrop_blur = false;
+        self.layers = layers;
         self.resource_topology_rev = resource_topology_rev;
         if let Some(ref p) = plan {
             for g in &p.groups {
@@ -330,8 +378,7 @@ pub(super) fn try_retain_and_patch_scene(
     no_cache: bool,
     textures: &Textures,
     quad_instances: &mut [QuadInstance],
-    batches: &mut [DrawBatch],
-    _batch_bounds: &mut [[f32; 4]],
+    batches: &mut [Vec<DrawBatch>],
     quad_batch: &mut QuadBatch,
     last_uploaded_quads: &mut [QuadInstance],
     queue: &wgpu::Queue,
@@ -347,7 +394,6 @@ pub(super) fn try_retain_and_patch_scene(
         || retained.highlight_node != context.highlight_node
         || retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
         || retained.opacity_groups != context.opacity_groups
-        || retained.has_backdrop_blur
         || retained.resource_topology_rev != resource_topology_rev
         || text_out.decorations_changed
         || text_out.full_rebuild
@@ -356,16 +402,31 @@ pub(super) fn try_retain_and_patch_scene(
         return None;
     }
 
-    // If any node in dirty_effects has blur or backdrop_blur, fall back to full rebuild.
+    // If any node in dirty_effects has a blur, fall back to full rebuild.
     for &n in &context.dirty_effects {
         let eff = context.effects.get(&n);
         let has_blur = eff.is_some_and(|e| e.blur > 0.0);
         // The clip of a text is in its batch, which is not patched.
-        if has_blur
-            || eff.is_some_and(|e| e.is_glass())
-            || retained.blur_roots.contains(&n)
-            || clip_looks_changed(retained, context, n)
+        if has_blur || retained.blur_roots.contains(&n) || clip_looks_changed(retained, context, n)
         {
+            return None;
+        }
+    }
+
+    // Glass that moved, or blurs otherwise, or now covers something: the
+    // layers are not the same.
+    let is_glass = |n| context.effects.get(n).is_some_and(|e| e.is_glass());
+    if !retained.layers.is_empty() || context.dirty_effects.iter().any(is_glass) {
+        let all: Vec<Item>;
+        let plan = retained.blur_plan.as_ref();
+        let top = match plan {
+            Some(plan) => &plan.top,
+            None => {
+                all = (0..cmds.len()).map(Item::Cmd).collect();
+                &all
+            }
+        };
+        if glass::layers(context, cmds, plan, top, screen) != retained.layers {
             return None;
         }
     }
@@ -433,7 +494,7 @@ pub(super) fn try_retain_and_patch_scene(
                     .get(&node)
                     .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text),
             );
-        } else if let Some(&(cmd_idx, b_idx)) = retained.tex_slots.get(&node) {
+        } else if let Some(&(cmd_idx, layer, b_idx)) = retained.tex_slots.get(&node) {
             let cmd = cmds.get(cmd_idx)?;
             patch_quads.clear();
             patch_batches.clear();
@@ -451,7 +512,7 @@ pub(super) fn try_retain_and_patch_scene(
             if patch_batches.len() != 1 || !patch_quads.is_empty() {
                 return None;
             }
-            batches[b_idx] = patch_batches.pop().unwrap();
+            batches[layer][b_idx] = patch_batches.pop().unwrap();
             retained
                 .node_opacity
                 .insert(node, compute_effective_opacity(context, node));

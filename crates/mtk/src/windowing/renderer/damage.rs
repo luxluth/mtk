@@ -31,7 +31,16 @@ impl DamageRect {
     }
 }
 
-/// How the single-pass renderer updates the surface this frame.
+/// Something that looks different than in the last frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Change {
+    /// Where, in physical pixels (x0, y0, x1, y1).
+    pub rect: [f32; 4],
+    /// The lowest layer (see [`super::glass`]) it is in.
+    pub layer: usize,
+}
+
+/// How the renderer updates the surface this frame.
 #[derive(Debug)]
 pub(crate) enum DamageDecision {
     /// Render directly into the swapchain surface (`LoadOp::Clear`).
@@ -59,6 +68,8 @@ pub(crate) struct DamageTracker {
     prev_order: Vec<(Node, u8)>,
     prev_cmd_set: HashSet<(Node, u8)>,
     prev_group_rects: HashMap<Node, [f32; 4]>,
+    /// The layer of each node, on a page with frosted glass.
+    prev_layers: HashMap<Node, usize>,
     pub scene_valid: bool,
     width: u32,
     height: u32,
@@ -70,15 +81,13 @@ pub(crate) struct DamageTracker {
 }
 
 impl DamageTracker {
-    pub fn invalidate(&mut self) {
-        self.scene_valid = false;
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn compute_damage(
         &mut self,
         context: &crate::Context,
         cmds: &[RenderCommand<'_>],
+        // The layer of each command; empty when there is one layer.
+        cmd_layers: &[usize],
         dirty_nodes: &HashSet<Node>,
         group_rects: &[(Node, [f32; 4], bool /* dirty */)],
         width: u32,
@@ -86,6 +95,8 @@ impl DamageTracker {
         scale_factor: f32,
         atlas_gen: u64,
         no_cache: bool,
+        // Adds what the changes make change.
+        spread: impl FnOnce(&mut Vec<Change>),
     ) -> DamageDecision {
         let mut curr_ink: HashMap<Node, [f32; 4]> = HashMap::with_capacity(cmds.len());
         let mut curr_scrollbars: HashMap<(Node, u8), ScrollbarSnapshot> = HashMap::new();
@@ -145,6 +156,12 @@ impl DamageTracker {
             curr_group_rects.insert(root, rect);
         }
 
+        let mut curr_layers: HashMap<Node, usize> = HashMap::new();
+        for (cmd, &layer) in cmds.iter().zip(cmd_layers) {
+            let lowest = curr_layers.entry(cmd.node()).or_insert(layer);
+            *lowest = layer.min(*lowest);
+        }
+
         let hard_reset = no_cache
             || self.width != width
             || self.height != height
@@ -168,14 +185,21 @@ impl DamageTracker {
                 .filter(|k| self.prev_cmd_set.contains(k));
             !prev_common.eq(curr_common)
         };
-        let mut raw_rects: Vec<[f32; 4]> = Vec::new();
+        let mut changes: Vec<Change> = Vec::new();
+        // Where a node is or was: what it leaves shows as well.
+        let layer_of = |node: Node| {
+            let (now, before) = (curr_layers.get(&node), self.prev_layers.get(&node));
+            now.into_iter().chain(before).min().copied().unwrap_or(0)
+        };
+
+        let mut change = |rect: [f32; 4], node: Node| {
+            changes.push(Change {
+                rect,
+                layer: layer_of(node),
+            })
+        };
 
         if !hard_reset && !reordered {
-            // Not tied to the node's ink: a node that draws nothing has none.
-            if self.prev_highlight != highlight {
-                raw_rects.extend(self.prev_highlight);
-                raw_rects.extend(highlight);
-            }
             for (&node, &curr) in &curr_ink {
                 match self.prev_ink.get(&node) {
                     Some(&prev) => {
@@ -187,16 +211,16 @@ impl DamageTracker {
                             && (self.prev_focused == Some(node)
                                 || context.focused_node() == Some(node));
                         if moved || dirty_nodes.contains(&node) || focus_touched {
-                            raw_rects.push(prev);
-                            raw_rects.push(curr);
+                            change(prev, node);
+                            change(curr, node);
                         }
                     }
-                    None => raw_rects.push(curr),
+                    None => change(curr, node),
                 }
             }
             for (&node, &prev) in &self.prev_ink {
                 if !curr_ink.contains_key(&node) {
-                    raw_rects.push(prev);
+                    change(prev, node);
                 }
             }
             let sb_v = RenderCommandKind::ScrollbarV as u8;
@@ -207,7 +231,7 @@ impl DamageTracker {
                     && !self.prev_cmd_set.contains(&key)
                     && let Some(&rect) = curr_ink.get(&node)
                 {
-                    raw_rects.push(rect);
+                    change(rect, node);
                 }
             }
             for &key @ (node, kind) in &self.prev_cmd_set {
@@ -216,7 +240,7 @@ impl DamageTracker {
                     && !curr_cmd_set.contains(&key)
                     && let Some(&rect) = self.prev_ink.get(&node)
                 {
-                    raw_rects.push(rect);
+                    change(rect, node);
                 }
             }
             for (&key @ (node, _), &curr) in &curr_scrollbars {
@@ -229,23 +253,23 @@ impl DamageTracker {
                         let scroll_changed = (prev.scroll - curr.scroll).abs() > 1e-4
                             || (prev.content_len - curr.content_len).abs() > 0.01;
                         if moved || scroll_changed || dirty_nodes.contains(&node) {
-                            raw_rects.push(prev.rect);
-                            raw_rects.push(curr.rect);
+                            change(prev.rect, node);
+                            change(curr.rect, node);
                         }
                     }
-                    None => raw_rects.push(curr.rect),
+                    None => change(curr.rect, node),
                 }
             }
-            for (&key, &prev) in &self.prev_scrollbars {
+            for (&key @ (node, _), &prev) in &self.prev_scrollbars {
                 if !curr_scrollbars.contains_key(&key) {
-                    raw_rects.push(prev.rect);
+                    change(prev.rect, node);
                 }
             }
             for &(root, curr, dirty) in group_rects {
                 if dirty {
-                    raw_rects.push(curr);
+                    change(curr, root);
                     if let Some(&prev) = self.prev_group_rects.get(&root) {
-                        raw_rects.push(prev);
+                        change(prev, root);
                     }
                 } else if let Some(&prev) = self.prev_group_rects.get(&root) {
                     if (prev[0] - curr[0]).abs() > 0.01
@@ -253,18 +277,28 @@ impl DamageTracker {
                         || (prev[2] - curr[2]).abs() > 0.01
                         || (prev[3] - curr[3]).abs() > 0.01
                     {
-                        raw_rects.push(prev);
-                        raw_rects.push(curr);
+                        change(prev, root);
+                        change(curr, root);
                     }
                 } else {
-                    raw_rects.push(curr);
+                    change(curr, root);
                 }
             }
             for (&root, &prev) in &self.prev_group_rects {
                 if !curr_group_rects.contains_key(&root) {
-                    raw_rects.push(prev);
+                    change(prev, root);
                 }
             }
+            // Not tied to the node's ink: a node that draws nothing has none.
+            if self.prev_highlight != highlight {
+                let shown = self.prev_highlight.into_iter().chain(highlight);
+                // Over everything else.
+                changes.extend(shown.map(|rect| Change {
+                    rect,
+                    layer: usize::MAX,
+                }));
+            }
+            spread(&mut changes);
         }
 
         self.prev_ink = curr_ink;
@@ -272,6 +306,7 @@ impl DamageTracker {
         self.prev_order = curr_order;
         self.prev_cmd_set = curr_cmd_set;
         self.prev_group_rects = curr_group_rects;
+        self.prev_layers = curr_layers;
         self.width = width;
         self.height = height;
         self.scale_factor = scale_factor;
@@ -290,7 +325,7 @@ impl DamageTracker {
             return DamageDecision::WarmScene;
         }
 
-        let coalesced = coalesce_rects(&raw_rects, width, height);
+        let coalesced = coalesce_rects(&changes, width, height);
         let screen_area = (width.max(1) as u64) * (height.max(1) as u64);
         let damaged_area: u64 = coalesced.iter().map(|r| r.area()).sum();
         if damaged_area * 2 > screen_area {
@@ -311,9 +346,9 @@ impl DamageTracker {
     }
 }
 
-fn coalesce_rects(raw: &[[f32; 4]], width: u32, height: u32) -> Vec<DamageRect> {
-    let mut rects: Vec<DamageRect> = Vec::with_capacity(raw.len());
-    for r in raw {
+fn coalesce_rects(changes: &[Change], width: u32, height: u32) -> Vec<DamageRect> {
+    let mut rects: Vec<DamageRect> = Vec::with_capacity(changes.len());
+    for Change { rect: r, .. } in changes {
         let x0 = (r[0] - 2.0).floor().clamp(0.0, width as f32) as u32;
         let y0 = (r[1] - 2.0).floor().clamp(0.0, height as f32) as u32;
         let x1 = (r[2] + 2.0).ceil().clamp(0.0, width as f32) as u32;

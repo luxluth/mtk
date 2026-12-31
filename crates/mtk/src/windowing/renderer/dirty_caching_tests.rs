@@ -453,8 +453,11 @@ struct OffscreenReferencePipe {
     damage: DamageTracker,
     scratch_quads: Vec<QuadInstance>,
     last_uploaded_quads: Vec<QuadInstance>,
-    scratch_batches: Vec<DrawBatch>,
-    scratch_batch_bounds: Vec<[f32; 4]>,
+    scratch_layers: Layers,
+    scratch_batches: Vec<Vec<DrawBatch>>,
+    scratch_batch_bounds: Vec<Vec<[f32; 4]>>,
+    /// Whether the last frame kept its boxes from the one before.
+    last_patched: bool,
     next_rev: u64,
     resource_topology_rev: u64,
     last_damage_pct: f32,
@@ -537,6 +540,8 @@ impl OffscreenReferencePipe {
             damage: DamageTracker::default(),
             scratch_quads: Vec::new(),
             last_uploaded_quads: Vec::new(),
+            scratch_layers: Layers::default(),
+            last_patched: false,
             scratch_batches: Vec::new(),
             scratch_batch_bounds: Vec::new(),
             next_rev: 1,
@@ -644,7 +649,8 @@ impl OffscreenReferencePipe {
         let cmds: Vec<_> = ctx.render_list().collect();
         let mut blur_redrawn = 0;
         let mut blur_cached = 0;
-        let mut backdrop_cached = false;
+        let group_rects;
+        let mut layers = std::mem::take(&mut self.scratch_layers);
 
         let mut quads = std::mem::take(&mut self.scratch_quads);
         let mut batches = std::mem::take(&mut self.scratch_batches);
@@ -652,6 +658,7 @@ impl OffscreenReferencePipe {
 
         let mut dirty_nodes = dirty_res;
         collect_dirty_damage_nodes(ctx, &self.retained, &text_out, &cmds, &mut dirty_nodes);
+        self.last_patched = false;
         if let Some(patch_res) = try_retain_and_patch_scene(
             &mut self.retained,
             ctx,
@@ -664,45 +671,14 @@ impl OffscreenReferencePipe {
             &self.textures,
             &mut quads,
             &mut batches,
-            &mut batch_bounds,
             &mut self.quad_batch,
             &mut self.last_uploaded_quads,
             &self.queue,
         ) {
+            self.last_patched = true;
             self.last_quad_uploaded_bytes = 0;
             blur_cached = patch_res.blur_cached;
-            compute_batch_bounds(
-                &batches,
-                &quads,
-                &self.text_batch.scratch_instances,
-                PhysicalSize::new(w, h),
-                &mut batch_bounds,
-            );
-            let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
-            let (dmg_pct, _) = execute_single_pass_with_damage(
-                &mut encoder,
-                &self.device,
-                &self.pipelines,
-                &mut self.scene,
-                &mut self.damage,
-                &view,
-                &batches,
-                &batch_bounds,
-                PhysicalSize::new(w, h),
-                self.atlas.generation,
-                self.no_cache,
-                ctx,
-                &cmds,
-                &dirty_nodes,
-                &group_rects,
-                &self.text_batch.bind_group,
-                &self.quad_batch,
-                &self.textures,
-                &self.content_blur.slots,
-                None,
-            );
-            self.last_damage_pct = dmg_pct;
-            self.last_batches = batches.len();
+            group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
         } else {
             let plan = content_blur::plan(ctx, &cmds, w, h);
             let all_items: Vec<Item>;
@@ -713,8 +689,7 @@ impl OffscreenReferencePipe {
                     &all_items
                 }
             };
-            let layers =
-                super::glass::layers(ctx, &cmds, plan.as_ref(), top, PhysicalSize::new(w, h));
+            layers = Layers::of(ctx, &cmds, plan.as_ref(), top, PhysicalSize::new(w, h));
 
             quads.clear();
             if self.quad_batch.scene_data.begin_build() {
@@ -762,165 +737,100 @@ impl OffscreenReferencePipe {
                 }
             }
 
-            if !layers.is_empty() {
-                self.retained.valid = false;
-                self.damage.invalidate();
-                let mut layer_batches = Vec::new();
-                for i in 0..=layers.len() {
-                    let start = i.checked_sub(1).map_or(0, |i| layers[i].first);
-                    let end = layers.get(i).map_or(top.len(), |next| next.first);
-                    let mut b = Vec::new();
-                    prepare_items(
-                        &top[start..end],
-                        None,
-                        &cmds,
-                        plan.as_ref(),
-                        &self.content_blur,
-                        PhysicalSize::new(w, h),
-                        &self.text_batch.retained_ranges,
-                        &self.textures,
-                        ctx,
-                        &mut self.quad_batch.scene_data,
-                        &mut quads,
-                        &mut b,
-                    );
-                    layer_batches.push(b);
-                }
-                self.last_quad_uploaded_bytes = upload_quads_diff(
-                    &mut self.quad_batch,
-                    &self.device,
-                    &self.queue,
-                    &quads,
-                    &mut self.last_uploaded_quads,
-                    self.no_cache,
-                );
-                if let Some(plan) = &plan {
-                    (blur_redrawn, blur_cached) = encode_blur_groups(
-                        &mut encoder,
-                        plan,
-                        &group_batches,
-                        PhysicalSize::new(w, h),
-                        &self.pipelines,
-                        &self.text_batch.bind_group,
-                        &self.quad_batch,
-                        &self.textures,
-                        &mut self.content_blur,
-                        None,
-                    );
-                }
-
-                let sources = super::glass::Sources {
-                    device: &self.device,
-                    pipelines: &self.pipelines,
-                    content_blur: &self.content_blur,
-                    text_bind_group: &self.text_batch.bind_group,
-                    text_instances: &self.text_batch.scratch_instances,
-                    atlas_generation: self.atlas.generation,
-                    quad_batch: &self.quad_batch,
-                    quads: &quads,
-                    textures: &self.textures,
-                    screen: PhysicalSize::new(w, h),
-                    no_cache: self.no_cache,
-                };
-                backdrop_cached = self.glass.draw(
+            prepare_layers(
+                top,
+                &layers.list,
+                &cmds,
+                plan.as_ref(),
+                &self.content_blur,
+                PhysicalSize::new(w, h),
+                &self.text_batch.retained_ranges,
+                &self.textures,
+                ctx,
+                &mut self.quad_batch.scene_data,
+                &mut quads,
+                &mut batches,
+                (!self.no_cache).then_some(&mut self.retained),
+            );
+            self.last_quad_uploaded_bytes = upload_quads_diff(
+                &mut self.quad_batch,
+                &self.device,
+                &self.queue,
+                &quads,
+                &mut self.last_uploaded_quads,
+                self.no_cache,
+            );
+            if let Some(plan) = &plan {
+                (blur_redrawn, blur_cached) = encode_blur_groups(
                     &mut encoder,
-                    &sources,
-                    &mut self.scene,
-                    &view,
-                    &layers,
-                    &layer_batches,
-                    None,
-                );
-                self.last_layers = layers.len();
-                self.last_damage_pct = 100.0;
-                self.last_batches = layer_batches.iter().map(Vec::len).sum();
-            } else {
-                self.last_layers = 0;
-                self.glass.release();
-                batches.clear();
-                prepare_items_retained(
-                    top,
-                    None,
-                    &cmds,
-                    plan.as_ref(),
-                    &self.content_blur,
+                    plan,
+                    &group_batches,
                     PhysicalSize::new(w, h),
-                    &self.text_batch.retained_ranges,
-                    &self.textures,
-                    ctx,
-                    &mut self.quad_batch.scene_data,
-                    &mut quads,
-                    &mut batches,
-                    (!self.no_cache).then_some(&mut self.retained),
-                );
-                prepare_debug_highlight(ctx, &mut quads, &mut batches);
-                self.last_quad_uploaded_bytes = upload_quads_diff(
-                    &mut self.quad_batch,
-                    &self.device,
-                    &self.queue,
-                    &quads,
-                    &mut self.last_uploaded_quads,
-                    self.no_cache,
-                );
-                if let Some(plan) = &plan {
-                    (blur_redrawn, blur_cached) = encode_blur_groups(
-                        &mut encoder,
-                        plan,
-                        &group_batches,
-                        PhysicalSize::new(w, h),
-                        &self.pipelines,
-                        &self.text_batch.bind_group,
-                        &self.quad_batch,
-                        &self.textures,
-                        &mut self.content_blur,
-                        None,
-                    );
-                }
-                let group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
-                if !self.no_cache {
-                    self.retained.finish_build(
-                        ctx,
-                        plan,
-                        PhysicalSize::new(w, h),
-                        self.resource_topology_rev,
-                    );
-                } else {
-                    self.retained.valid = false;
-                }
-                compute_batch_bounds(
-                    &batches,
-                    &quads,
-                    &self.text_batch.scratch_instances,
-                    PhysicalSize::new(w, h),
-                    &mut batch_bounds,
-                );
-                let (dmg_pct, _) = execute_single_pass_with_damage(
-                    &mut encoder,
-                    &self.device,
                     &self.pipelines,
-                    &mut self.scene,
-                    &mut self.damage,
-                    &view,
-                    &batches,
-                    &batch_bounds,
-                    PhysicalSize::new(w, h),
-                    self.atlas.generation,
-                    self.no_cache,
-                    ctx,
-                    &cmds,
-                    &dirty_nodes,
-                    &group_rects,
                     &self.text_batch.bind_group,
                     &self.quad_batch,
                     &self.textures,
-                    &self.content_blur.slots,
+                    &mut self.content_blur,
                     None,
                 );
-                self.last_damage_pct = dmg_pct;
-                self.last_batches = batches.len();
+            }
+            group_rects = collect_group_rects(plan.as_ref(), Some(&self.content_blur));
+            if !self.no_cache {
+                self.retained.finish_build(
+                    ctx,
+                    layers.list.clone(),
+                    plan,
+                    PhysicalSize::new(w, h),
+                    self.resource_topology_rev,
+                );
+            } else {
+                self.retained.valid = false;
             }
         }
+        compute_layer_bounds(
+            &batches,
+            &quads,
+            &self.text_batch.scratch_instances,
+            PhysicalSize::new(w, h),
+            &mut batch_bounds,
+        );
+        let sources = super::glass::Sources {
+            device: &self.device,
+            pipelines: &self.pipelines,
+            content_blur: &self.content_blur,
+            text_bind_group: &self.text_batch.bind_group,
+            text_instances: &self.text_batch.scratch_instances,
+            atlas_generation: self.atlas.generation,
+            quad_batch: &self.quad_batch,
+            quads: &quads,
+            textures: &self.textures,
+            screen: PhysicalSize::new(w, h),
+            no_cache: self.no_cache,
+        };
+        let drawn = draw_page(
+            &mut encoder,
+            &sources,
+            &layers.page(&batches, &batch_bounds),
+            &Changed {
+                context: ctx,
+                cmds: &cmds,
+                cmd_layers: &layers.of_commands,
+                dirty_nodes: &dirty_nodes,
+                group_rects: &group_rects,
+            },
+            &mut self.glass,
+            &mut self.scene,
+            &mut self.damage,
+            &view,
+            None,
+        );
+        let backdrop_cached = drawn.backdrops_kept;
+        self.last_layers = layers.list.len();
+        self.last_damage_pct = drawn.damage_pct;
+        self.last_batches = batches.iter().map(Vec::len).sum();
+        drop(cmds);
 
+        self.scratch_layers = layers;
         self.scratch_quads = quads;
         self.scratch_batches = batches;
         self.scratch_batch_bounds = batch_bounds;
@@ -3702,7 +3612,7 @@ fn test_glass_matches_uncached_across_mutations() {
         ("bar blurs less", false, radius(bar, 2.0)),
         ("menu moves", false, shift(menu, 13.5)),
         ("menu half out", false, shift(menu, 120.0)),
-        ("menu gone", false, shift(menu, 400.0)),
+        ("menu gone", true, shift(menu, 400.0)),
         ("menu back", false, shift(menu, 0.0)),
         (
             "vibrant",
@@ -3748,4 +3658,151 @@ fn test_glass_radius_is_animated() {
     );
     assert!(!crate::Effects::interpolate(&frosted, &plain, 1.0).is_glass());
     assert!(!plain.is_finished(&frosted));
+}
+
+/// A small change on a page with glass redraws little, and blurs again only
+/// what the glass shows of it.
+#[test]
+fn test_glass_keeps_damage_small() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (600u32, 400u32);
+    let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, false);
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    let dot = |ctx: &mut Context, parent: Node, x: f32, y: f32| {
+        let style = Style::new().bg_color(Color::red);
+        put_box(ctx, parent, [x, y, 10.0, 10.0], style)
+    };
+    let behind = dot(&mut ctx, root, 50.0, 20.0);
+    let far = dot(&mut ctx, root, 500.0, 350.0);
+    let bar = put_box(&mut ctx, root, [0.0, 0.0, 600.0, 50.0], glass(5.0));
+    let menu = put_box(&mut ctx, root, [20.0, 30.0, 100.0, 80.0], glass(5.0));
+    let on_bar = dot(&mut ctx, bar, 300.0, 20.0);
+    let on_menu = dot(&mut ctx, menu, 50.0, 50.0);
+    // The second warms the scene texture up.
+    for _ in 0..2 {
+        pipe.render(&mut ctx);
+    }
+    for (name, node, blurs, most) in [
+        ("away from the glass", far, false, 0.5),
+        ("on the menu", on_menu, false, 0.5),
+        ("on the bar, away from the menu", on_bar, false, 0.5),
+        ("behind both", behind, true, 12.0),
+    ] {
+        node.update_effects(&mut ctx, |e| e.background = Color::blue.into());
+        let (_, (.., kept)) = pipe.render(&mut ctx);
+        assert!(pipe.last_patched, "{name}");
+        assert_eq!(kept, !blurs, "{name}");
+        let drawn = pipe.last_damage_pct;
+        assert!(drawn > 0.0 && drawn < most, "{name}: {drawn}");
+    }
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_damage_pct, 0.0);
+}
+
+/// Pages with stacked glass, changed at random: what is drawn again over the
+/// last frame gives what drawing everything would.
+#[test]
+fn test_random_changes_around_glass_match_uncached() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (360u32, 280u32);
+    let (mut partial, mut blurred_partly) = (0, 0);
+    for seed in 1..=5u32 {
+        // Pages with blurred content come out a few levels off when cached,
+        // with or without glass.
+        let (blurs, most_off) = if seed % 2 == 0 { (2.0, 4) } else { (0.0, 1) };
+        let mut state = seed.wrapping_mul(0x9e37_79b9);
+        let mut random = |below: u32| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state % below
+        };
+        let mut cached = OffscreenReferencePipe::new(d1.clone(), q1.clone(), w, h, false);
+        let mut uncached = OffscreenReferencePipe::new(d2.clone(), q2.clone(), w, h, true);
+        let mut ctx = Context::new();
+        let root = striped_page(&mut ctx, w, h);
+        let mut nodes = Vec::new();
+        for i in 0..16 {
+            let is_glass = i % 4 == 2;
+            let size = if is_glass { 50 } else { 12 };
+            let style = if is_glass {
+                glass([0.7, 2.0, 4.0, 9.0][random(4) as usize])
+                    .bg_color(Color::from_rgba8(255, 255, 255, 40))
+                    .corner_radius(8.0)
+            } else {
+                Style::new().bg_color(Color::from_rgb8(random(255) as u8, 40, 90))
+            };
+            // Some of them in others.
+            let parent = match random(3) {
+                0 if !nodes.is_empty() => nodes[random(nodes.len() as u32) as usize],
+                _ => root,
+            };
+            let place = [random(280) as f32, random(210) as f32]
+                .map(|v| if parent == root { v } else { v / 8.0 });
+            let (nw, nh) = (size + random(40), size + random(30));
+            let place = [place[0], place[1], nw as f32, nh as f32];
+            nodes.push(put_box(&mut ctx, parent, place, style));
+        }
+        for step in 0..45 {
+            let node = nodes[random(nodes.len() as u32) as usize];
+            let what = random(12);
+            match what {
+                0..=4 => {
+                    let color = Color::from_rgba8(random(255) as u8, 200, 30, 120);
+                    node.update_effects(&mut ctx, |e| e.background = color.into());
+                }
+                5 | 6 => {
+                    let by = [random(30) as f32 - 15.0, random(30) as f32 - 15.0];
+                    node.update_effects(&mut ctx, |e| {
+                        e.transform.translate = by.map(|v| crate::Length::Px(v * 0.5))
+                    });
+                }
+                7 => {
+                    let opacity = [0.0, 0.5, 1.0][random(3) as usize];
+                    node.update_effects(&mut ctx, |e| e.opacity = opacity);
+                }
+                8 => {
+                    let radius = [0.0, 1.0, 3.0, 8.0][random(4) as usize];
+                    node.update_effects(&mut ctx, |e| *e.backdrop_mut().0 = radius);
+                }
+                9 => {
+                    let blur = [0.0, blurs][random(2) as usize];
+                    node.update_effects(&mut ctx, |e| e.blur = blur);
+                }
+                10 => {
+                    // One goes, and a new one comes on top.
+                    let style = glass(3.0).bg_color(Color::from_rgba8(0, 90, 255, 50));
+                    let place = [random(280) as f32, random(210) as f32, 60.0, 40.0];
+                    let at = nodes.iter().position(|n| *n == node).unwrap();
+                    if node.first_child(&ctx).is_none() {
+                        node.remove(&mut ctx);
+                        nodes[at] = put_box(&mut ctx, root, place, style);
+                    }
+                }
+                _ => {}
+            }
+            let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+            let (a, (.., kept)) = cached.render(&mut ctx);
+            ctx.dirty_effects = effects;
+            ctx.dirty_text = texts;
+            let b = uncached.render(&mut ctx).0;
+            let worst = largest_difference(&a, &b);
+            assert!(
+                worst <= most_off,
+                "page {seed}, step {step}, change {what}: {worst}"
+            );
+            if cached.last_damage_pct > 0.0 && cached.last_damage_pct < 100.0 {
+                partial += 1;
+                blurred_partly += u32::from(cached.last_layers > 0 && !kept);
+            }
+        }
+    }
+    // Or this tests nothing.
+    assert!(partial > 100, "{partial}");
+    assert!(blurred_partly > 40, "{blurred_partly}");
 }
