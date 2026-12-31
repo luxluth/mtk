@@ -271,13 +271,7 @@ impl TextBatch {
         let actual_text_width = layout_entry.actual_text_width;
         let actual_text_height = layout_entry.actual_text_height;
 
-        let horizontal_offset = match text_style.alignment {
-            parley::layout::Alignment::Center => ((inner_w - actual_text_width) / 2.0).max(0.0),
-            parley::layout::Alignment::End | parley::layout::Alignment::Right => {
-                (inner_w - actual_text_width).max(0.0)
-            }
-            _ => 0.0,
-        };
+        let horizontal_offset = crate::text::horizontal_offset(text_style, layout, inner_w);
 
         let vertical_offset = match text_style.vertical_alignment {
             crate::style::VerticalAlignment::Top => 0.0,

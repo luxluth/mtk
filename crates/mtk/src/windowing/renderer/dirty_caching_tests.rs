@@ -4375,3 +4375,82 @@ fn test_opening_a_clip_shows_more_of_a_long_text() {
         ctx.dirty_text.clear();
     }
 }
+
+/// Each line of a centred or right-aligned text is placed like a text of its
+/// own, whether it was written as a line or wraps.
+#[test]
+fn test_each_line_is_aligned() {
+    use parley::Alignment;
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let lines = ["Some long first line", "short", "a middle one"];
+    let page = |style: &dyn Fn() -> crate::TextStyle, texts: &[(f32, String)]| {
+        let mut ctx = Context::new();
+        let root = white_page(&mut ctx, 200, 80);
+        for (y, text) in texts {
+            let node = put_box(&mut ctx, root, [10.0, *y, 180.0, 60.0], Style::new());
+            node.set_text_with_userdata(&mut ctx, text, style());
+        }
+        ctx.compute_layout(200.0, 80.0);
+        let area = crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 80.0,
+        };
+        ctx.build_render_list(area);
+        let (device, queue) = (device.clone(), queue.clone());
+        let mut pipe = OffscreenReferencePipe::new(device, queue, 200, 80, true);
+        pipe.render(&mut ctx).0
+    };
+    // The columns with ink in each line of 20 pixels.
+    let extents = |pixels: &[[u8; 4]]| -> Vec<(usize, usize)> {
+        (0..3)
+            .map(|line| {
+                let inked =
+                    |x: &usize| (line * 20..line * 20 + 20).any(|y| pixels[y * 200 + x][0] < 200);
+                let first = (0..200).find(inked).unwrap();
+                (first, (0..200).rev().find(inked).unwrap())
+            })
+            .collect()
+    };
+    for alignment in [
+        Alignment::Center,
+        Alignment::Right,
+        Alignment::End,
+        Alignment::Left,
+    ] {
+        for wrap in [false, true] {
+            let style = || {
+                crate::TextStyle::new()
+                    .color(Color::black)
+                    .font_size(14.0)
+                    .line_height(crate::style::LineHeight::Relative(20.0 / 14.0))
+                    .alignment(alignment)
+                    .wrap(wrap)
+            };
+            let together = extents(&page(&style, &[(0.0, lines.join("\n"))]));
+            let apart: Vec<_> = (0..3)
+                .map(|i| (i as f32 * 20.0, lines[i].to_string()))
+                .collect();
+            let apart = extents(&page(&style, &apart));
+            for (a, b) in together.iter().zip(&apart) {
+                let same = a.0.abs_diff(b.0) <= 1 && a.1.abs_diff(b.1) <= 1;
+                assert!(same, "{alignment:?}, wrap {wrap}: {together:?} {apart:?}");
+            }
+        }
+    }
+    // Of a line that wraps by itself, both parts are against the edge.
+    let style = || {
+        crate::TextStyle::new()
+            .color(Color::black)
+            .font_size(14.0)
+            .line_height(crate::style::LineHeight::Relative(20.0 / 14.0))
+            .alignment(Alignment::Right)
+            .wrap(true)
+    };
+    let long = "words that wrap here and there onto two or three lines, no more";
+    let ends = extents(&page(&style, &[(0.0, long.to_string())]));
+    assert!(ends.iter().all(|end| end.1.abs_diff(189) <= 2), "{ends:?}");
+}

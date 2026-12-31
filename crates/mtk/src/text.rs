@@ -282,6 +282,8 @@ pub struct TextLayoutCacheKey {
     pub strikethrough: bool,
     pub underline: bool,
     pub inner_w_bits: u32,
+    /// How lines are placed among themselves: 0 when from the start.
+    pub alignment: u8,
     pub spans_hash: u64,
 }
 
@@ -299,6 +301,8 @@ pub struct TextLayoutLookupKey<'a> {
     pub strikethrough: bool,
     pub underline: bool,
     pub inner_w_bits: u32,
+    /// How lines are placed among themselves: 0 when from the start.
+    pub alignment: u8,
     pub spans_hash: u64,
 }
 
@@ -316,6 +320,7 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
         self.strikethrough.hash(state);
         self.underline.hash(state);
         self.inner_w_bits.hash(state);
+        self.alignment.hash(state);
         self.spans_hash.hash(state);
     }
 }
@@ -333,6 +338,7 @@ impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
             && self.strikethrough == key.strikethrough
             && self.underline == key.underline
             && self.inner_w_bits == key.inner_w_bits
+            && self.alignment == key.alignment
             && self.spans_hash == key.spans_hash
             && self.text == key.text
     }
@@ -353,6 +359,7 @@ impl<'a> TextLayoutLookupKey<'a> {
             strikethrough: self.strikethrough,
             underline: self.underline,
             inner_w_bits: self.inner_w_bits,
+            alignment: self.alignment,
             spans_hash: self.spans_hash,
         }
     }
@@ -504,7 +511,7 @@ impl TextContext {
             FontStyle::Oblique(_) => 2,
         };
 
-        let wraps = text_style.wrap && avail_w.is_finite() && avail_w > 0.0;
+        let wraps = wraps(text_style, avail_w);
         let room = avail_w;
         // Whole pixels, for a box that changes size smoothly not to lay the
         // text out again at each step.
@@ -543,6 +550,7 @@ impl TextContext {
             strikethrough: text_style.strikethrough,
             underline: text_style.underline,
             inner_w_bits,
+            alignment: line_alignment(text_style).map_or(0, |at| at as u8),
             spans_hash,
         };
 
@@ -576,7 +584,7 @@ impl TextContext {
                 self.elide(&natural.layout, text, text_style, at, avail_w, spans)
             }
             _ => {
-                let max_advance = wraps.then_some(avail_w + 0.5);
+                let max_advance = wraps.then_some(avail_w + WRAP_ROOM);
                 let layout = self.shape(text, text_style, max_advance, spans);
                 TextLayoutCacheEntry {
                     actual_text_width: layout.width(),
@@ -667,6 +675,9 @@ impl TextContext {
 
         let mut layout = builder.build(text);
 
+        if let Some(alignment) = line_alignment(text_style) {
+            layout.set_alignment(alignment, Default::default());
+        }
         layout.break_all_lines(max_advance);
         layout
     }
@@ -727,24 +738,9 @@ pub fn hit_test_text(
     let mut ctx_guard = shared_ctx.lock().unwrap();
     let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
     let layout = &entry.layout;
-    let actual_text_width = entry.actual_text_width;
     let actual_text_height = entry.actual_text_height;
 
-    let horizontal_offset = match text_style.alignment {
-        parley::layout::Alignment::Center => {
-            if avail_w.is_finite() && avail_w > 0.0 {
-                ((avail_w - actual_text_width) / 2.0).max(0.0)
-            } else {
-                0.0
-            }
-        }
-        parley::layout::Alignment::End | parley::layout::Alignment::Right
-            if avail_w.is_finite() && avail_w > 0.0 =>
-        {
-            (avail_w - actual_text_width).max(0.0)
-        }
-        _ => 0.0,
-    };
+    let horizontal_offset = horizontal_offset(text_style, layout, avail_w);
 
     let vertical_offset = match text_style.vertical_alignment {
         crate::style::VerticalAlignment::Top => 0.0,
@@ -767,7 +763,12 @@ pub fn hit_test_text(
     let rel_x = x - horizontal_offset;
     let rel_y = y - vertical_offset;
 
-    let shown = if let Some((cluster, side)) = Cluster::from_point(layout, rel_x, rel_y) {
+    entry.full_index(index_at(layout, rel_x, rel_y))
+}
+
+/// The byte of the letter edge nearest to a point of `layout`.
+fn index_at(layout: &parley::Layout<Color>, x: f32, y: f32) -> usize {
+    if let Some((cluster, side)) = Cluster::from_point(layout, x, y) {
         let is_leading = side == ClusterSide::Left;
         if cluster.is_rtl() {
             if is_leading {
@@ -783,10 +784,50 @@ pub fn hit_test_text(
             }
         }
     } else {
-        let cursor = Cursor::from_point(layout, rel_x, rel_y);
+        let cursor = Cursor::from_point(layout, x, y);
         cursor.index()
+    }
+}
+
+/// Room added to the width lines wrap at, for a text as wide as its box.
+const WRAP_ROOM: f32 = 0.5;
+
+fn wraps(style: &TextStyle, avail_w: f32) -> bool {
+    style.wrap && avail_w.is_finite() && avail_w > 0.0
+}
+
+/// How the lines of a text are placed among themselves, unless they all start
+/// at the same place.
+fn line_alignment(style: &TextStyle) -> Option<parley::Alignment> {
+    use parley::Alignment::*;
+    match style.alignment {
+        Start | Left => None,
+        Center => Some(Center),
+        End | Right => Some(Right),
+        Justify => Some(Justify),
+    }
+}
+
+/// How far right a layout is placed in `avail_w`.
+pub(crate) fn horizontal_offset(
+    style: &TextStyle,
+    layout: &parley::Layout<Color>,
+    avail_w: f32,
+) -> f32 {
+    // Lines that wrap are placed in the whole width already, others in the
+    // widest of them.
+    let room = if wraps(style, avail_w) {
+        -WRAP_ROOM
+    } else if avail_w.is_finite() {
+        (avail_w - layout.width()).max(0.0)
+    } else {
+        0.0
     };
-    entry.full_index(shown)
+    match line_alignment(style) {
+        Some(parley::Alignment::Center) => room * 0.5,
+        Some(parley::Alignment::Right) => room,
+        _ => 0.0,
+    }
 }
 
 /// Returns the bounding rectangles (in local text coordinates `[x, y, w, h]`) of a byte range in the text.
@@ -804,24 +845,9 @@ pub fn get_range_geometry(
     let mut ctx_guard = shared_ctx.lock().unwrap();
     let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
     let layout = &entry.layout;
-    let actual_text_width = entry.actual_text_width;
     let actual_text_height = entry.actual_text_height;
 
-    let horizontal_offset = match text_style.alignment {
-        parley::layout::Alignment::Center => {
-            if avail_w.is_finite() && avail_w > 0.0 {
-                ((avail_w - actual_text_width) / 2.0).max(0.0)
-            } else {
-                0.0
-            }
-        }
-        parley::layout::Alignment::End | parley::layout::Alignment::Right
-            if avail_w.is_finite() && avail_w > 0.0 =>
-        {
-            (avail_w - actual_text_width).max(0.0)
-        }
-        _ => 0.0,
-    };
+    let horizontal_offset = horizontal_offset(text_style, layout, avail_w);
 
     let vertical_offset = match text_style.vertical_alignment {
         crate::style::VerticalAlignment::Top => 0.0,
@@ -879,22 +905,7 @@ pub fn get_cursor_geometry(
     let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, &[]);
     let layout = &entry.layout;
 
-    let actual_text_width = layout.width();
-    let horizontal_offset = match text_style.alignment {
-        parley::layout::Alignment::Center => {
-            if avail_w.is_finite() && avail_w > 0.0 {
-                ((avail_w - actual_text_width) / 2.0).max(0.0)
-            } else {
-                0.0
-            }
-        }
-        parley::layout::Alignment::End | parley::layout::Alignment::Right
-            if avail_w.is_finite() && avail_w > 0.0 =>
-        {
-            (avail_w - actual_text_width).max(0.0)
-        }
-        _ => 0.0,
-    };
+    let horizontal_offset = horizontal_offset(text_style, layout, avail_w);
 
     let cursor_layout =
         Cursor::from_byte_index(layout, cursor_index, parley::layout::Affinity::Downstream);
