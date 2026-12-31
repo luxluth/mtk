@@ -1,7 +1,7 @@
 pub(crate) mod atlas;
 pub(crate) mod blur;
 mod blur_groups;
-mod clip;
+pub(crate) mod clip;
 mod commands;
 pub(crate) mod content_blur;
 pub(crate) mod damage;

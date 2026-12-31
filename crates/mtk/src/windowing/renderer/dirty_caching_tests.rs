@@ -3562,3 +3562,80 @@ fn test_clips_match_uncached_across_mutations() {
         assert!(worst <= 1, "{name}: {worst}");
     }
 }
+
+/// The pointer hits what clips show, and nothing that they hide: not a hidden
+/// node, and not one that a hidden node would cover.
+#[test]
+fn test_pick_follows_the_shapes_of_clips() {
+    let (w, h) = (160u32, 160u32);
+    let hidden = || Style::new().overflow(crate::style::Overflow::Hidden);
+    for scale_factor in [1.0, 1.5] {
+        for degrees in [0.0, 30.0, 90.0] {
+            let mut ctx = Context::new();
+            ctx.scale_factor = scale_factor;
+            let root = white_page(&mut ctx, w, h);
+            let below = put_box(&mut ctx, root, [0.0, 0.0, 160.0, 160.0], Style::new());
+            let outer = put_box(
+                &mut ctx,
+                root,
+                [40.0, 40.0, 80.0, 80.0],
+                hidden().corner_radius(20.0),
+            );
+            outer.update_effects(&mut ctx, |e| e.transform.rotate = degrees);
+            let inner = put_box(
+                &mut ctx,
+                outer,
+                [20.0, -10.0, 80.0, 80.0],
+                hidden().corner_radius(12.0),
+            );
+            inner.update_effects(&mut ctx, |e| e.transform.rotate = 15.0);
+            let all = [-60.0, -60.0, 220.0, 220.0];
+            let held = put_box(&mut ctx, inner, all, Style::new());
+            let free = put_box(&mut ctx, outer, [35.0, 90.0, 10.0, 10.0], Style::new());
+            free.update_constraints(&mut ctx, |c| c.unclipped = true);
+            ctx.compute_layout(w as f32, h as f32);
+            ctx.build_render_list(crate::style::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+            });
+
+            let mut hits = 0;
+            for y in 0..h {
+                for x in 0..w {
+                    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+                    let case = format!("{degrees}°, at {x}, {y}");
+                    let within = |by: f32| {
+                        in_clip(&ctx, outer, x, y, 20.0, by) && in_clip(&ctx, inner, x, y, 12.0, by)
+                    };
+                    let (inside, outside) = (within(0.1), !within(-0.1));
+                    // The whole box of `outer`, round corners included.
+                    let on_card = in_clip(&ctx, outer, x, y, 0.0, 0.1);
+                    let off_card = !in_clip(&ctx, outer, x, y, 0.0, -0.1);
+                    let picked = ctx.pick(x, y);
+                    if picked[0] == free {
+                        continue;
+                    }
+                    if inside {
+                        hits += 1;
+                        assert_eq!(picked[..3], [held, inner, outer], "{case}");
+                    } else if outside {
+                        assert!(!picked.contains(&held), "{case}");
+                        if off_card {
+                            assert_eq!(picked[0], below, "{case}");
+                        } else if on_card {
+                            assert!(picked.contains(&outer), "{case}");
+                        }
+                    }
+                }
+            }
+            assert!(hits > 1500, "{degrees}°: {hits}");
+            // Out of the card, and hit all the same.
+            let c = free.get_computed(&ctx).unwrap();
+            let world = ctx.layout.world_transform(free.0);
+            let (x, y) = world.apply(c.x + 5.0, c.y + 5.0);
+            assert_eq!(ctx.pick(x, y)[0], free, "{degrees}°");
+        }
+    }
+}

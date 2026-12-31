@@ -1288,7 +1288,18 @@ impl LayoutEngine {
     /// Nodes that are merely underneath, outside that ancestor chain, are left out:
     /// whatever paints on top occludes them, so a flyout over a list hides the rows
     /// beneath it from hover and clicks.
+    ///
+    /// Clips count as the boxes around them. To leave out what their exact shapes
+    /// hide, pass [`Self::pick_among`] only some of [`Self::nodes_at`].
     pub fn pick(&mut self, x: f32, y: f32) -> &[NodeId] {
+        self.nodes_at(x, y);
+        let nodes = std::mem::take(&mut self.pick_list);
+        self.pick_among(nodes)
+    }
+
+    /// Every node whose box holds `(x, y)`, topmost first, whether or not it
+    /// accepts the pointer or something covers it.
+    pub fn nodes_at(&mut self, x: f32, y: f32) -> &[NodeId] {
         self.pick_list.clear();
 
         if self.root.is_none() || self.render_list.is_empty() {
@@ -1303,6 +1314,14 @@ impl LayoutEngine {
         if !self.world_transforms.is_empty() {
             list.retain(|&n| self.contains_point(n, x, y));
         }
+        self.pick_list = list;
+        &self.pick_list
+    }
+
+    /// What [`Self::pick`] returns, out of the `nodes` that [`Self::nodes_at`]
+    /// found.
+    pub fn pick_among(&mut self, nodes: Vec<NodeId>) -> &[NodeId] {
+        let mut list = nodes;
         match list.iter().position(|&n| self.accepts_pointer(n)) {
             Some(i) => {
                 let top = list[i];

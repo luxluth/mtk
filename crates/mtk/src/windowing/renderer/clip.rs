@@ -78,21 +78,24 @@ impl ClipShape {
         let m = &self.to_local;
         // The most half a pixel can be, for edges to stay whole.
         let soft = 0.5 * (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt();
-        let [tl, tr, br, bl] = self.radii;
         [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
             .into_iter()
-            .all(|(x, y)| {
-                let (x, y) = m.apply(x, y);
-                let r = match (x > 0.0, y > 0.0) {
-                    (false, false) => tl,
-                    (true, false) => tr,
-                    (true, true) => br,
-                    (false, true) => bl,
-                };
-                let (dx, dy) = (x.abs() - self.half[0] + r, y.abs() - self.half[1] + r);
-                let distance = dx.max(dy).min(0.0) + dx.max(0.0).hypot(dy.max(0.0)) - r;
-                distance <= -soft
-            })
+            .all(|(x, y)| self.distance(x, y) <= -soft)
+    }
+
+    /// How far the point of the screen is from the edge, in the box's own
+    /// space: negative inside.
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        let (x, y) = self.to_local.apply(x, y);
+        let [tl, tr, br, bl] = self.radii;
+        let r = match (x > 0.0, y > 0.0) {
+            (false, false) => tl,
+            (true, false) => tr,
+            (true, true) => br,
+            (false, true) => bl,
+        };
+        let (dx, dy) = (x.abs() - self.half[0] + r, y.abs() - self.half[1] + r);
+        dx.max(dy).min(0.0) + dx.max(0.0).hypot(dy.max(0.0)) - r
     }
 }
 
@@ -134,6 +137,29 @@ pub(super) fn clip_shapes(
         current = node.parent(context);
     }
     shapes
+}
+
+/// Whether the shapes of the clips around `node` let the point (`x`, `y`) of the
+/// screen (logical pixels) through.
+pub(crate) fn shows(context: &crate::Context, node: crate::Node, x: f32, y: f32) -> bool {
+    let cons = context.layout.get_constraints(node.0);
+    if cons.is_some_and(|c| c.unclipped) {
+        return true;
+    }
+    let Some(parent) = node.parent(context) else {
+        return true;
+    };
+    let scale = context.scale_factor.max(0.1);
+    let (px, py) = (x * scale, y * scale);
+    let point = Rect {
+        x: x - 0.5,
+        y: y - 0.5,
+        w: 1.0,
+        h: 1.0,
+    };
+    // Only what cuts around the point matters.
+    let shapes = clip_shapes(context, parent, point);
+    shapes.iter().all(|shape| shape.distance(px, py) <= 0.0)
 }
 
 /// The shape `node` clips to, if `clip` alone does not tell it.

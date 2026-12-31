@@ -1505,8 +1505,14 @@ impl Context {
     }
 
     /// Performs a fast $O(1)$ scalar hit test at `(x, y)` and returns a list of hit nodes ordered from top-most child to parent.
+    ///
+    /// What a clip hides is not hit, to the clip's round corners and turned edges.
+    /// A node's own round corners do not matter: its whole box is hit.
     pub fn pick(&mut self, x: f32, y: f32) -> Vec<Node> {
-        self.layout.pick(x, y).iter().map(|&n| Node(n)).collect()
+        let mut nodes = self.layout.nodes_at(x, y).to_vec();
+        nodes.retain(|&n| windowing::renderer::clip::shows(self, Node(n), x, y));
+        let picked = self.layout.pick_among(nodes);
+        picked.iter().map(|&n| Node(n)).collect()
     }
 
     /// Records the Rust source code location for a layout node.
