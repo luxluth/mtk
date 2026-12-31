@@ -4,6 +4,7 @@ use crate::Node;
 use crate::effects::BoxShadow;
 use crate::render::{RenderCommand, RenderCommandKind};
 use crate::style::Rect;
+use foldhash::fast::FixedState;
 use std::collections::{HashMap, HashSet};
 
 /// Physical-pixel damage rectangle (`x, y, w, h`).
@@ -60,16 +61,60 @@ struct ScrollbarSnapshot {
     content_len: f32,
 }
 
-/// Tracks previous-frame physical screen ink per node to compute minimal damage rects.
+type Key = (Node, RenderCommandKind);
+
+/// What a command painted.
+#[derive(Clone, Copy)]
+struct Painted {
+    key: Key,
+    /// Where, in physical pixels (x0, y0, x1, y1); `None` for nothing.
+    rect: Option<[f32; 4]>,
+    /// How far a scrollbar is scrolled, and through how much.
+    scroll: [f32; 2],
+    /// See [`Change::layer`].
+    layer: usize,
+}
+
+impl Painted {
+    fn looks_like(&self, other: &Painted) -> bool {
+        let close = |a: f32, b: f32, by: f32| (a - b).abs() <= by;
+        let same_place = match (self.rect, other.rect) {
+            (Some(a), Some(b)) => a.iter().zip(b).all(|(&a, b)| close(a, b, 0.01)),
+            (None, None) => return true,
+            _ => false,
+        };
+        same_place
+            && close(self.scroll[0], other.scroll[0], 1e-4)
+            && close(self.scroll[1], other.scroll[1], 0.01)
+    }
+
+    /// Adds what shows when this gives way to `now`: where it was and where it
+    /// is.
+    fn give_way(&self, now: &Painted, changes: &mut Vec<Change>) {
+        let layer = self.layer.min(now.layer);
+        let rects = self.rect.into_iter().chain(now.rect);
+        changes.extend(rects.map(|rect| Change { rect, layer }));
+    }
+
+    fn show(&self, changes: &mut Vec<Change>) {
+        let layer = self.layer;
+        changes.extend(self.rect.map(|rect| Change { rect, layer }));
+    }
+}
+
+/// Tracks what each command painted in the last frame, to redraw only around
+/// what changed since.
 #[derive(Default)]
 pub(crate) struct DamageTracker {
-    prev_ink: HashMap<Node, [f32; 4]>,
-    prev_scrollbars: HashMap<(Node, u8), ScrollbarSnapshot>,
-    prev_order: Vec<(Node, u8)>,
-    prev_cmd_set: HashSet<(Node, u8)>,
+    /// In the order of the commands.
+    painted: Vec<Painted>,
+    /// The commands of each node, as (node, index in `painted`) in order. Made
+    /// when first needed: `by_node_valid`.
+    by_node: Vec<(Node, u32)>,
+    by_node_valid: bool,
     prev_group_rects: HashMap<Node, [f32; 4]>,
-    /// The layer of each node, on a page with frosted glass.
-    prev_layers: HashMap<Node, usize>,
+    /// The layer of each group, by its root, on a page with frosted glass.
+    group_layers: HashMap<Node, usize>,
     pub scene_valid: bool,
     width: u32,
     height: u32,
@@ -78,6 +123,53 @@ pub(crate) struct DamageTracker {
     prev_focused: Option<Node>,
     /// Where the debugger's highlight was.
     prev_highlight: Option<[f32; 4]>,
+}
+
+/// Looks up what a command paints.
+struct Painter<'a> {
+    context: &'a crate::Context,
+    units: crate::style::UnitContext,
+    scale: f32,
+    screen: [f32; 2],
+    canvases: std::cell::Ref<'a, HashMap<Node, crate::CanvasData>>,
+    images: std::cell::Ref<'a, HashMap<Node, (crate::image::ImageData, crate::image::ObjectFit)>>,
+    svgs: std::cell::Ref<'a, HashMap<Node, (crate::image::SvgData, crate::image::ObjectFit)>>,
+}
+
+impl Painter<'_> {
+    fn painted(&self, cmd: &RenderCommand<'_>, layer: usize) -> Painted {
+        let [w, h] = self.screen;
+        let kind = cmd.kind();
+        let (rect, scroll) = match kind {
+            RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH => {
+                let bar = scrollbar_snapshot(self.context, cmd, self.scale, w, h);
+                (
+                    bar.map(|bar| bar.rect),
+                    bar.map_or([0.0; 2], |bar| [bar.scroll, bar.content_len]),
+                )
+            }
+            _ => {
+                let rect = command_screen_ink(
+                    self.context,
+                    cmd,
+                    self.scale,
+                    w,
+                    h,
+                    &self.units,
+                    &self.canvases,
+                    &self.images,
+                    &self.svgs,
+                );
+                (rect, [0.0; 2])
+            }
+        };
+        Painted {
+            key: (cmd.node(), kind),
+            rect,
+            scroll,
+            layer,
+        }
+    }
 }
 
 impl DamageTracker {
@@ -95,60 +187,22 @@ impl DamageTracker {
         scale_factor: f32,
         atlas_gen: u64,
         no_cache: bool,
+        // Whether the commands are those of the last frame, and only
+        // `dirty_nodes` may look different.
+        same_commands: bool,
         // Adds what the changes make change.
         spread: impl FnOnce(&mut Vec<Change>),
     ) -> DamageDecision {
-        let mut curr_ink: HashMap<Node, [f32; 4]> = HashMap::with_capacity(cmds.len());
-        let mut curr_scrollbars: HashMap<(Node, u8), ScrollbarSnapshot> = HashMap::new();
-        let mut curr_order: Vec<(Node, u8)> = Vec::with_capacity(cmds.len());
-        let mut curr_cmd_set: HashSet<(Node, u8)> = HashSet::with_capacity(cmds.len());
-        let units = context.units();
-        let sw = width as f32;
-        let sh = height as f32;
-        let canvases = context.canvases.borrow();
-        let images = context.images.borrow();
-        let svgs = context.svgs.borrow();
-
-        for cmd in cmds {
-            let node = cmd.node();
-            if matches!(
-                cmd.kind(),
-                RenderCommandKind::ScrollbarV | RenderCommandKind::ScrollbarH
-            ) {
-                if let Some(snap) = scrollbar_snapshot(context, cmd, scale_factor, sw, sh) {
-                    let key = (node, cmd.kind() as u8);
-                    curr_order.push(key);
-                    curr_cmd_set.insert(key);
-                    curr_scrollbars.insert(key, snap);
-                }
-            } else if let Some(rect) = command_screen_ink(
-                context,
-                cmd,
-                scale_factor,
-                sw,
-                sh,
-                &units,
-                &canvases,
-                &images,
-                &svgs,
-            ) {
-                let key = (node, cmd.kind() as u8);
-                curr_order.push(key);
-                curr_cmd_set.insert(key);
-                curr_ink
-                    .entry(node)
-                    .and_modify(|e| {
-                        e[0] = e[0].min(rect[0]);
-                        e[1] = e[1].min(rect[1]);
-                        e[2] = e[2].max(rect[2]);
-                        e[3] = e[3].max(rect[3]);
-                    })
-                    .or_insert(rect);
-            }
-        }
-        drop(canvases);
-        drop(images);
-        drop(svgs);
+        let painter = Painter {
+            context,
+            units: context.units(),
+            scale: scale_factor,
+            screen: [width as f32, height as f32],
+            canvases: context.canvases.borrow(),
+            images: context.images.borrow(),
+            svgs: context.svgs.borrow(),
+        };
+        let layer_of = |i: usize| cmd_layers.get(i).copied().unwrap_or(0);
 
         let mut curr_group_rects: HashMap<Node, [f32; 4]> =
             HashMap::with_capacity(group_rects.len());
@@ -156,115 +210,75 @@ impl DamageTracker {
             curr_group_rects.insert(root, rect);
         }
 
-        let mut curr_layers: HashMap<Node, usize> = HashMap::new();
-        for (cmd, &layer) in cmds.iter().zip(cmd_layers) {
-            let lowest = curr_layers.entry(cmd.node()).or_insert(layer);
-            *lowest = layer.min(*lowest);
-        }
-
         let hard_reset = no_cache
             || self.width != width
             || self.height != height
             || (self.scale_factor - scale_factor).abs() > 1e-6
             || self.atlas_gen != atlas_gen
-            || (self.prev_ink.is_empty() && self.prev_scrollbars.is_empty());
+            || self.painted.is_empty();
 
         let focus_changed = self.prev_focused != context.focused_node();
         let highlight = super::commands::highlight_bounds(context);
-        let reordered = if curr_order == self.prev_order {
-            false
-        } else {
-            let prev_common = self
-                .prev_order
-                .iter()
-                .copied()
-                .filter(|k| curr_cmd_set.contains(k));
-            let curr_common = curr_order
-                .iter()
-                .copied()
-                .filter(|k| self.prev_cmd_set.contains(k));
-            !prev_common.eq(curr_common)
-        };
         let mut changes: Vec<Change> = Vec::new();
-        // Where a node is or was: what it leaves shows as well.
-        let layer_of = |node: Node| {
-            let (now, before) = (curr_layers.get(&node), self.prev_layers.get(&node));
-            now.into_iter().chain(before).min().copied().unwrap_or(0)
-        };
+        let mut reordered = false;
+        // Where a group is or was, like a command.
+        let mut prev_group_layers = HashMap::new();
+        if same_commands && !hard_reset && !focus_changed && self.painted.len() == cmds.len() {
+            if !self.by_node_valid {
+                self.by_node.clear();
+                let nodes = self.painted.iter().map(|p| p.key.0);
+                self.by_node.extend(nodes.zip(0..));
+                self.by_node
+                    .sort_unstable_by_key(|(node, i)| (node.index, *i));
+                self.by_node_valid = true;
+            }
+            for node in dirty_nodes {
+                let first = self.by_node.partition_point(|(n, _)| n.index < node.index);
+                for &(n, i) in &self.by_node[first..] {
+                    if n != *node {
+                        break;
+                    }
+                    let i = i as usize;
+                    let now = painter.painted(&cmds[i], layer_of(i));
+                    self.painted[i].give_way(&now, &mut changes);
+                    self.painted[i] = now;
+                }
+            }
+        } else {
+            let now: Vec<Painted> = cmds
+                .iter()
+                .enumerate()
+                .map(|(i, cmd)| painter.painted(cmd, layer_of(i)))
+                .collect();
+            let before = std::mem::replace(&mut self.painted, now);
+            self.by_node_valid = false;
+            prev_group_layers = std::mem::take(&mut self.group_layers);
+            if !cmd_layers.is_empty() && !group_rects.is_empty() {
+                for p in &self.painted {
+                    if curr_group_rects.contains_key(&p.key.0) {
+                        let lowest = self.group_layers.entry(p.key.0).or_insert(p.layer);
+                        *lowest = p.layer.min(*lowest);
+                    }
+                }
+            }
+            if !hard_reset {
+                let touched = |node: Node| {
+                    let focus = [self.prev_focused, context.focused_node()];
+                    dirty_nodes.contains(&node) || (focus_changed && focus.contains(&Some(node)))
+                };
+                reordered = !compare(&before, &self.painted, touched, &mut changes);
+            }
+        }
+        drop(painter);
 
-        let mut change = |rect: [f32; 4], node: Node| {
-            changes.push(Change {
-                rect,
-                layer: layer_of(node),
-            })
+        let mut change = |rect: [f32; 4], root: Node| {
+            let layers = [&prev_group_layers, &self.group_layers];
+            let layers = layers.into_iter().filter_map(|of| of.get(&root));
+            let layer = layers.min().copied().unwrap_or(0);
+            changes.push(Change { rect, layer })
         };
 
         if !hard_reset && !reordered {
-            for (&node, &curr) in &curr_ink {
-                match self.prev_ink.get(&node) {
-                    Some(&prev) => {
-                        let moved = (prev[0] - curr[0]).abs() > 0.01
-                            || (prev[1] - curr[1]).abs() > 0.01
-                            || (prev[2] - curr[2]).abs() > 0.01
-                            || (prev[3] - curr[3]).abs() > 0.01;
-                        let focus_touched = focus_changed
-                            && (self.prev_focused == Some(node)
-                                || context.focused_node() == Some(node));
-                        if moved || dirty_nodes.contains(&node) || focus_touched {
-                            change(prev, node);
-                            change(curr, node);
-                        }
-                    }
-                    None => change(curr, node),
-                }
-            }
-            for (&node, &prev) in &self.prev_ink {
-                if !curr_ink.contains_key(&node) {
-                    change(prev, node);
-                }
-            }
-            let sb_v = RenderCommandKind::ScrollbarV as u8;
-            let sb_h = RenderCommandKind::ScrollbarH as u8;
-            for &key @ (node, kind) in &curr_cmd_set {
-                if kind != sb_v
-                    && kind != sb_h
-                    && !self.prev_cmd_set.contains(&key)
-                    && let Some(&rect) = curr_ink.get(&node)
-                {
-                    change(rect, node);
-                }
-            }
-            for &key @ (node, kind) in &self.prev_cmd_set {
-                if kind != sb_v
-                    && kind != sb_h
-                    && !curr_cmd_set.contains(&key)
-                    && let Some(&rect) = self.prev_ink.get(&node)
-                {
-                    change(rect, node);
-                }
-            }
-            for (&key @ (node, _), &curr) in &curr_scrollbars {
-                match self.prev_scrollbars.get(&key) {
-                    Some(&prev) => {
-                        let moved = (prev.rect[0] - curr.rect[0]).abs() > 0.01
-                            || (prev.rect[1] - curr.rect[1]).abs() > 0.01
-                            || (prev.rect[2] - curr.rect[2]).abs() > 0.01
-                            || (prev.rect[3] - curr.rect[3]).abs() > 0.01;
-                        let scroll_changed = (prev.scroll - curr.scroll).abs() > 1e-4
-                            || (prev.content_len - curr.content_len).abs() > 0.01;
-                        if moved || scroll_changed || dirty_nodes.contains(&node) {
-                            change(prev.rect, node);
-                            change(curr.rect, node);
-                        }
-                    }
-                    None => change(curr.rect, node),
-                }
-            }
-            for (&key @ (node, _), &prev) in &self.prev_scrollbars {
-                if !curr_scrollbars.contains_key(&key) {
-                    change(prev.rect, node);
-                }
-            }
             for &(root, curr, dirty) in group_rects {
                 if dirty {
                     change(curr, root);
@@ -301,12 +315,7 @@ impl DamageTracker {
             spread(&mut changes);
         }
 
-        self.prev_ink = curr_ink;
-        self.prev_scrollbars = curr_scrollbars;
-        self.prev_order = curr_order;
-        self.prev_cmd_set = curr_cmd_set;
         self.prev_group_rects = curr_group_rects;
-        self.prev_layers = curr_layers;
         self.width = width;
         self.height = height;
         self.scale_factor = scale_factor;
@@ -346,8 +355,70 @@ impl DamageTracker {
     }
 }
 
+/// Adds to `changes` what is not in `now` as it was in `before`, or is of a
+/// node that is `touched`. Returns false when what both have is not in the same
+/// order.
+fn compare(
+    before: &[Painted],
+    now: &[Painted],
+    touched: impl Fn(Node) -> bool,
+    changes: &mut Vec<Change>,
+) -> bool {
+    let pair = |was: &Painted, is: &Painted, changes: &mut Vec<Change>| {
+        if !was.looks_like(is) || touched(is.key.0) {
+            was.give_way(is, changes);
+        }
+    };
+    // Most often the commands are the same ones, or some came or went in one
+    // place.
+    let same = |(was, is): &(&Painted, &Painted)| was.key == is.key;
+    let start = before.iter().zip(now).take_while(same).count();
+    let ends = before[start..].iter().rev().zip(now[start..].iter().rev());
+    let end = ends.take_while(same).count();
+    for (was, is) in before[..start].iter().zip(now) {
+        pair(was, is, changes);
+    }
+    let (gone, come) = (before.len() - end, now.len() - end);
+    for (was, is) in before[gone..].iter().zip(&now[come..]) {
+        pair(was, is, changes);
+    }
+
+    let (before, now) = (&before[start..gone], &now[start..come]);
+    let mut index: HashMap<Key, usize, FixedState> = HashMap::default();
+    index.extend(before.iter().map(|p| p.key).zip(0..));
+    let mut matched = vec![false; before.len()];
+    let mut last = None;
+    let mut in_order = true;
+    for is in now {
+        match index.get(&is.key) {
+            Some(&i) => {
+                matched[i] = true;
+                pair(&before[i], is, changes);
+                // What does not show in both may be anywhere.
+                if before[i].rect.is_some() && is.rect.is_some() {
+                    in_order &= last < Some(i);
+                    last = Some(i);
+                }
+            }
+            None => is.show(changes),
+        }
+    }
+    for (was, matched) in before.iter().zip(matched) {
+        if !matched {
+            was.show(changes);
+        }
+    }
+    in_order
+}
+
+/// The few rectangles to draw again for `changes`.
 fn coalesce_rects(changes: &[Change], width: u32, height: u32) -> Vec<DamageRect> {
-    let mut rects: Vec<DamageRect> = Vec::with_capacity(changes.len());
+    /// How many are kept apart while more come in: each new one is compared
+    /// with all of these.
+    const MAX_APART: usize = 12;
+    const MAX_RECTS: usize = 4;
+
+    let mut rects: Vec<DamageRect> = Vec::with_capacity(MAX_APART + 1);
     for Change { rect: r, .. } in changes {
         let x0 = (r[0] - 2.0).floor().clamp(0.0, width as f32) as u32;
         let y0 = (r[1] - 2.0).floor().clamp(0.0, height as f32) as u32;
@@ -356,46 +427,44 @@ fn coalesce_rects(changes: &[Change], width: u32, height: u32) -> Vec<DamageRect
         let w = x1.saturating_sub(x0);
         let h = y1.saturating_sub(y0);
         if w > 0 && h > 0 {
-            rects.push(DamageRect { x: x0, y: y0, w, h });
-        }
-    }
-
-    // Merge overlapping or nearby (<= 16px) rects.
-    let mut merged = true;
-    while merged {
-        merged = false;
-        'outer: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                if near_or_overlap(rects[i], rects[j], 16) {
-                    rects[i] = union_damage(rects[i], rects[j]);
-                    rects.swap_remove(j);
-                    merged = true;
-                    break 'outer;
-                }
+            add_rect(&mut rects, DamageRect { x: x0, y: y0, w, h });
+            if rects.len() > MAX_APART {
+                merge_closest(&mut rects);
             }
         }
     }
-
-    // Cap at 4 rects by greedily merging the pair with minimum area growth.
-    while rects.len() > 4 {
-        let mut best_pair = (0, 1);
-        let mut best_cost = u64::MAX;
-        for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                let u = union_damage(rects[i], rects[j]);
-                let cost = u.area().saturating_sub(rects[i].area() + rects[j].area());
-                if cost < best_cost {
-                    best_cost = cost;
-                    best_pair = (i, j);
-                }
-            }
-        }
-        let (i, j) = best_pair;
-        rects[i] = union_damage(rects[i], rects[j]);
-        rects.swap_remove(j);
+    while rects.len() > MAX_RECTS {
+        merge_closest(&mut rects);
     }
-
     rects
+}
+
+/// Adds `rect`, merged with those that overlap it or are close (<= 16px).
+fn add_rect(rects: &mut Vec<DamageRect>, mut rect: DamageRect) {
+    while let Some(i) = rects.iter().position(|&r| near_or_overlap(r, rect, 16)) {
+        rect = union_damage(rects.swap_remove(i), rect);
+    }
+    rects.push(rect);
+}
+
+/// Merges the two whose union adds the least area.
+fn merge_closest(rects: &mut Vec<DamageRect>) {
+    let mut best_pair = (0, 1);
+    let mut best_cost = u64::MAX;
+    for i in 0..rects.len() {
+        for j in (i + 1)..rects.len() {
+            let u = union_damage(rects[i], rects[j]);
+            let cost = u.area().saturating_sub(rects[i].area() + rects[j].area());
+            if cost < best_cost {
+                best_cost = cost;
+                best_pair = (i, j);
+            }
+        }
+    }
+    let (i, j) = best_pair;
+    let second = rects.swap_remove(j);
+    let first = rects.swap_remove(i);
+    add_rect(rects, union_damage(first, second));
 }
 
 #[inline]

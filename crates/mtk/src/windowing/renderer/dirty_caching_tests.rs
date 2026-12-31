@@ -817,6 +817,7 @@ impl OffscreenReferencePipe {
                 cmd_layers: &layers.of_commands,
                 dirty_nodes: &dirty_nodes,
                 group_rects: &group_rects,
+                kept: self.last_patched,
             },
             &mut self.glass,
             &mut self.scene,
@@ -3805,4 +3806,81 @@ fn test_random_changes_around_glass_match_uncached() {
     // Or this tests nothing.
     assert!(partial > 100, "{partial}");
     assert!(blurred_partly > 40, "{blurred_partly}");
+}
+
+/// Boxes that change, whether the others are kept or built again, leave nothing
+/// behind; and only they are drawn again.
+#[test]
+fn test_kept_scene_damage_matches_uncached() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (300u32, 200u32);
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    let card = put_box(
+        &mut ctx,
+        root,
+        [20.0, 20.0, 60.0, 50.0],
+        Style::new().bg_color(Color::green),
+    );
+    let caret = put_box(
+        &mut ctx,
+        card,
+        [10.0, 10.0, 2.0, 20.0],
+        Style::new().bg_color(Color::red),
+    );
+    let other = put_box(
+        &mut ctx,
+        root,
+        [200.0, 120.0, 30.0, 30.0],
+        Style::new().bg_color(Color::blue),
+    );
+    let mut check = |ctx: &mut Context, name: &str| {
+        let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+        let a = cached.render(ctx).0;
+        ctx.dirty_effects = effects;
+        ctx.dirty_text = texts;
+        let b = uncached.render(ctx).0;
+        let worst = largest_difference(&a, &b);
+        assert!(worst <= 1, "{name}: {worst}");
+        (cached.last_patched, cached.last_damage_pct)
+    };
+    for _ in 0..2 {
+        check(&mut ctx, "start");
+    }
+    let mut small = 0;
+    for turn in 0..3 {
+        for step in 0..12 {
+            match step {
+                // The boxes are kept.
+                8 => caret.update_effects(&mut ctx, |e| e.background = Color::blue.into()),
+                9 => card.update_effects(&mut ctx, |e| e.background = Color::red.into()),
+                10 => other.update_effects(&mut ctx, |e| e.opacity = 0.5),
+                11 => other.update_effects(&mut ctx, |e| e.opacity = 1.0),
+                // They are built again.
+                0 => caret.update_effects(&mut ctx, |e| e.background = Color::transparent.into()),
+                1 => caret.update_effects(&mut ctx, |e| e.background = Color::red.into()),
+                2 => other.update_effects(&mut ctx, |e| {
+                    e.box_shadow.color = Color::black;
+                    e.box_shadow.blur_radius = crate::Length::Px(12.0);
+                }),
+                3 => other.update_effects(&mut ctx, |e| e.box_shadow.color.a = 0.0),
+                4 => card.update_effects(&mut ctx, |e| e.opacity = 0.0),
+                5 => card.update_effects(&mut ctx, |e| e.opacity = 1.0),
+                6 => {
+                    ctx.request_focus(other);
+                }
+                _ => {
+                    ctx.request_focus(card);
+                }
+            }
+            let (patched, drawn) = check(&mut ctx, &format!("turn {turn}, step {step}"));
+            small += u32::from(patched && drawn > 0.0 && drawn < 20.0);
+        }
+    }
+    // Or this tests nothing.
+    assert!(small >= 6, "{small}");
 }

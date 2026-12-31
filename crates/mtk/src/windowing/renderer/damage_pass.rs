@@ -286,6 +286,9 @@ pub(super) struct Changed<'a> {
     pub cmd_layers: &'a [usize],
     pub dirty_nodes: &'a std::collections::HashSet<crate::Node>,
     pub group_rects: &'a [(crate::Node, [f32; 4], bool)],
+    /// Whether the boxes were kept from the last frame: only `dirty_nodes` may
+    /// look different.
+    pub kept: bool,
 }
 
 /// What [`draw_page`] had to draw.
@@ -327,6 +330,7 @@ pub(super) fn draw_page(
         changed.context.scale_factor.max(0.1),
         from.atlas_generation,
         from.no_cache,
+        changed.kept,
         |changes| tiles = glass.spread(page, changes),
     );
 

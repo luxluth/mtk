@@ -939,7 +939,7 @@ pub struct TextNode {
     pub cache: Option<CachedTextMeasurement>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RenderCommandKind {
     DrawQuad,
     Text,

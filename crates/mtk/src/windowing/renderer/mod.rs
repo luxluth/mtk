@@ -566,7 +566,7 @@ impl Renderer {
         self.timings.blur_groups_cached += patched.blur_cached;
         self.count_quads(&scratch.quads);
         let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
-        self.draw_damaged(frame, scratch, &group_rects, encoder);
+        self.draw_damaged(frame, scratch, &group_rects, true, encoder);
         true
     }
 
@@ -628,7 +628,7 @@ impl Renderer {
                 self.resource_topology_rev,
             );
         }
-        self.draw_damaged(frame, scratch, &group_rects, encoder);
+        self.draw_damaged(frame, scratch, &group_rects, false, encoder);
     }
 
     /// Prepares the batches of the blurred groups whose texture is out of date.
@@ -682,6 +682,7 @@ impl Renderer {
         frame: &Frame<'_>,
         scratch: &mut Scratch,
         group_rects: &[(crate::Node, [f32; 4], bool)],
+        kept: bool,
         encoder: &mut wgpu::CommandEncoder,
     ) {
         compute_layer_bounds(
@@ -714,6 +715,7 @@ impl Renderer {
                 cmd_layers: &scratch.layers.of_commands,
                 dirty_nodes: frame.dirty_nodes,
                 group_rects,
+                kept,
             },
             &mut self.glass,
             &mut self.scene,

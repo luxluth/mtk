@@ -57,6 +57,7 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::WarmScene
@@ -74,6 +75,7 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
             200,
             1.0,
             1,
+            false,
             false,
             |_| ()
         ),
@@ -95,6 +97,7 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::FullDirect
@@ -110,6 +113,7 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
             200,
             1.0,
             1,
+            false,
             false,
             |_| ()
         ),
@@ -131,6 +135,7 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::WarmScene
@@ -146,6 +151,7 @@ fn test_stable_focus_and_full_direct_no_ping_pong() {
             200,
             1.0,
             1,
+            false,
             false,
             |_| ()
         ),
@@ -194,6 +200,7 @@ fn test_transparent_container_dirty_effects_does_not_damage() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::WarmScene
@@ -212,6 +219,7 @@ fn test_transparent_container_dirty_effects_does_not_damage() {
             200,
             1.0,
             1,
+            false,
             false,
             |_| ()
         ),
@@ -276,6 +284,7 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::WarmScene
@@ -303,6 +312,7 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::Partial(_)
@@ -323,6 +333,7 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::Partial(_)
@@ -342,6 +353,7 @@ fn test_add_remove_without_reorder_stays_partial_and_swap_warms_scene() {
             200,
             1.0,
             1,
+            false,
             false,
             |_| ()
         ),
@@ -404,6 +416,7 @@ fn test_scrollbar_scroll_damages_only_scrollbar_strip() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::WarmScene
@@ -421,6 +434,7 @@ fn test_scrollbar_scroll_damages_only_scrollbar_strip() {
         200,
         1.0,
         1,
+        false,
         false,
         |_| (),
     );
@@ -499,6 +513,7 @@ fn test_zero_opacity_subtree_and_scrollbar_culled_from_damage() {
             1.0,
             1,
             false,
+            false,
             |_| ()
         ),
         DamageDecision::WarmScene
@@ -519,6 +534,7 @@ fn test_zero_opacity_subtree_and_scrollbar_culled_from_damage() {
             200,
             1.0,
             1,
+            false,
             false,
             |_| ()
         ),
