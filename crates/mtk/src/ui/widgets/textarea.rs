@@ -120,12 +120,12 @@ impl TextArea {
 
         // Its text is all that changes: it is copied only then.
         if let Some(told) = ctx.get_accessible(element.node)
-            && told.value.as_deref() == Some(element.editor.text())
+            && told.value.as_ref() == Some(element.editor.shared_text())
         {
             return;
         }
         let a11y_info = AccessibleInfo::new(accesskit::Role::MultilineTextInput)
-            .with_value(element.editor.text())
+            .with_shared_value(element.editor.shared_text())
             .with_action(accesskit::Action::Focus)
             .with_action(accesskit::Action::SetValue);
         ctx.set_accessible(element.node, a11y_info);

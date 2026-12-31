@@ -69,8 +69,13 @@ pub fn build_tree_update(ctx: &mut Context, is_full: bool) -> TreeUpdate {
             }
             // A label is read from its value (see below).
             let value = match info.role {
-                Role::Label => info.value.as_deref().or(label).or(own_text),
-                _ => info.value.as_deref(),
+                Role::Label => info
+                    .value
+                    .as_ref()
+                    .map(|value| value.as_str())
+                    .or(label)
+                    .or(own_text),
+                _ => info.value.as_ref().map(|value| value.as_str()),
             };
             if let Some(value) = value {
                 n.set_value(value);

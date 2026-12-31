@@ -1,11 +1,12 @@
 use accesskit::{Action, Role};
+use std::sync::Arc;
 
 /// Semantic accessibility metadata attached to an MTK layout node.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AccessibleInfo {
     pub role: Role,
     pub label: Option<String>,
-    pub value: Option<String>,
+    pub value: Option<Arc<String>>,
     pub description: Option<String>,
     pub disabled: bool,
     pub hidden: bool,
@@ -42,7 +43,13 @@ impl AccessibleInfo {
     }
 
     pub fn with_value(mut self, value: impl Into<String>) -> Self {
-        self.value = Some(value.into());
+        self.value = Some(Arc::new(value.into()));
+        self
+    }
+
+    /// [`with_value`](Self::with_value), without a copy.
+    pub(crate) fn with_shared_value(mut self, value: &Arc<String>) -> Self {
+        self.value = Some(value.clone());
         self
     }
 

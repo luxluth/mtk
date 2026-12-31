@@ -128,6 +128,7 @@ impl PlacedLine<'_> {
 pub struct Paragraphs {
     /// Never empty: a text without a letter has an empty one.
     all: Vec<Paragraph>,
+    has_spans: bool,
     pub width: f32,
     pub height: f32,
 }
@@ -281,7 +282,7 @@ impl Paragraphs {
 const STEP: usize = 64;
 
 /// How many bytes two texts have in common, from their start.
-fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let steps = a.as_chunks::<STEP>().0.iter().zip(b.as_chunks::<STEP>().0);
     let at = steps.take_while(|(a, b)| a == b).count() * STEP;
     let rest = a[at..].iter().zip(&b[at..]);
@@ -289,7 +290,7 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
 }
 
 /// How many bytes two texts have in common, up to their end.
-fn common_suffix(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     let (a_steps, b_steps) = (a.as_rchunks::<STEP>().1, b.as_rchunks::<STEP>().1);
     let steps = a_steps.iter().rev().zip(b_steps.iter().rev());
     let at = steps.take_while(|(a, b)| a == b).count() * STEP;
@@ -321,8 +322,12 @@ struct Known<'a> {
 impl<'a> Known<'a> {
     fn new(old: &'a Old<'a>, text: &str) -> Self {
         let (a, b) = (old.text.as_bytes(), text.as_bytes());
-        let prefix = common_prefix(a, b);
-        let is_same = prefix == a.len() && prefix == b.len();
+        let is_same = super::same(old.text, text);
+        let prefix = if is_same {
+            a.len()
+        } else {
+            common_prefix(a, b)
+        };
         Self {
             old,
             at: 0,
@@ -334,6 +339,27 @@ impl<'a> Known<'a> {
             },
             shift: a.len() as isize - b.len() as isize,
         }
+    }
+
+    /// How many paragraphs both texts start with, and from which one of the old
+    /// they are the same up to the end.
+    fn ends(&self, text: &str) -> (usize, usize) {
+        let all = &self.old.layout.all;
+        let mut head = all.partition_point(|p| p.follows && p.range.end <= self.prefix);
+        // The last one is not like those before it.
+        if head > 0 && all[head - 1].range.end == text.len() {
+            head -= 1;
+        }
+        let head_end = head.checked_sub(1).map_or(0, |i| all[i].range.end);
+        // Where one starts in the new text.
+        let start = |p: &Paragraph| p.range.start.checked_add_signed(-self.shift);
+        let mut tail = all.partition_point(|p| start(p).is_none_or(|at| at < self.suffix));
+        while let Some(at) = all.get(tail).and_then(start)
+            && (at < head_end || (at > 0 && text.as_bytes()[at - 1] != b'\n'))
+        {
+            tail += 1;
+        }
+        (head, tail)
     }
 
     fn find(&mut self, range: &Range<usize>, spans_hash: u64) -> Option<&'a Paragraph> {
@@ -395,18 +421,33 @@ impl TextContext {
         spans: &[TextSpan<()>],
         old: &[Old<'_>],
     ) -> Paragraphs {
+        let mut known: Vec<_> = old.iter().map(|old| Known::new(old, text)).collect();
+        // Most of an edited text is taken as it is: only what is between both
+        // ends is looked at. With spans, each paragraph has its own to compare.
+        let same_room = known.iter().find(|known| known.old.same_room);
+        let kept = same_room.filter(|k| spans.is_empty() && !k.old.layout.has_spans);
+        let (head, tail, shift) = kept.map_or((&[][..], &[][..], 0), |known| {
+            let (head, tail) = known.ends(text);
+            let all = &known.old.layout.all;
+            (&all[..head], &all[tail..], -known.shift)
+        });
+        let first = head.last().map_or(0, |p| p.range.end);
+        let end = tail
+            .first()
+            .and_then(|p| p.range.start.checked_add_signed(shift))
+            .unwrap_or(text.len());
+
         let mut ranges = Vec::new();
-        let mut start = 0;
-        for paragraph in text.split_inclusive('\n') {
+        let mut start = first;
+        for paragraph in text[first..end].split_inclusive('\n') {
             ranges.push(start..start + paragraph.len());
             start += paragraph.len();
         }
-        if ranges.is_empty() {
+        if text.is_empty() {
             ranges.push(0..0);
         }
 
         let count = ranges.len();
-        let mut known: Vec<_> = old.iter().map(|old| Known::new(old, text)).collect();
         let parts = spans_by_paragraph(&ranges, spans);
         let mut parts = parts.into_iter().peekable();
         let mut all = Vec::with_capacity(count);
@@ -420,7 +461,7 @@ impl TextContext {
                 own_spans.push(span);
             }
             let spans_hash = hash_spans(&own_spans);
-            let follows = i + 1 < count;
+            let follows = i + 1 < count || !tail.is_empty();
             let mut shaped = None;
             let found = known.iter_mut().find_map(|known| {
                 let found = known.find(&range, spans_hash)?;
@@ -459,28 +500,38 @@ impl TextContext {
 
         let layouts = self.run(&jobs, style, max_advance);
         let mut wanted = wanted.into_iter();
-        let (mut width, mut y, mut first_line) = (0.0f32, 0.0f64, 0);
-        let mut all: Vec<Paragraph> = all
-            .into_iter()
-            .map(|found| {
-                let mut p = found.unwrap_or_else(|| {
-                    let (job, range, spans_hash, follows) = wanted.next().expect("one for each");
-                    Paragraph::new(layouts[job].clone(), range, spans_hash, follows)
-                });
-                p.x = 0.0;
-                // Whole pixels, as parley places lines.
-                p.y = y.round() as f32;
-                p.first_line = first_line;
-                width = width.max(p.width);
-                y += p.height as f64;
-                first_line += p.lines;
-                p
+        let middle = all.into_iter().map(|found| {
+            found.unwrap_or_else(|| {
+                let (job, range, spans_hash, follows) = wanted.next().expect("one for each");
+                Paragraph::new(layouts[job].clone(), range, spans_hash, follows)
             })
-            .collect();
+        });
+        let moved = |p: &Paragraph| {
+            let by = |at: usize| at.wrapping_add_signed(shift);
+            Paragraph {
+                range: by(p.range.start)..by(p.range.end),
+                ..p.clone()
+            }
+        };
+        let mut all = Vec::with_capacity(head.len() + count + tail.len());
+        all.extend_from_slice(head);
+        all.extend(middle);
+        all.extend(tail.iter().map(moved));
+
+        let (mut width, mut y, mut first_line) = (0.0f32, 0.0f64, 0);
+        for p in &mut all {
+            p.x = 0.0;
+            // Whole pixels, as parley places lines.
+            p.y = y.round() as f32;
+            p.first_line = first_line;
+            width = width.max(p.width);
+            y += p.height as f64;
+            first_line += p.lines;
+        }
 
         // Lines that wrap are placed in the whole width already, others in
         // the widest of their own paragraph.
-        if max_advance.is_none() && count > 1 {
+        if max_advance.is_none() && all.len() > 1 {
             for p in &mut all {
                 let room = width - p.width;
                 p.x = match line_alignment(style) {
@@ -493,6 +544,7 @@ impl TextContext {
         }
         Paragraphs {
             all,
+            has_spans: !spans.is_empty(),
             width,
             height: y as f32,
         }

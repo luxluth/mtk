@@ -40,7 +40,7 @@ fn test_accessible_info_builder() {
 
     assert_eq!(info.role, Role::Button);
     assert_eq!(info.label.as_deref(), Some("Submit"));
-    assert_eq!(info.value.as_deref(), Some("Form Value"));
+    assert_eq!(info.value.unwrap().as_str(), "Form Value");
     assert_eq!(info.description.as_deref(), Some("Submits user details"));
     assert!(!info.disabled);
     assert_eq!(info.toggled, Some(true));

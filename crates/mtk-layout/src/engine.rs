@@ -662,6 +662,16 @@ impl LayoutEngine {
         text: String,
         userdata: Option<Box<dyn std::any::Any>>,
     ) {
+        self.set_shared_text(node, text.into(), userdata);
+    }
+
+    /// [`set_text`](Self::set_text) with a text that others hold too.
+    pub fn set_shared_text(
+        &mut self,
+        node: NodeId,
+        text: std::sync::Arc<String>,
+        userdata: Option<Box<dyn std::any::Any>>,
+    ) {
         if self.is_valid(node) {
             self.texts.insert(
                 node,

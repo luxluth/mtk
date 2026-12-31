@@ -240,21 +240,28 @@ fn paragraphs_are_as_the_whole_text() {
 fn an_edit_is_as_a_new_text() {
     let mut cx = TextContext::new();
     let mut random = Random(0x1234_5678_9abc_def1);
-    for _ in 0..40 {
+    for round in 0..80 {
         let style = random.style();
         let room = [None, Some(100.0)][random.below(2)];
         let mut text = random.text(WORDS, 60);
-        let mut spans = random.spans(&text);
+        // Half of them without spans: both ends are then taken at once.
+        let has_spans = round % 2 == 0;
+        let mut spans = Vec::new();
         let mut kept = cx.lay_out(&text, &style, room, &spans, &[]);
         for edit in 0..25 {
             let before = text.clone();
             let (a, b) = (random.place(&text), random.place(&text));
             // Mostly small ones.
-            let end = if edit % 5 == 0 { a.max(b) } else { a.min(b) };
-            let count = random.below(4);
+            let next = text[a.min(b)..].chars().next().map_or(0, char::len_utf8);
+            let end = match edit % 5 {
+                0 => a.max(b),
+                1 | 2 => a.min(b) + next,
+                _ => a.min(b),
+            };
+            let count = if edit % 5 == 1 { 0 } else { random.below(4) };
             let with = random.text(WORDS, count);
             text.replace_range(a.min(b)..end, &with);
-            if edit % 3 == 0 {
+            if has_spans && edit % 3 == 0 {
                 spans = random.spans(&text);
             }
             spans.retain(|s| text.get(s.range.clone()).is_some());

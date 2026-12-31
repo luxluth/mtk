@@ -93,14 +93,14 @@ fn test_editor_ime() {
 
     // Start composing "world"
     editor.set_ime_preedit("worl".to_string(), None);
-    assert_eq!(editor.display_text(), "hello worl");
+    assert_eq!(*editor.display_text(), "hello worl");
     assert_eq!(editor.preedit_range(), Some((6, 10)));
     assert_eq!(editor.text(), "hello "); // Underlying text unchanged
     assert_eq!(editor.cursor(), 6); // Cursor unchanged
 
     // Commit the composition
     editor.commit_ime("world");
-    assert_eq!(editor.display_text(), "hello world");
+    assert_eq!(*editor.display_text(), "hello world");
     assert_eq!(editor.text(), "hello world");
     assert_eq!(editor.preedit_range(), None);
     assert_eq!(editor.cursor(), 11);
@@ -124,7 +124,7 @@ fn test_editor_selection_replacement() {
     assert_eq!(editor.selection(), Some((0, 1)));
     editor.set_ime_preedit("ni".to_string(), None);
     assert_eq!(editor.text(), ""); // Selected text 'a' deleted immediately
-    assert_eq!(editor.display_text(), "ni");
+    assert_eq!(*editor.display_text(), "ni");
     assert_eq!(editor.selection(), None);
 }
 
@@ -250,4 +250,77 @@ fn test_a_word_of_one_letter_is_stepped_over_alone() {
     editor.set_text("ab c");
     editor.delete_word_backward();
     assert_eq!(editor.text(), "ab ");
+}
+
+/// Undoing goes back through every state there was, whatever changed it, and
+/// redoing comes back the same way.
+#[test]
+fn test_undo_goes_back_through_every_state() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..200 {
+        let mut editor = Editor::new();
+        let mut states = vec![String::new()];
+        for _ in 0..100 {
+            match below(14) {
+                0 => editor.insert("été 🙂\n"),
+                1 => editor.delete_backward(),
+                2 => editor.delete_forward(),
+                3 => editor.delete_word_backward(),
+                4 => editor.delete_word_forward(),
+                5 => editor.move_left(below(2) == 0),
+                6 => editor.move_word_right(below(2) == 0),
+                7 => editor.move_line_start(below(2) == 0),
+                8 => editor.insert_newline(),
+                9 => {
+                    editor.set_ime_preedit("ê".into(), None);
+                    // What was selected is gone already.
+                    states.push(editor.text().to_string());
+                    editor.commit_ime("ê");
+                }
+                10 => {
+                    editor.push_checkpoint();
+                    editor.set_text(["", "new été", "néw 🙃"][below(3)]);
+                }
+                _ => editor.insert_char(['a', 'é', ' ', '🙂'][below(4)]),
+            }
+            if editor.text() != states[states.len() - 1] {
+                states.push(editor.text().to_string());
+            }
+        }
+        let last = editor.text().to_string();
+        let mut undone = 0;
+        let mut at = states.len();
+        while editor.undo() {
+            undone += 1;
+            let found = states[..at].iter().rposition(|s| s == editor.text());
+            at = found.expect("a state from before") + 1;
+        }
+        assert_eq!(editor.text(), "");
+        for _ in 0..undone {
+            assert!(editor.redo());
+        }
+        assert!(!editor.redo());
+        assert_eq!(editor.text(), last);
+    }
+}
+
+/// A step only holds what changed.
+#[test]
+fn test_undo_does_not_keep_the_text() {
+    let mut editor = Editor::new();
+    editor.set_text(&"some words\n".repeat(10_000));
+    for _ in 0..50 {
+        editor.insert("word");
+        editor.insert_char(' ');
+        editor.delete_backward();
+    }
+    let edits = editor.undo_stack.iter().flat_map(|step| &step.edits);
+    let kept: usize = edits.map(|e| e.removed.len() + e.inserted.len()).sum();
+    assert!(kept < 1000, "{kept} bytes");
 }

@@ -1,8 +1,22 @@
-use std::borrow::Cow;
+use crate::text::{common_prefix, common_suffix};
+use std::ops::Range;
+use std::sync::Arc;
 
+/// Undo steps kept.
+const HISTORY: usize = 128;
+
+/// Bytes of the text that were replaced with others.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EditSnapshot {
-    text: String,
+struct Edit {
+    at: usize,
+    removed: String,
+    inserted: String,
+}
+
+/// What changed since a checkpoint, and where the caret was at it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Step {
+    edits: Vec<Edit>,
     cursor: usize,
     selection_anchor: Option<usize>,
 }
@@ -13,8 +27,9 @@ struct EditSnapshot {
 /// such as insertions and backspace/delete operations. It is completely decoupled from rendering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Editor {
-    /// The underlying text buffer.
-    text: String,
+    /// The underlying text buffer. What shows it shares it, and an edit copies
+    /// it once while they do.
+    text: Arc<String>,
     /// The current byte-index of the cursor within the text buffer.
     cursor: usize,
     /// The byte-index where a text selection began. If [None], no text is currently selected.
@@ -25,9 +40,9 @@ pub struct Editor {
     /// Target column offset preserved when navigating vertically across lines of varying length.
     preferred_col: Option<usize>,
     /// Undo history stack.
-    undo_stack: Vec<EditSnapshot>,
+    undo_stack: Vec<Step>,
     /// Redo history stack.
-    redo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<Step>,
     /// Tracks if continuous typing is being grouped into a single undo step.
     in_typing_group: bool,
 }
@@ -42,7 +57,7 @@ impl Editor {
     /// Creates a new, empty `Editor` state.
     pub fn new() -> Self {
         Self {
-            text: String::new(),
+            text: Arc::default(),
             cursor: 0,
             selection_anchor: None,
             ime_preedit: None,
@@ -55,62 +70,86 @@ impl Editor {
 
     /// Pushes an undo checkpoint before mutating state.
     fn push_undo_checkpoint(&mut self) {
-        let snapshot = EditSnapshot {
-            text: self.text.clone(),
-            cursor: self.cursor,
-            selection_anchor: self.selection_anchor,
-        };
-        if self.undo_stack.last() != Some(&snapshot) {
-            self.undo_stack.push(snapshot);
-            if self.undo_stack.len() > 128 {
+        let step = self.step(Vec::new());
+        // Nothing changed since the last one.
+        if self.undo_stack.last() != Some(&step) {
+            self.undo_stack.push(step);
+            if self.undo_stack.len() > HISTORY {
                 self.undo_stack.remove(0);
             }
             self.redo_stack.clear();
         }
     }
 
+    /// A step with the caret as it is.
+    fn step(&self, edits: Vec<Edit>) -> Step {
+        Step {
+            edits,
+            cursor: self.cursor,
+            selection_anchor: self.selection_anchor,
+        }
+    }
+
+    /// Every change of the text goes through here, to be undone.
+    fn replace(&mut self, range: Range<usize>, with: &str) {
+        if range.is_empty() && with.is_empty() {
+            return;
+        }
+        // What was undone is of a text that is no more.
+        self.redo_stack.clear();
+        if let Some(step) = self.undo_stack.last_mut() {
+            match step.edits.last_mut() {
+                // Typing goes on where it was.
+                Some(last) if range.is_empty() && last.at + last.inserted.len() == range.start => {
+                    last.inserted.push_str(with);
+                }
+                _ => step.edits.push(Edit {
+                    at: range.start,
+                    removed: self.text[range.clone()].to_string(),
+                    inserted: with.to_string(),
+                }),
+            }
+        }
+        Arc::make_mut(&mut self.text).replace_range(range, with);
+    }
+
+    fn restore(&mut self, cursor: usize, selection_anchor: Option<usize>) {
+        self.cursor = cursor.min(self.text.len());
+        self.selection_anchor = selection_anchor.map(|a| a.min(self.text.len()));
+        self.preferred_col = None;
+        self.ime_preedit = None;
+    }
+
     /// Reverts the text buffer to the previous undo checkpoint.
     /// Returns `true` if an undo was performed, or `false` if the undo stack was empty.
     pub fn undo(&mut self) -> bool {
         self.in_typing_group = false;
-        if let Some(prev) = self.undo_stack.pop() {
-            let current = EditSnapshot {
-                text: self.text.clone(),
-                cursor: self.cursor,
-                selection_anchor: self.selection_anchor,
-            };
-            self.redo_stack.push(current);
-            self.text = prev.text;
-            self.cursor = prev.cursor.min(self.text.len());
-            self.selection_anchor = prev.selection_anchor.map(|a| a.min(self.text.len()));
-            self.preferred_col = None;
-            self.ime_preedit = None;
-            true
-        } else {
-            false
+        let Some(step) = self.undo_stack.pop() else {
+            return false;
+        };
+        let text = Arc::make_mut(&mut self.text);
+        for edit in step.edits.iter().rev() {
+            text.replace_range(edit.at..edit.at + edit.inserted.len(), &edit.removed);
         }
+        self.redo_stack.push(self.step(step.edits));
+        self.restore(step.cursor, step.selection_anchor);
+        true
     }
 
     /// Reapplies a previously undone change from the redo stack.
     /// Returns `true` if a redo was performed, or `false` if the redo stack was empty.
     pub fn redo(&mut self) -> bool {
         self.in_typing_group = false;
-        if let Some(next) = self.redo_stack.pop() {
-            let current = EditSnapshot {
-                text: self.text.clone(),
-                cursor: self.cursor,
-                selection_anchor: self.selection_anchor,
-            };
-            self.undo_stack.push(current);
-            self.text = next.text;
-            self.cursor = next.cursor.min(self.text.len());
-            self.selection_anchor = next.selection_anchor.map(|a| a.min(self.text.len()));
-            self.preferred_col = None;
-            self.ime_preedit = None;
-            true
-        } else {
-            false
+        let Some(step) = self.redo_stack.pop() else {
+            return false;
+        };
+        let text = Arc::make_mut(&mut self.text);
+        for edit in &step.edits {
+            text.replace_range(edit.at..edit.at + edit.removed.len(), &edit.inserted);
         }
+        self.undo_stack.push(self.step(step.edits));
+        self.restore(step.cursor, step.selection_anchor);
+        true
     }
 
     /// Returns `true` if there are undo steps available in the history stack.
@@ -143,16 +182,20 @@ impl Editor {
 
     /// Returns the text to be displayed on screen, which includes any active IME preedit text
     /// temporarily inserted at the cursor position.
-    pub fn display_text(&self) -> Cow<'_, str> {
-        if let Some((preedit_text, _)) = &self.ime_preedit {
-            let mut display = String::with_capacity(self.text.len() + preedit_text.len());
-            display.push_str(&self.text[..self.cursor]);
-            display.push_str(preedit_text);
-            display.push_str(&self.text[self.cursor..]);
-            display.into()
-        } else {
-            self.text.as_str().into()
-        }
+    pub fn display_text(&self) -> Arc<String> {
+        let Some((preedit_text, _)) = &self.ime_preedit else {
+            return self.text.clone();
+        };
+        let mut display = String::with_capacity(self.text.len() + preedit_text.len());
+        display.push_str(&self.text[..self.cursor]);
+        display.push_str(preedit_text);
+        display.push_str(&self.text[self.cursor..]);
+        display.into()
+    }
+
+    /// The text buffer, to share it without a copy.
+    pub(crate) fn shared_text(&self) -> &Arc<String> {
+        &self.text
     }
 
     /// Sets the active IME preedit state. If `text` is empty, the preedit state is cleared.
@@ -231,7 +274,21 @@ impl Editor {
     /// Replaces the entire text buffer with the given string, clearing any selection
     /// and moving the cursor to the end of the new text.
     pub fn set_text(&mut self, text: &str) {
-        self.text = text.to_string();
+        let (old, new) = (self.text.as_bytes(), text.as_bytes());
+        let mut start = common_prefix(old, new);
+        while !text.is_char_boundary(start) || !self.text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut same = common_suffix(&old[start..], &new[start..]);
+        while !text.is_char_boundary(text.len() - same)
+            || !self.text.is_char_boundary(self.text.len() - same)
+        {
+            same -= 1;
+        }
+        self.replace(
+            start..self.text.len() - same,
+            &text[start..text.len() - same],
+        );
         self.cursor = self.text.len();
         self.selection_anchor = None;
     }
@@ -261,7 +318,7 @@ impl Editor {
         self.push_undo_checkpoint();
         self.in_typing_group = false;
         self.delete_selection();
-        self.text.insert_str(self.cursor, text);
+        self.replace(self.cursor..self.cursor, text);
         self.cursor += text.len();
     }
 
@@ -281,7 +338,7 @@ impl Editor {
             self.push_undo_checkpoint();
             self.in_typing_group = false;
         }
-        self.text.insert(self.cursor, ch);
+        self.replace(self.cursor..self.cursor, ch.encode_utf8(&mut [0; 4]));
         self.cursor += ch.len_utf8();
     }
 
@@ -296,8 +353,8 @@ impl Editor {
         if self.cursor > 0 {
             let prev_char = self.text[..self.cursor].chars().next_back().unwrap();
             let len = prev_char.len_utf8();
+            self.replace(self.cursor - len..self.cursor, "");
             self.cursor -= len;
-            self.text.remove(self.cursor);
         }
     }
 
@@ -309,8 +366,8 @@ impl Editor {
         if self.delete_selection() {
             return;
         }
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
+        if let Some(next) = self.text[self.cursor..].chars().next() {
+            self.replace(self.cursor..self.cursor + next.len_utf8(), "");
         }
     }
 
@@ -326,7 +383,7 @@ impl Editor {
         self.step_word_left();
         let start = self.cursor;
         if start < end {
-            self.text.replace_range(start..end, "");
+            self.replace(start..end, "");
         }
     }
 
@@ -342,7 +399,7 @@ impl Editor {
         self.step_word_right();
         let end = self.cursor;
         if start < end {
-            self.text.replace_range(start..end, "");
+            self.replace(start..end, "");
             self.cursor = start; // Cursor stays at start, text shrinks
         }
     }
@@ -353,7 +410,7 @@ impl Editor {
         if let Some((start, end)) = self.selection()
             && start != end
         {
-            self.text.replace_range(start..end, "");
+            self.replace(start..end, "");
             self.cursor = start;
             self.selection_anchor = None;
             return true;
@@ -592,33 +649,31 @@ impl Editor {
     /// Moves the cursor to the beginning of the current line (Home key).
     pub fn move_line_start(&mut self, shift: bool) {
         self.preferred_col = None;
-        let (cur_line, _) = self.current_line_info();
-        if let Some((start, _)) = self.line_range(cur_line) {
-            if shift {
-                if self.selection_anchor.is_none() {
-                    self.selection_anchor = Some(self.cursor);
-                }
-            } else {
-                self.selection_anchor = None;
+        let start = self.text[..self.cursor].rfind('\n').map_or(0, |at| at + 1);
+        if shift {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
             }
-            self.cursor = start;
+        } else {
+            self.selection_anchor = None;
         }
+        self.cursor = start;
     }
 
     /// Moves the cursor to the end of the current line (End key).
     pub fn move_line_end(&mut self, shift: bool) {
         self.preferred_col = None;
-        let (cur_line, _) = self.current_line_info();
-        if let Some((_, end)) = self.line_range(cur_line) {
-            if shift {
-                if self.selection_anchor.is_none() {
-                    self.selection_anchor = Some(self.cursor);
-                }
-            } else {
-                self.selection_anchor = None;
+        let end = self.text[self.cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |at| self.cursor + at);
+        if shift {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = Some(self.cursor);
             }
-            self.cursor = end;
+        } else {
+            self.selection_anchor = None;
         }
+        self.cursor = end;
     }
 
     /// Moves the cursor up to the previous line (Up Arrow key), preserving preferred column width.

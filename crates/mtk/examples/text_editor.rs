@@ -56,7 +56,9 @@ impl Caret {
 }
 
 fn count_lines(text: &str) -> usize {
-    text.bytes().filter(|&b| b == b'\n').count() + 1
+    // By as many as a byte can count: many are then compared at once.
+    let ends = |part: &[u8]| part.iter().map(|&b| (b == b'\n') as u8).sum::<u8>() as usize;
+    text.as_bytes().chunks(255).map(ends).sum::<usize>() + 1
 }
 
 #[derive(Clone, Debug)]

@@ -3,6 +3,7 @@ mod paragraphs;
 mod shaping;
 
 pub use paragraphs::{Paragraph, Paragraphs, PlacedLine};
+pub(crate) use paragraphs::{common_prefix, common_suffix};
 
 use crate::Node;
 use crate::colors::Color;
@@ -275,7 +276,7 @@ use hashbrown::Equivalent;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TextLayoutCacheKey {
-    pub text: String,
+    pub text: Arc<String>,
     pub font_size_bits: u32,
     pub line_height_bits: u32,
     pub font_family: String,
@@ -340,7 +341,7 @@ impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
         self.same_shape(key)
             && self.inner_w_bits == key.inner_w_bits
             && self.spans_hash == key.spans_hash
-            && self.text == key.text
+            && same(self.text, &key.text)
     }
 }
 
@@ -364,8 +365,12 @@ impl TextLayoutLookupKey<'_> {
 
 impl<'a> TextLayoutLookupKey<'a> {
     pub fn to_cache_key(&self) -> TextLayoutCacheKey {
+        self.key_of(Arc::new(self.text.to_string()))
+    }
+
+    fn key_of(&self, text: Arc<String>) -> TextLayoutCacheKey {
         TextLayoutCacheKey {
-            text: self.text.to_string(),
+            text,
             font_size_bits: self.font_size_bits,
             line_height_bits: self.line_height_bits,
             font_family: self.font_family.to_string(),
@@ -417,6 +422,12 @@ impl TextLayoutCacheEntry {
     }
 }
 
+/// Whether two texts are the same. The very same one is not read: long ones
+/// are shared by what shows them.
+pub(crate) fn same(a: &str, b: &str) -> bool {
+    std::ptr::eq(a, b) || a == b
+}
+
 /// Bytes from which a text belongs to its node instead of being shared: it is
 /// seldom shown twice, and its layout takes some 50 times as many.
 const OWNED_LEN: usize = 1024;
@@ -441,6 +452,9 @@ pub struct TextContext {
     /// The layouts of each node with a long text, the last used at the end.
     /// The layout of an edited text takes the place of the one before.
     owned: hashbrown::HashMap<Node, Vec<(TextLayoutCacheKey, Arc<TextLayoutCacheEntry>)>>,
+    /// The long texts of nodes, as they are held elsewhere: their layouts hold
+    /// them too, instead of a copy.
+    offered: hashbrown::HashMap<Node, Arc<String>>,
     /// What font sizes in `rem`, viewport units or calcs refer to: the units
     /// of the last layout (`Context` keeps it up to date).
     pub units: crate::style::UnitContext,
@@ -457,6 +471,7 @@ impl TextContext {
             generation_capacity: 4096,
             current_bytes: 0,
             owned: hashbrown::HashMap::new(),
+            offered: hashbrown::HashMap::new(),
             units: crate::style::UnitContext::default(),
         }
     }
@@ -489,6 +504,16 @@ impl TextContext {
     /// Drops the layouts of a node that is gone.
     pub(crate) fn forget(&mut self, node: Node) {
         self.owned.remove(&node);
+        self.offered.remove(&node);
+    }
+
+    /// Tells which text `node` shows next, for its layout to share it.
+    pub(crate) fn offer(&mut self, node: Node, text: &Arc<String>) {
+        if text.len() >= OWNED_LEN {
+            self.offered.insert(node, text.clone());
+        } else if !self.offered.is_empty() {
+            self.offered.remove(&node);
+        }
     }
 
     /// Keeps a layout for every text like it to share.
@@ -634,7 +659,11 @@ impl TextContext {
             }
         });
 
-        let key = lookup_key.to_cache_key();
+        let offered = owner.and_then(|owner| self.offered.get(&owner));
+        let key = match offered.filter(|offered| same(offered, text)) {
+            Some(offered) => lookup_key.key_of(offered.clone()),
+            None => lookup_key.to_cache_key(),
+        };
         if let Some(owner) = owner {
             // The one it takes the place of, or else the oldest.
             let replaced = layouts.iter().position(|(k, _)| {
@@ -1024,16 +1053,16 @@ mod tests {
             !text_cx
                 .current_cache
                 .keys()
-                .any(|k| k.text == "Item 2" || k.text == "Item 3")
+                .any(|k| *k.text == "Item 2" || *k.text == "Item 3")
         );
         assert!(
             !text_cx
                 .previous_cache
                 .keys()
-                .any(|k| k.text == "Item 2" || k.text == "Item 3")
+                .any(|k| *k.text == "Item 2" || *k.text == "Item 3")
         );
         // But "Item 1" survived into previous_cache because it was promoted!
-        assert!(text_cx.previous_cache.keys().any(|k| k.text == "Item 1"));
+        assert!(text_cx.previous_cache.keys().any(|k| *k.text == "Item 1"));
     }
 
     /// Two texts that differ only by their line height are laid out apart, and

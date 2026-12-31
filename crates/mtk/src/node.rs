@@ -3,6 +3,7 @@ use crate::effects::Effects;
 use crate::layout::NodeId;
 use crate::style::{Computed, Constraints, ScrollbarStyle};
 use crate::{AccessibleInfo, Context};
+use std::sync::Arc;
 
 /// An opaque, generational handle representing a UI layout element.
 ///
@@ -364,11 +365,17 @@ impl Node {
     pub(crate) fn sync_text_info(
         &self,
         ctxt: &mut Context,
-        text: &str,
+        text: &Arc<String>,
         info: crate::TextRenderInfo,
     ) {
-        if ctxt.layout.get_text(self.0) != Some(text) {
-            self.set_text_with_userdata(ctxt, text, info);
+        let shown = ctxt.layout.get_text(self.0);
+        if !shown.is_some_and(|shown| crate::text::same(shown, text)) {
+            let mut text_context = ctxt.text_context.lock().unwrap();
+            text_context.offer(*self, text);
+            drop(text_context);
+            ctxt.layout
+                .set_shared_text(self.0, text.clone(), Some(Box::new(info)));
+            ctxt.dirty_text.insert(*self);
             return;
         }
         let old = self.get_text_userdata::<crate::TextRenderInfo>(ctxt);

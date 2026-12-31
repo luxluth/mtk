@@ -138,7 +138,7 @@ impl InputText {
                 ph_style.color.a
             };
             ph_style.color.a = base_alpha * 0.45;
-            (ph.as_str().into(), ph_style)
+            (ph.clone().into(), ph_style)
         } else {
             (display_text, base_text_style)
         };
@@ -174,7 +174,7 @@ impl InputText {
             .sync_text_info(ctx, &text_to_render, render_info);
 
         let mut a11y_info = AccessibleInfo::new(accesskit::Role::TextInput)
-            .with_value(element.editor.text())
+            .with_shared_value(element.editor.shared_text())
             .with_action(accesskit::Action::Focus)
             .with_action(accesskit::Action::SetValue);
         if let Some(ref ph) = self.placeholder {

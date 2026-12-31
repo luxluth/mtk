@@ -941,7 +941,7 @@ pub struct CachedTextMeasurement {
 
 #[derive(Default)]
 pub struct TextNode {
-    pub content: String,
+    pub content: std::sync::Arc<String>,
     pub userdata: Option<Box<dyn std::any::Any>>,
     pub cache: Option<CachedTextMeasurement>,
 }
