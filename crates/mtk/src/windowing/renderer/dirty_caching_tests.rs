@@ -248,6 +248,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             atlas.generation,
             false,
             &textures,
+            &text_batch.retained_ranges,
             &mut content_blur,
         );
         for (g, group) in plan.groups.iter().enumerate() {
@@ -538,12 +539,14 @@ impl OffscreenReferencePipe {
         };
         let pipelines = Pipelines::new(&device, &config);
         let atlas = Atlas::new(&device);
-        let text_batch = TextBatch::new(
+        let mut text_batch = TextBatch::new(
             &device,
             &pipelines.text_bind_group_layout,
             &atlas.view,
             &atlas.sampler,
         );
+        // Not the time a test takes: the next frame.
+        text_batch.zooms.settle_delay = std::time::Duration::ZERO;
         let quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
         let content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
         let scene = SceneTarget::new(
@@ -893,6 +896,7 @@ impl OffscreenReferencePipe {
                     self.atlas.generation,
                     self.no_cache,
                     &self.textures,
+                    &self.text_batch.retained_ranges,
                     &mut self.content_blur,
                 );
                 for (g, group) in plan.groups.iter().enumerate() {
@@ -3190,4 +3194,124 @@ fn test_faded_groups_match_uncached_across_mutations() {
     row.update_effects(&mut ctx, |e| e.opacity = 0.7);
     let (_, (_, redrawn, reused, _)) = cached.render(&mut ctx);
     assert!(redrawn == 0 && reused > 0, "{redrawn} drawn, {reused} kept");
+}
+
+fn label(ctx: &mut Context, parent: Node, at: [f32; 2], px: f32, text: &str) -> Node {
+    let n = ctx.create_node();
+    n.set_text(ctx, text);
+    Style::new()
+        .position(
+            crate::style::PositionStrategy::absolute()
+                .left(at[0])
+                .top(at[1]),
+        )
+        .font_size(px)
+        .apply_to_node(ctx, n);
+    parent.append(ctx, n);
+    n
+}
+
+fn scale_from_corner(ctx: &mut Context, node: Node, scale: f32) {
+    node.update_effects(ctx, |e| {
+        e.transform.scale = [scale, scale];
+        e.transform.origin = [crate::Length::Px(0.0), crate::Length::Px(0.0)];
+    });
+}
+
+/// Scaled text is as sharp as text of that size.
+#[test]
+fn test_scaled_text_is_drawn_as_text_of_that_size() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (200u32, 80u32);
+    let draw = |pipe: &mut OffscreenReferencePipe, px: f32, scale: f32| {
+        let mut ctx = Context::new();
+        let root = white_page(&mut ctx, w, h);
+        let text = label(&mut ctx, root, [10.0, 10.0], px, "HIE");
+        scale_from_corner(&mut ctx, text, scale);
+        pipe.render(&mut ctx).0
+    };
+    let scaled = draw(
+        &mut OffscreenReferencePipe::new(d1, q1, w, h, false),
+        16.0,
+        2.0,
+    );
+    let native = draw(
+        &mut OffscreenReferencePipe::new(d2, q2, w, h, false),
+        32.0,
+        1.0,
+    );
+    // Lines may be laid out a pixel apart: compare how sharp they are.
+    let sharpness = |px: &[[u8; 4]]| -> u32 {
+        px.windows(2)
+            .map(|p| p[0][0].abs_diff(p[1][0]) as u32)
+            .sum()
+    };
+    let (a, b) = (sharpness(&scaled) as f32, sharpness(&native) as f32);
+    assert!(b > 0.0 && (a / b - 1.0).abs() < 0.02, "{a} vs {b}");
+}
+
+/// Text gets sharp once its scale settles, though nothing else changes then:
+/// on the page, in a faded group, and in a blurred one.
+#[test]
+fn test_text_is_sharp_once_its_scale_settles() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (300u32, 300u32);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    let mut cards = Vec::new();
+    for (i, style) in [
+        Style::new(),
+        Style::new().opacity(0.6),
+        Style::new().blur(1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let card = put_box(
+            &mut ctx,
+            root,
+            [10.0, 10.0 + 70.0 * i as f32, 80.0, 30.0],
+            style.bg_color(Color::from_rgb8(230, 220, 200)),
+        );
+        cards.push(label(&mut ctx, card, [2.0, 2.0], 14.0, "Settles"));
+    }
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let compare = |ctx: &mut Context, cached: &mut OffscreenReferencePipe, name: &str| {
+        let got = cached.render(ctx).0;
+        // One that never drew the text at another size.
+        let mut fresh = OffscreenReferencePipe::new(d2.clone(), q2.clone(), w, h, true);
+        let want = fresh.render(ctx).0;
+        let worst = got
+            .iter()
+            .zip(&want)
+            .flat_map(|(a, b)| (0..4).map(|k| a[k].abs_diff(b[k])))
+            .max();
+        (worst.unwrap(), name.to_owned())
+    };
+    let settle = |ctx: &mut Context, cached: &mut OffscreenReferencePipe, name: &str| {
+        ctx.dirty_effects.clear();
+        ctx.dirty_text.clear();
+        let (worst, name) = compare(ctx, cached, name);
+        assert!(worst <= 1, "{name}: {worst}");
+        assert_eq!(cached.text_batch.zooms.settle_at(), None, "{name}");
+    };
+    cached.render(&mut ctx);
+    for scale in [1.3, 1.31, 0.7, 2.2, 1.0] {
+        for &text in &cards {
+            scale_from_corner(&mut ctx, text, scale);
+        }
+        cached.render(&mut ctx);
+        settle(&mut ctx, &mut cached, &format!("scale {scale}"));
+    }
+    // Only one of them: the rest of the window is not drawn again.
+    for &text in &cards {
+        scale_from_corner(&mut ctx, text, 1.7);
+        cached.render(&mut ctx);
+        settle(&mut ctx, &mut cached, "alone");
+    }
+    assert!(cached.last_damage_pct < 50.0, "{}", cached.last_damage_pct);
 }

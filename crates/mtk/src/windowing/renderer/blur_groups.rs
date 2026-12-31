@@ -22,6 +22,7 @@ pub(super) fn evaluate_blur_group_caches(
     atlas_generation: u64,
     no_cache: bool,
     textures: &Textures,
+    text_ranges: &std::collections::HashMap<usize, super::text_batch::RenderTextData>,
     content_blur: &mut ContentBlur,
 ) {
     for g in (0..plan.groups.len()).rev() {
@@ -41,6 +42,7 @@ pub(super) fn evaluate_blur_group_caches(
             context,
             atlas_generation,
             textures,
+            text_ranges,
             content_blur,
         );
 

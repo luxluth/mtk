@@ -78,6 +78,7 @@ fn test_cached_glyphs_match_a_cold_build() {
     };
     let mut atlas = Atlas::new(&gpu.0);
     let mut warm = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
+    warm.zooms.settle_delay = std::time::Duration::ZERO;
 
     let mut ctx = Context::new();
     ctx.scale_factor = 1.25;
@@ -112,6 +113,8 @@ fn test_cached_glyphs_match_a_cold_build() {
     ];
     for (step, change) in changes.iter().enumerate() {
         change(&mut ctx);
+        instances(&mut warm, &gpu, &mut atlas, &mut ctx);
+        // Once a scale has settled.
         let reused = instances(&mut warm, &gpu, &mut atlas, &mut ctx);
         let mut cold = TextBatch::new(&gpu.0, &gpu.2, &atlas.view, &atlas.sampler);
         let fresh = instances(&mut cold, &gpu, &mut atlas, &mut ctx);

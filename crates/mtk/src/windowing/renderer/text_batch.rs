@@ -1,4 +1,5 @@
 use super::atlas::{Atlas, CacheKey};
+use super::text_zoom::TextZooms;
 use crate::TextRenderInfo;
 use crate::render::RenderCommandKind;
 use crate::style::TextStyle;
@@ -44,6 +45,8 @@ pub struct RenderTextData {
     pub selection_bg: [f32; 4],
     pub caret_color: [f32; 4],
     pub alpha: f32,
+    /// Pixels the glyphs were rasterised at for each one laid out.
+    pub raster_scale: f32,
     pub had_clip_text: bool,
     /// Layout space to screen (logical pixels) for the rectangles above,
     /// which are in layout space.
@@ -56,6 +59,8 @@ pub struct TextPrepareOutput {
     pub decorations_changed: bool,
     pub dirty_cmds: Vec<usize>,
     pub full_rebuild: bool,
+    /// Texts made sharp at their final size, that nothing else marks as changed.
+    pub settled: Vec<crate::Node>,
 }
 
 /// Manages glyph instance generation, text decorations (carets, selections, underlines),
@@ -88,6 +93,7 @@ pub struct TextBatch {
     /// The context's opacity groups in the last frame: text that enters or
     /// leaves one changes opacity.
     opacity_groups: HashSet<crate::Node>,
+    pub(super) zooms: TextZooms,
 }
 
 /// The bind group the text pipeline draws `buffer`'s glyphs with.
@@ -159,12 +165,14 @@ impl TextBatch {
             frame: 0,
             atlas_generation: 0,
             opacity_groups: HashSet::new(),
+            zooms: TextZooms::new(),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_one_command(
         node_glyphs: &mut foldhash::HashMap<crate::Node, NodeGlyphs>,
+        zooms: &mut TextZooms,
         frame: u64,
         atlas: &mut Atlas,
         queue: &wgpu::Queue,
@@ -194,6 +202,7 @@ impl TextBatch {
                     selection_bg: [0.0; 4],
                     caret_color: [0.0; 4],
                     alpha: 0.0,
+                    raster_scale: scale_factor,
                     had_clip_text: false,
                     transform: cmd.transform(),
                 },
@@ -263,20 +272,28 @@ impl TextBatch {
         let text_y = computed.y + computed.padding.top + vertical_offset - constraints.scroll.y;
 
         let world = cmd.transform().scaled_space(scale_factor);
-        let moved_only = world.is_translation();
+        let zoom = zooms.raster_zoom(node, &world, || {
+            let runs = layout.lines().flat_map(|line| line.runs());
+            runs.map(|run| run.font_size()).fold(0.0, f32::max) * scale_factor
+        });
+        let raster_scale = scale_factor * zoom;
+        // From rasterised glyphs to the screen. Those as large as on the
+        // screen, and upright, are placed on whole pixels: as sharp as text
+        // laid out at that size.
+        let linear = [world.a, world.b, world.c, world.d].map(|v| v / zoom);
+        let moved_only = world.is_translation()
+            || (world.b == 0.0
+                && world.c == 0.0
+                && (linear[0] - 1.0).abs() < 1e-4
+                && (linear[3] - 1.0).abs() < 1e-4);
         let (shift_x, shift_y, instance_transform, instance_translate) = if moved_only {
             (world.e, world.f, [1.0, 0.0, 0.0, 1.0], [0.0, 0.0])
         } else {
-            (
-                0.0,
-                0.0,
-                [world.a, world.b, world.c, world.d],
-                [world.e, world.f],
-            )
+            (0.0, 0.0, linear, [world.e, world.f])
         };
 
-        let base_x = text_x * scale_factor + shift_x;
-        let base_y = text_y * scale_factor + shift_y;
+        let base_x = text_x * raster_scale + shift_x;
+        let base_y = text_y * raster_scale + shift_y;
         let base_quarters = (base_x * 4.0).round();
         let phase = (base_quarters as i64).rem_euclid(4) as u8;
         let pixel_x = (base_quarters - phase as f32) * 0.25;
@@ -287,7 +304,7 @@ impl TextBatch {
             build_glyphs(
                 &mut out,
                 layout,
-                scale_factor,
+                raster_scale,
                 phase,
                 Some((eff, actual_text_width, actual_text_height)),
                 atlas,
@@ -299,7 +316,7 @@ impl TextBatch {
         } else {
             let entry = node_glyphs.entry(node).or_insert_with(|| NodeGlyphs {
                 layout: layout_entry.clone(),
-                scale_factor,
+                raster_scale,
                 phase,
                 frame: 0,
                 stale: true,
@@ -307,18 +324,18 @@ impl TextBatch {
             });
             if entry.stale
                 || !Arc::ptr_eq(&entry.layout, &layout_entry)
-                || entry.scale_factor != scale_factor
+                || entry.raster_scale != raster_scale
                 || entry.phase != phase
             {
                 entry.layout = layout_entry.clone();
-                entry.scale_factor = scale_factor;
+                entry.raster_scale = raster_scale;
                 entry.phase = phase;
                 entry.stale = false;
                 entry.glyphs.clear();
                 build_glyphs(
                     &mut entry.glyphs,
                     layout,
-                    scale_factor,
+                    raster_scale,
                     phase,
                     None,
                     atlas,
@@ -528,6 +545,7 @@ impl TextBatch {
                 selection_bg: text_style.selection_bg.into(),
                 caret_color: text_style.resolved_caret_color().into(),
                 alpha,
+                raster_scale,
                 had_clip_text: text_effects.is_some(),
                 transform: cmd.transform(),
             },
@@ -550,6 +568,7 @@ impl TextBatch {
         let scale_factor = context.scale_factor.max(0.1);
         let render_list_gen = context.layout.render_list_generation;
         self.frame += 1;
+        self.zooms.begin_frame();
         self.last_uploaded_bytes = 0;
         if no_cache || self.atlas_generation != atlas.generation {
             self.node_glyphs.clear();
@@ -610,7 +629,10 @@ impl TextBatch {
                                     || existing.had_clip_text
                             }
                         };
-                    if geom_changed || context.dirty_text.contains(&node) || ancestor_effect_affects
+                    if geom_changed
+                        || context.dirty_text.contains(&node)
+                        || ancestor_effect_affects
+                        || self.zooms.is_due(node)
                     {
                         dirty_cmds.push(cmd_index);
                     }
@@ -623,6 +645,7 @@ impl TextBatch {
                         decorations_changed: false,
                         dirty_cmds: Vec::new(),
                         full_rebuild: false,
+                        settled: Vec::new(),
                     };
                 }
 
@@ -654,6 +677,7 @@ impl TextBatch {
                         patch_instances.clear();
                         let Some((mut data, fcaret)) = Self::prepare_one_command(
                             &mut self.node_glyphs,
+                            &mut self.zooms,
                             self.frame,
                             atlas,
                             queue,
@@ -772,6 +796,7 @@ impl TextBatch {
                         decorations_changed,
                         dirty_cmds: actually_dirty_cmds,
                         full_rebuild: false,
+                        settled: self.zooms.take_settled(),
                     };
                 }
             }
@@ -817,6 +842,7 @@ impl TextBatch {
 
                     if let Some((data, fcaret)) = Self::prepare_one_command(
                         &mut self.node_glyphs,
+                        &mut self.zooms,
                         self.frame,
                         atlas,
                         queue,
@@ -850,6 +876,7 @@ impl TextBatch {
 
         let frame = self.frame;
         self.node_glyphs.retain(|_, g| g.frame == frame);
+        self.zooms.retain_seen();
 
         // Upload instances to GPU buffer (reallocating if capacity exceeded)
         if !text_instances.is_empty() {
@@ -895,6 +922,7 @@ impl TextBatch {
             decorations_changed: true,
             dirty_cmds,
             full_rebuild: true,
+            settled: self.zooms.take_settled(),
         }
     }
 }
@@ -977,11 +1005,11 @@ struct CachedGlyph {
 }
 
 /// A text node's glyphs from the last frame it was drawn. They stay valid
-/// while its layout, scale factor and quarter-pixel phase are unchanged
+/// while its layout, raster scale and quarter-pixel phase are unchanged
 /// (the atlas never moves a glyph once placed).
 struct NodeGlyphs {
     layout: Arc<crate::text::TextLayoutCacheEntry>,
-    scale_factor: f32,
+    raster_scale: f32,
     phase: u8,
     frame: u64,
     stale: bool,
@@ -989,6 +1017,7 @@ struct NodeGlyphs {
 }
 
 /// Rasterises (or finds in the atlas) every glyph of `layout` for a text
+/// drawn `raster_scale` times as large as laid out, with its
 /// origin `phase` quarter pixels right of a pixel column, and places each on
 /// whole pixels from that column. `clip_text` colours glyphs from a
 /// `background-clip: text` ancestor's background.
@@ -996,7 +1025,7 @@ struct NodeGlyphs {
 fn build_glyphs(
     out: &mut Vec<CachedGlyph>,
     layout: &parley::Layout<crate::Color>,
-    scale_factor: f32,
+    raster_scale: f32,
     phase: u8,
     clip_text: Option<(&crate::effects::Effects, f32, f32)>,
     atlas: &mut Atlas,
@@ -1010,7 +1039,7 @@ fn build_glyphs(
             };
 
             let font_data = glyph_run.run().font();
-            let font_size = glyph_run.run().font_size() * scale_factor;
+            let font_size = glyph_run.run().font_size() * raster_scale;
             let brush = glyph_run.style().brush;
 
             // Variable-font coordinates are part of the glyph's identity:
@@ -1029,7 +1058,7 @@ fn build_glyphs(
                 // Pen position from the origin's pixel column, on the
                 // quarter-pixel grid: the variant is rasterised that far into
                 // the pixel, and its bitmap starts on the pixel itself.
-                let local_x = phase as f32 * 0.25 + glyph.x * scale_factor;
+                let local_x = phase as f32 * 0.25 + glyph.x * raster_scale;
                 let quarters = (local_x * 4.0).round() as i32;
                 let subpx = quarters.rem_euclid(4) as u8;
                 let pixel = (quarters - subpx as i32) / 4;
@@ -1096,7 +1125,7 @@ fn build_glyphs(
 
                 out.push(CachedGlyph {
                     x: (pixel + info.offset_x) as f32,
-                    baseline: glyph.y * scale_factor,
+                    baseline: glyph.y * raster_scale,
                     y: info.offset_y as f32,
                     w: info.physical_w as f32,
                     h: info.physical_h as f32,

@@ -76,6 +76,7 @@ pub(super) fn render_page(ctx: &mut Context, w: u32, h: u32) -> Option<Vec<[u8; 
             atlas.generation,
             true,
             &textures,
+            &text_batch.retained_ranges,
             &mut content_blur,
         );
         for group in &plan.groups {
@@ -425,6 +426,7 @@ fn test_content_blur_ancestor_opacity_fade_hits_cache_and_scales_alpha() {
             atlas.generation,
             false,
             &textures,
+            &text_batch.retained_ranges,
             &mut content_blur,
         );
         for (g, group) in plan.groups.iter().enumerate() {

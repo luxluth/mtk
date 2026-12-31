@@ -17,7 +17,7 @@ use winit::{
         ButtonSource, DeviceEvent, ElementState, MouseButton, MouseScrollDelta, PointerSource,
         TabletToolData, TabletToolKind, WindowEvent,
     },
-    event_loop::ActiveEventLoop,
+    event_loop::{ActiveEventLoop, ControlFlow},
     keyboard::{Key, NamedKey},
     window::{
         ImeCapabilities, ImeEnableRequest, ImeHint, ImePurpose, ImeRequest, ImeRequestData,
@@ -428,6 +428,19 @@ where
         }
 
         self.run_debugger_commands();
+
+        let mut flow = ControlFlow::Wait;
+        if let (Some(window), Some(renderer)) = (&self.window, &mut self.renderer)
+            && let Some(at) = renderer.wake_at()
+        {
+            if at > Instant::now() {
+                flow = ControlFlow::WaitUntil(at);
+            } else {
+                renderer.clear_wake();
+                window.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(flow);
     }
 
     fn device_event(

@@ -227,6 +227,7 @@ pub(super) fn collect_dirty_damage_nodes(
     for &n in &context.dirty_text {
         out.insert(n);
     }
+    out.extend(text_out.settled.iter().copied());
     if !text_out.full_rebuild {
         for &ci in &text_out.dirty_cmds {
             if let Some(cmd) = cmds.get(ci) {

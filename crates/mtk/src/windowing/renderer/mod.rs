@@ -16,6 +16,7 @@ pub(crate) mod scene;
 mod signature;
 pub(crate) mod svg_cache;
 pub(crate) mod text_batch;
+mod text_zoom;
 mod textures;
 mod visibility;
 
@@ -98,6 +99,8 @@ pub struct Renderer {
     retained: RetainedScene,
     damage: DamageTracker,
     resource_topology_rev: u64,
+    /// When a scaled text is to be made sharp (see [`text_zoom`]).
+    wake_at: Option<std::time::Instant>,
 }
 
 /// What a frame draws. [`Renderer::render`] takes it out of the renderer and
@@ -341,6 +344,7 @@ impl Renderer {
             retained: RetainedScene::default(),
             damage: DamageTracker::default(),
             resource_topology_rev: 1,
+            wake_at: None,
         }
     }
 
@@ -368,6 +372,11 @@ impl Renderer {
             || (context.scale_factor - self.retained.scale_factor).abs() > 1e-6
             || self.retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
             || self.svg_pool.has_pending_responses()
+            || self
+                .text_batch
+                .zooms
+                .settle_at()
+                .is_some_and(|at| at <= std::time::Instant::now())
         {
             return true;
         }
@@ -403,6 +412,16 @@ impl Renderer {
                     .get(n)
                     .is_none_or(|r| r.svg_id != svg.id || r.fit != *fit)
             })
+    }
+
+    /// When to draw a frame though nothing asks for one.
+    pub fn wake_at(&self) -> Option<std::time::Instant> {
+        self.wake_at
+    }
+
+    /// Forgets [`Self::wake_at`], once that frame is asked for.
+    pub fn clear_wake(&mut self) {
+        self.wake_at = None;
     }
 
     fn configure_surface(&self) {
@@ -453,6 +472,7 @@ impl Renderer {
             self.no_cache,
         );
         let focused_caret = text_out.focused_caret;
+        self.wake_at = self.text_batch.zooms.settle_at();
 
         self.timings.text = t_text.elapsed();
         self.timings.glyphs = self.atlas.rasterized;
@@ -622,6 +642,7 @@ impl Renderer {
             self.atlas.generation,
             self.no_cache,
             &self.textures,
+            &self.text_batch.retained_ranges,
             &mut self.content_blur,
         );
         if scratch.group_batches.len() < plan.groups.len() {

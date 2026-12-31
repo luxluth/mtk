@@ -111,6 +111,7 @@ pub(super) fn group_local_signature(
     context: &crate::Context,
     atlas_generation: u64,
     textures: &Textures,
+    text_ranges: &std::collections::HashMap<usize, super::text_batch::RenderTextData>,
     content_blur: &ContentBlur,
 ) -> u64 {
     use std::hash::{BuildHasher, Hash, Hasher};
@@ -385,6 +386,11 @@ pub(super) fn group_local_signature(
                     }
                     RenderCommandKind::Text => {
                         atlas_generation.hash(&mut h);
+                        // Changes on its own once a zoom settles.
+                        text_ranges
+                            .get(&i)
+                            .map(|t| t.raster_scale.to_bits())
+                            .hash(&mut h);
                         node.get_text(context).hash(&mut h);
                         (Some(node) == context.focused_node()).hash(&mut h);
                         if let Some(cs) = node.get_constraints(context) {
