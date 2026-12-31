@@ -443,6 +443,13 @@ pub enum Overflow {
     Auto,
 }
 
+impl Overflow {
+    /// Whether what is inside only shows within the box.
+    pub(crate) fn clips(self) -> bool {
+        matches!(self, Overflow::Hidden | Overflow::Scroll)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum PositionStrategy {
     Inflow,

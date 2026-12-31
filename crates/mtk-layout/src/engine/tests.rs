@@ -1893,3 +1893,112 @@ fn test_scrolled_content_is_where_a_layout_puts_it() {
     }
     assert!(moved > 300, "{moved}");
 }
+
+/// Skipping the subtrees out of view lists what going through every node does.
+#[test]
+fn test_skipping_subtrees_out_of_view_misses_nothing() {
+    let mut seed = 3u32;
+    let mut random = move |below: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % below
+    };
+    let view = viewport();
+    let list = |engine: &mut LayoutEngine| {
+        engine.render_list_dirty = true;
+        engine.build_render_list(view);
+        // The scrollbars of an `Auto` box are listed even out of view.
+        let shows = |c: &&RenderCommand| {
+            let (b, clip) = (c.computed, c.clip);
+            matches!(
+                c.kind,
+                RenderCommandKind::DrawQuad | RenderCommandKind::Text
+            ) || c.transform != Affine::IDENTITY
+                || (b.x < clip.x + clip.w
+                    && b.x + b.w > clip.x
+                    && b.y < clip.y + clip.h
+                    && b.y + b.h > clip.y)
+        };
+        let commands: Vec<_> = engine.render_list.iter().filter(shows).copied().collect();
+        let mut worlds: Vec<_> = engine.world_transforms.dense().to_vec();
+        worlds.sort_by_key(|n| n.index);
+        (commands, worlds)
+    };
+    let mut skipped = 0;
+    for round in 0..40 {
+        let mut tree = ScrollTree::new(1.0 + (round % 3) as f32 * 0.25);
+        tree.layout();
+        for step in 0..40 {
+            for _ in 0..=random(3) {
+                let node = tree.nodes[1 + random(59) as usize];
+                let engine = &mut tree.engine;
+                let mut c = engine.get_constraints(node).unwrap().clone();
+                match random(14) {
+                    0 => c.unclipped = !c.unclipped && random(3) == 0,
+                    1 => {
+                        let modes = [
+                            Overflow::Visible,
+                            Overflow::Hidden,
+                            Overflow::Scroll,
+                            Overflow::Auto,
+                        ];
+                        c.overflow = modes[random(4) as usize];
+                        c.overflow_clip_margin = random(40) as f32;
+                    }
+                    2 => {
+                        let none = random(3) == 0;
+                        c.layout_mode = [LayoutMode::Flex, LayoutMode::None][none as usize];
+                    }
+                    3 => {
+                        c.positioning = PositionStrategy::Absolute {
+                            top: Length::Px(random(900) as f32 - 450.0),
+                            left: Length::Px(random(900) as f32 - 450.0),
+                            bottom: Length::Auto,
+                            right: Length::Auto,
+                        }
+                    }
+                    4 | 5 => {
+                        let shadow = crate::InkShadow {
+                            offset: [0, 1].map(|_| Length::Px(random(300) as f32 - 150.0)),
+                            blur_radius: Length::Px(random(30) as f32),
+                            spread_radius: Length::Px(random(9) as f32),
+                        };
+                        let ink = InkOverflow {
+                            shadows: vec![shadow],
+                            spread: random(5) as f32,
+                        };
+                        engine.set_ink(node, (random(3) > 0).then_some(ink));
+                    }
+                    6 => {
+                        let moved = Affine::translate(random(600) as f32 - 300.0, 40.0);
+                        let transform = NodeTransform::new(moved);
+                        engine.set_transform(node, (random(4) == 0).then_some(transform));
+                    }
+                    _ => {
+                        c.scroll = Vector2 {
+                            x: random(200) as f32,
+                            y: random(500) as f32,
+                        }
+                    }
+                }
+                if engine.get_constraints(node) != Some(&c) {
+                    engine.set_constraints(node, c);
+                }
+            }
+            tree.layout();
+            // The first after a layout goes through every node too.
+            list(&mut tree.engine);
+            let fast = list(&mut tree.engine);
+            assert_eq!(tree.engine.reach_state, ReachState::Known);
+            tree.engine.reach_state = ReachState::Stale;
+            let every = list(&mut tree.engine);
+            tree.engine.reach_state = ReachState::Known;
+            assert!(fast == every, "round {round}, step {step}");
+            let out = |n: &NodeId| {
+                let c = tree.engine.get_computed(*n).unwrap();
+                tree.engine.reaches.get(*n).unwrap().is_outside(c, &view)
+            };
+            skipped += tree.nodes.iter().filter(|n| out(n)).count();
+        }
+    }
+    assert!(skipped > 5_000, "{skipped}");
+}

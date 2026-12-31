@@ -3,6 +3,7 @@ pub mod ink;
 mod layout;
 pub mod length;
 pub mod quadtree;
+mod reach;
 pub mod sparse_set;
 pub mod transform;
 pub mod types;

@@ -1,5 +1,6 @@
 use super::ink::InkOverflow;
 use super::quadtree::Quadtree;
+use super::reach::{Reach, ReachState};
 use super::sparse_set::{NodeId, SparseSet};
 use super::transform::{Affine, NodeTransform};
 use super::types::{
@@ -40,6 +41,9 @@ pub struct LayoutEngine {
     pub world_transforms: SparseSet<Affine>,
     /// What each node paints outside its box (see [`LayoutEngine::set_ink`]).
     pub ink: SparseSet<InkOverflow>,
+    /// How far each subtree draws past its root, if `reach_state` says so.
+    pub(crate) reaches: SparseSet<Reach>,
+    pub(crate) reach_state: ReachState,
 
     pub available_ids: Vec<NodeId>,
     pub next_numeral: u32,
@@ -86,6 +90,8 @@ impl LayoutEngine {
             transforms: SparseSet::new(),
             world_transforms: SparseSet::new(),
             ink: SparseSet::new(),
+            reaches: SparseSet::new(),
+            reach_state: ReachState::Stale,
 
             available_ids: Vec::new(),
             next_numeral: 0,
@@ -172,6 +178,7 @@ impl LayoutEngine {
         self.transforms.remove(node);
         self.world_transforms.remove(node);
         self.ink.remove(node);
+        self.reaches.remove(node);
 
         self.available_ids.push(node);
         self.layout_order_dirty = true;
@@ -205,6 +212,7 @@ impl LayoutEngine {
                 self.transforms.remove(node);
             }
         }
+        self.grow_reach(node);
         self.render_list_dirty = true;
     }
 
@@ -221,6 +229,7 @@ impl LayoutEngine {
                 self.ink.remove(node);
             }
         }
+        self.grow_reach(node);
         self.render_list_dirty = true;
     }
 
@@ -568,12 +577,15 @@ impl LayoutEngine {
             return false;
         }
         let scale = self.scale_factor;
+        let mut shows_past_its_box = false;
         for i in 0..self.scrolled.len() {
             let node = self.scrolled.dense()[i];
             let from = self.scrolled.values()[i];
-            let Some(to) = self.constraints.get(node).map(|c| c.scroll) else {
+            let Some(c) = self.constraints.get(node) else {
                 continue;
             };
+            let to = c.scroll;
+            shows_past_its_box |= !c.overflow.clips();
             let dx = self.applied_scroll(from.x) - self.applied_scroll(to.x);
             let dy = self.applied_scroll(from.y) - self.applied_scroll(to.y);
             if dx != 0.0 || dy != 0.0 {
@@ -581,6 +593,9 @@ impl LayoutEngine {
             }
         }
         self.scrolled.clear();
+        if shows_past_its_box {
+            self.reach_state = ReachState::Wanted;
+        }
         self.render_list_dirty = true;
         true
     }
@@ -943,6 +958,7 @@ impl LayoutEngine {
         }
 
         // PASS 6: Clear dirties
+        self.reach_state = ReachState::Stale;
         self.dirties.clear();
         self.render_list_dirty = true;
         true
@@ -1174,7 +1190,7 @@ impl LayoutEngine {
         let mut new_clip_node = clip_node;
 
         if let Some(c) = cons
-            && matches!(c.overflow, Overflow::Hidden | Overflow::Scroll)
+            && c.overflow.clips()
         {
             // The padding box, grown by `overflow-clip-margin` (hidden only:
             // a scroll container's content must not show past its edge).
@@ -1255,23 +1271,17 @@ impl LayoutEngine {
             ));
 
             if self.texts.has(node) {
-                let text_clip = if cons
-                    .is_some_and(|c| matches!(c.overflow, Overflow::Hidden | Overflow::Scroll))
-                {
+                let text_clip = if cons.is_some_and(|c| c.overflow.clips()) {
                     new_clip
                 } else {
                     current_clip
                 };
-                let text_has_clip = if cons
-                    .is_some_and(|c| matches!(c.overflow, Overflow::Hidden | Overflow::Scroll))
-                {
+                let text_has_clip = if cons.is_some_and(|c| c.overflow.clips()) {
                     new_has_clip
                 } else {
                     has_clip
                 };
-                let text_clip_node = if cons
-                    .is_some_and(|c| matches!(c.overflow, Overflow::Hidden | Overflow::Scroll))
-                {
+                let text_clip_node = if cons.is_some_and(|c| c.overflow.clips()) {
                     new_clip_node
                 } else {
                     clip_node
@@ -1298,8 +1308,18 @@ impl LayoutEngine {
             return;
         }
 
+        // World transforms are kept for transformed subtrees, drawn or not.
+        let may_skip = self.reach_state == ReachState::Known && new_has_clip && world.is_identity();
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
+            if may_skip
+                && let Some(reach) = self.reaches.get(child)
+                && let Some(c) = self.computed.get(child)
+                && reach.is_outside(c, &new_clip)
+            {
+                curr = self.next_sibling(child);
+                continue;
+            }
             self.flatten_recursive(
                 child,
                 list,
@@ -1381,6 +1401,7 @@ impl LayoutEngine {
         let mut seq = 0;
 
         self.world_transforms.clear();
+        self.ready_reaches();
         self.flatten_recursive(
             root,
             &mut temp_list,
