@@ -62,6 +62,15 @@ struct QuadSlot {
     count: usize,
 }
 
+fn is_texture(batch: &DrawBatch) -> bool {
+    matches!(
+        batch,
+        DrawBatch::CanvasTexture { .. }
+            | DrawBatch::ImageTexture { .. }
+            | DrawBatch::SvgTexture { .. }
+    )
+}
+
 /// A quad that is a point: the GPU draws nothing for it.
 fn no_quad() -> QuadInstance {
     bytemuck::Zeroable::zeroed()
@@ -177,14 +186,6 @@ pub(super) fn prepare_items_retained(
                         quad_instances,
                         draw_batches,
                     );
-                    let is_texture = |batch: &DrawBatch| {
-                        matches!(
-                            batch,
-                            DrawBatch::CanvasTexture { .. }
-                                | DrawBatch::ImageTexture { .. }
-                                | DrawBatch::SvgTexture { .. }
-                        )
-                    };
                     let textured = draw_batches[b_start..].iter().any(is_texture);
                     if cmds[i].kind() == RenderCommandKind::DrawQuad {
                         if !textured {
@@ -504,6 +505,9 @@ pub(super) fn try_retain_and_patch_scene(
                 &mut patch_quads,
                 &mut patch_batches,
             );
+            if patch_batches.iter().any(is_texture) {
+                return None;
+            }
             if patch_quads.len() != slot.count {
                 let most = patch_quads.len().max(slot.count);
                 retained.room.insert(node, most);

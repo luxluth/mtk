@@ -562,12 +562,12 @@ impl OffscreenReferencePipe {
             layout: &self.pipelines.texture_bind_group_layout,
             sampler: &self.pipelines.texture_sampler,
         };
-        let (svgs, rev) = (&mut self.textures.svgs, &mut self.next_rev);
+        let (textures, rev) = (&mut self.textures, &mut self.next_rev);
         for late in self.late_svgs.drain(..) {
-            self.svg_rasters.receive(late, &gpu, svgs, rev);
+            self.svg_rasters.receive(late, &gpu, textures, rev);
         }
         self.svg_rasters.rasterized = 0;
-        self.svg_rasters.sync(ctx, &gpu, svgs, rev);
+        self.svg_rasters.sync(ctx, &gpu, textures, rev);
         self.svgs_uploaded += self.svg_rasters.rasterized;
         for request in std::mem::take(&mut self.svg_rasters.requests) {
             self.svgs_uploaded += 1;
@@ -575,7 +575,7 @@ impl OffscreenReferencePipe {
             if self.svgs_come_late {
                 self.late_svgs.push(response);
             } else {
-                self.svg_rasters.receive(response, &gpu, svgs, rev);
+                self.svg_rasters.receive(response, &gpu, textures, rev);
             }
         }
         dirty_res.extend(self.svg_rasters.changed.drain());
@@ -4058,4 +4058,152 @@ fn test_boxes_that_blink_are_patched() {
         picture.update_effects(&mut ctx, |e| e.border.radius = radius);
         check(&mut ctx, &format!("picture's corners {turn}"));
     }
+}
+
+/// A small SVG looks the same from the atlas as from a texture of its own,
+/// however it is drawn.
+#[test]
+fn test_icons_look_the_same_from_the_atlas() {
+    use crate::image::{ObjectFit, SvgData};
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (640u32, 420u32);
+    let mut packed = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut alone = OffscreenReferencePipe::new(d2, q2, w, h, false);
+    alone.svg_rasters.largest_icon = 0;
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    // Colored up to its edges, unlike its neighbors in the atlas.
+    let svg = |i: u32, [w, h]: [u32; 2]| {
+        let (r, g) = (40 + i * 53 % 200, i * 97 % 255);
+        let source = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="rgb({r},{g},90)" fill-opacity="0.8"/><circle cx="9" cy="9" r="6" fill="white"/></svg>"#
+        );
+        SvgData::from_bytes(source.as_bytes()).unwrap()
+    };
+    let mut nodes = Vec::new();
+    for i in 0..40u32 {
+        let (x, y) = ((i % 8) as f32 * 78.0 + 10.0, (i / 8) as f32 * 80.0 + 12.0);
+        let size = [[24, 24], [30, 17], [16, 40], [50, 50]][(i % 4) as usize];
+        let fit = [ObjectFit::Contain, ObjectFit::Fill, ObjectFit::Cover][(i % 3) as usize];
+        let rect = [x + 0.3 * (i % 3) as f32, y, size[0] as f32, size[1] as f32];
+        let mut style = Style::new();
+        match i / 4 {
+            1 => style = style.corner_radius(9.0),
+            2 => style = style.border(3.0, Color::blue),
+            3 => style = style.opacity(0.5),
+            4 => style = style.rotate_deg(23.0),
+            5 => style = style.scale(1.4),
+            6 => style = style.blur(3.0),
+            7 => {
+                style = style.box_shadow(crate::effects::BoxShadow {
+                    color: Color::black,
+                    blur_radius: crate::Length::Px(6.0),
+                    ..Default::default()
+                });
+            }
+            _ => {}
+        }
+        let node = put_box(&mut ctx, root, rect, style);
+        ctx.svgs.borrow_mut().insert(node, (svg(i, size), fit));
+        nodes.push(node);
+    }
+    let mut compare = |ctx: &mut Context, name: &str| {
+        for _ in 0..3 {
+            let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+            let a = packed.render(ctx).0;
+            (ctx.dirty_effects, ctx.dirty_text) = (effects, texts);
+            let b = alone.render(ctx).0;
+            let worst = largest_difference(&a, &b);
+            assert!(worst <= 2, "{name}: {worst}");
+        }
+    };
+    compare(&mut ctx, "start");
+
+    // Others take the places of those that go, of the same size and not.
+    for turn in 1..5u32 {
+        for (k, &node) in nodes.iter().enumerate() {
+            if (k as u32 + turn).is_multiple_of(3) {
+                let size = [[24, 24], [30, 17], [16, 40], [50, 50]][k % 4];
+                let new = (svg(k as u32 + turn * 40, size), ObjectFit::Fill);
+                ctx.svgs.borrow_mut().insert(node, new);
+                ctx.dirty_effects.insert(node);
+            }
+        }
+        compare(&mut ctx, &format!("turn {turn}"));
+    }
+    let in_atlas = |pipe: &OffscreenReferencePipe| {
+        let svgs = pipe.textures.svgs.values();
+        svgs.filter(|s| matches!(s.store(), super::svg_textures::SvgStore::Icon(_)))
+            .count()
+    };
+    assert_eq!((in_atlas(&packed), in_atlas(&alone)), (40, 0));
+}
+
+/// The atlas grows under the icons it holds, and what does not fit in it at
+/// its largest is still drawn.
+#[test]
+fn test_icons_stay_when_the_atlas_grows() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (1200u32, 960u32);
+    let mut packed = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut alone = OffscreenReferencePipe::new(d2, q2, w, h, false);
+    alone.svg_rasters.largest_icon = 0;
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    // 64 of this size fill the atlas as it starts.
+    for range in [0..20u32, 20..60, 60..90] {
+        for j in range {
+            let source = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="110" height="110"><rect width="110" height="110" fill="rgb({},{},90)"/></svg>"#,
+                j * 2,
+                255 - j * 2
+            );
+            let svg = crate::image::SvgData::from_bytes(source.as_bytes()).unwrap();
+            let rect = [
+                (j % 10) as f32 * 118.0,
+                (j / 10) as f32 * 105.0,
+                110.0,
+                110.0,
+            ];
+            icon(&mut ctx, root, rect, &svg, crate::image::ObjectFit::Fill);
+        }
+        for _ in 0..2 {
+            let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+            let a = packed.render(&mut ctx).0;
+            (ctx.dirty_effects, ctx.dirty_text) = (effects, texts);
+            let b = alone.render(&mut ctx).0;
+            assert!(largest_difference(&a, &b) <= 1);
+        }
+    }
+}
+
+/// A background that stops at its border leaves no gap along it.
+#[test]
+fn test_no_seam_between_a_border_and_its_background() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, 80, 80);
+    let black = || Style::new().bg_color(Color::black);
+    let style = black().border(4.0, Color::black).corner_radius(16.0);
+    let node = put_box(&mut ctx, root, [10.0, 10.0, 60.0, 60.0], style);
+    node.update_effects(&mut ctx, |e| {
+        e.background_clip = crate::effects::BackgroundClip::PaddingBox;
+    });
+    let mut pipe = OffscreenReferencePipe::new(device, queue, 80, 80, true);
+    let pixels = pipe.render(&mut ctx).0;
+    // Well inside the outer edge, and across the inner one.
+    for y in 26..55usize {
+        for x in 12..68usize {
+            let p = pixels[y * 80 + x];
+            assert!(p[0] <= 2, "{x} {y}: {p:?}");
+        }
+    }
+    let diagonal = pixels[18 * 80 + 18];
+    assert!(diagonal[0] <= 2, "{diagonal:?}");
 }

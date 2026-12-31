@@ -9,6 +9,10 @@ var<immediate> pc: PushConstants;
 @group(0) @binding(0) var blurred_texture: texture_2d<f32>;
 @group(0) @binding(1) var blurred_sampler: sampler;
 
+// The small SVGs, premultiplied.
+@group(2) @binding(0) var icons: texture_2d<f32>;
+@group(2) @binding(1) var icons_sampler: sampler;
+
 struct ColorStop {
     color: vec4<f32>,
     position: f32,
@@ -175,6 +179,19 @@ fn gradientColor(range: vec2<u32>, t: f32) -> vec4<f32> {
     return before.color;
 }
 
+// The color at `uv` of the icon of `size` texels whose corner is `at`.
+fn iconColor(at: vec2<f32>, size: vec2<f32>, uv: vec2<f32>) -> vec4<f32> {
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) {
+        return vec4<f32>(0.0);
+    }
+    // Never past the middle of its outer texels, where the filter would mix in
+    // those of its neighbors.
+    let texel = at + clamp(uv * size, vec2<f32>(0.5), size - 0.5);
+    let atlas_size = vec2<f32>(textureDimensions(icons));
+    let c = textureSampleLevel(icons, icons_sampler, texel / atlas_size, 0.0);
+    return vec4<f32>(c.rgb / max(c.a, 0.000001), c.a);
+}
+
 fn shade(in: VertexOutput) -> vec4<f32> {
     let p = in.fragP;
     let b = in.fragQuadSize * 0.5;
@@ -184,7 +201,10 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     var base_color = in.fragColor;
     let grad_type = in.fragGradientParams.x;
 
-    if grad_type > 0.5 {
+    if grad_type > 2.5 {
+        let size = vec2<f32>(in.fragGradientRange);
+        base_color = iconColor(in.fragGradientParams.yz, size, (p + b) / in.fragQuadSize);
+    } else if grad_type > 0.5 {
         var t = 0.0;
         if grad_type < 1.5 {
             // Linear. As in CSS, the angle is one on the screen, and the line
@@ -287,10 +307,13 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     let bg_layer_a = base_color.a * bg_coverage;
     let border_layer_a = in.fragBorderColor.a * border_mask;
 
-    let out_a = border_layer_a + bg_layer_a * (1.0 - border_layer_a);
+    // A background that stops at the border shares the pixels of that edge with
+    // it, side by side. Any other goes on under it.
+    let beside = select(1.0 - border_layer_a, 1.0, bg_clip > 0.5);
+    let out_a = border_layer_a + bg_layer_a * beside;
     var boxColor = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     if out_a > 0.0001 {
-        let out_rgb = (in.fragBorderColor.rgb * border_layer_a + base_color.rgb * bg_layer_a * (1.0 - border_layer_a)) / out_a;
+        let out_rgb = (in.fragBorderColor.rgb * border_layer_a + base_color.rgb * bg_layer_a * beside) / out_a;
         boxColor = vec4<f32>(out_rgb, out_a);
     }
 

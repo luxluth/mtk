@@ -7,6 +7,7 @@ use super::damage::DamageRect;
 use super::glass::Backdrop;
 use super::pipelines::{Pipelines, TextureConstants};
 use super::quad_batch::{QuadBatch, SolidPushConstants, TextPushConstants};
+use super::svg_textures::SvgStore;
 use super::textures::Textures;
 use winit::dpi::PhysicalSize;
 
@@ -127,6 +128,9 @@ pub(super) fn execute_draw_batches_inner(
                     render_pass.set_pipeline(&pipelines.solid);
                     render_pass.set_bind_group(0, backdrop.bind_group, &[]);
                     render_pass.set_bind_group(1, scene_data, &[]);
+                    let icons = textures.icons.as_ref();
+                    let icons = icons.unwrap_or(&pipelines.dummy_solid_bind_group);
+                    render_pass.set_bind_group(2, icons, &[]);
                     render_pass.set_vertex_buffer(0, quad_batch.buffer.slice(..));
                     let push_constants = SolidPushConstants {
                         screen_size: [screen.width as f32, screen.height as f32],
@@ -193,12 +197,14 @@ pub(super) fn execute_draw_batches_inner(
             DrawBatch::SvgTexture {
                 node, immediate, ..
             } => {
-                if let Some(svg_res) = textures.svgs.get(node) {
+                if let Some(svg) = textures.svgs.get(node)
+                    && let SvgStore::Texture(bind_group) = svg.store()
+                {
                     if active_pipeline != Some(ActivePipeline::Texture) {
                         render_pass.set_pipeline(&pipelines.texture);
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
-                    render_pass.set_bind_group(0, svg_res.bind_group(), &[]);
+                    render_pass.set_bind_group(0, bind_group, &[]);
                     render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass
                         .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));

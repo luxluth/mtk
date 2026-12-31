@@ -16,12 +16,13 @@ pub struct QuadInstance {
     pub shadow_params: [f32; 4], // inset (1.0 or 0.0), translate_x, translate_y, alpha
     pub effects: [f32; 4], // vibrancy, clip shapes (see SceneData::push_clip), frosted glass, background clip
     pub clip_rect: [f32; 4], // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
-    pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial), angle/center_x, center_y, radius
+    pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial, 3=icon), angle/center_x, center_y, radius; an icon's place in its atlas
     pub padding_widths: [f32; 4],  // top, right, bottom, left
     /// Linear part (a, b, c, d) of the transform from the box's physical
     /// layout coordinates to the screen; its translation is in `shadow_params`.
     pub transform: [f32; 4],
-    /// Where the gradient's stops start in the [`SceneData`], and how many.
+    /// Where the gradient's stops start in the [`SceneData`], and how many, or
+    /// the width and height of the icon in its atlas.
     pub gradient_range: [u32; 2],
 }
 

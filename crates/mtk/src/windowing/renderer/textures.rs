@@ -12,6 +12,8 @@ pub(super) struct Textures {
     pub(super) canvases: HashMap<crate::Node, CanvasGpuResource>,
     pub(super) images: HashMap<crate::Node, ImageGpuResource>,
     pub(super) svgs: HashMap<crate::Node, SvgGpuResource>,
+    /// The atlas that small `svgs` are in, once there is one.
+    pub icons: Option<wgpu::BindGroup>,
 }
 
 pub struct CanvasGpuResource {
@@ -497,12 +499,12 @@ impl Renderer {
             layout: &self.pipelines.texture_bind_group_layout,
             sampler: &self.pipelines.texture_sampler,
         };
-        let (svgs, revision) = (&mut self.textures.svgs, &mut self.next_resource_rev);
+        let (textures, revision) = (&mut self.textures, &mut self.next_resource_rev);
         while let Some(response) = self.svg_pool.try_recv() {
-            self.svg_rasters.receive(response, &gpu, svgs, revision);
+            self.svg_rasters.receive(response, &gpu, textures, revision);
         }
         self.svg_rasters.rasterized = 0;
-        self.svg_rasters.sync(context, &gpu, svgs, revision);
+        self.svg_rasters.sync(context, &gpu, textures, revision);
         self.timings.svgs_sync += self.svg_rasters.rasterized;
         let requests = &mut self.svg_rasters.requests;
         if !requests.is_empty() {

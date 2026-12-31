@@ -51,6 +51,7 @@ fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 
         });
         pass.set_pipeline(&pipelines.solid);
         pass.set_bind_group(0, pipelines.no_backdrop().bind_group, &[]);
+        pass.set_bind_group(2, &pipelines.dummy_solid_bind_group, &[]);
         set_test_clip(device, queue, pipelines, pass);
         pass.set_immediates(
             0,

@@ -7,6 +7,7 @@ pub(crate) mod damage;
 mod damage_pass;
 mod execute;
 mod glass;
+mod icon_atlas;
 pub(crate) mod opacity_groups;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;

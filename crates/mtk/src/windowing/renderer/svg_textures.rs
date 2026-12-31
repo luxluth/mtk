@@ -5,8 +5,10 @@
 //! changes, it keeps the texture it has, stretched, and gets a new one once
 //! the scale settles (see [`super::raster_zoom`]).
 
+use super::icon_atlas::{IconAtlas, IconSlot, LARGEST_ICON};
 use super::raster_zoom::{RasterZooms, WhileChanging};
 use super::svg_cache::{SvgRasterRequest, SvgRasterResponse};
+use super::textures::Textures;
 use crate::image::ObjectFit;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -40,9 +42,15 @@ impl SvgRaster {
     }
 }
 
+/// Where the pixels of an SVG are.
+pub(super) enum SvgStore {
+    /// In the atlas: it is drawn as a box.
+    Icon(IconSlot),
+    Texture(wgpu::BindGroup),
+}
+
 pub struct SvgSharedTexture {
-    pub _view: wgpu::TextureView,
-    pub bind_group: wgpu::BindGroup,
+    pub(super) store: SvgStore,
     pub revision: u64,
 }
 
@@ -58,8 +66,8 @@ pub struct SvgGpuResource {
 
 impl SvgGpuResource {
     #[inline]
-    pub fn bind_group(&self) -> &wgpu::BindGroup {
-        &self.shared.bind_group
+    pub(super) fn store(&self) -> &SvgStore {
+        &self.shared.store
     }
 
     #[inline]
@@ -76,7 +84,29 @@ pub(super) struct Gpu<'a> {
     pub sampler: &'a wgpu::Sampler,
 }
 
+impl Gpu<'_> {
+    pub fn bind_group(&self, label: &str, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(self.sampler),
+                },
+            ],
+        })
+    }
+}
+
 pub(super) struct SvgRasters {
+    icons: IconAtlas,
+    /// The longest side of the SVGs that go in the atlas.
+    pub largest_icon: u32,
     pub zooms: RasterZooms,
     /// The textures in use, that nodes showing the same thing share.
     cache: HashMap<SvgRaster, Arc<SvgSharedTexture>>,
@@ -96,6 +126,8 @@ pub(super) struct SvgRasters {
 impl SvgRasters {
     pub fn new(no_cache: bool) -> Self {
         Self {
+            icons: IconAtlas::new(),
+            largest_icon: LARGEST_ICON,
             zooms: RasterZooms::new(WhileChanging::Keep),
             cache: HashMap::new(),
             pending: HashMap::new(),
@@ -112,9 +144,10 @@ impl SvgRasters {
         &mut self,
         response: SvgRasterResponse,
         gpu: &Gpu<'_>,
-        svgs: &mut HashMap<crate::Node, SvgGpuResource>,
+        textures: &mut Textures,
         next_revision: &mut u64,
     ) {
+        let svgs = &mut textures.svgs;
         let raster = response.raster;
         // One that failed stays asked for: it would fail again.
         let Some(pixmap) = response.pixmap else {
@@ -134,6 +167,7 @@ impl SvgRasters {
         for (node, zoom) in waiting {
             self.show(svgs, node, Arc::clone(&shared), raster, zoom, next_revision);
         }
+        textures.icons = self.icons.bind_group().cloned();
     }
 
     /// Gives each SVG of `context` its texture. One that has none yet is
@@ -142,9 +176,10 @@ impl SvgRasters {
         &mut self,
         context: &crate::Context,
         gpu: &Gpu<'_>,
-        svgs: &mut HashMap<crate::Node, SvgGpuResource>,
+        textures: &mut Textures,
         next_revision: &mut u64,
     ) {
+        let svgs = &mut textures.svgs;
         let shown = context.svgs.borrow();
         svgs.retain(|node, _| shown.contains_key(node));
         self.pending.retain(|node, _| shown.contains_key(node));
@@ -208,6 +243,7 @@ impl SvgRasters {
             self.requested.retain(|raster| wanted.contains(raster));
         }
         self.zooms.retain_seen();
+        textures.icons = self.icons.bind_group().cloned();
     }
 
     /// Shows `shared` for `node`. A raster still under way for it is no
@@ -254,55 +290,17 @@ impl SvgRasters {
     ) -> Arc<SvgSharedTexture> {
         *next_revision = next_revision.wrapping_add(1);
         let [width, height] = raster.size;
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
+        let slot = if width.max(height) <= self.largest_icon {
+            self.icons.insert(gpu, raster.size, pixmap.data())
+        } else {
+            None
         };
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("SVG Rendered Texture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixmap.data(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * width),
-                rows_per_image: Some(height),
-            },
-            size,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("SVG Bind Group"),
-            layout: gpu.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(gpu.sampler),
-                },
-            ],
-        });
+        let store = match slot {
+            Some(slot) => SvgStore::Icon(slot),
+            None => SvgStore::Texture(texture_of(gpu, raster.size, pixmap.data())),
+        };
         let shared = Arc::new(SvgSharedTexture {
-            _view: view,
-            bind_group,
+            store,
             revision: *next_revision,
         });
         if !self.no_cache {
@@ -310,4 +308,35 @@ impl SvgRasters {
         }
         shared
     }
+}
+
+/// A texture with nothing but one SVG, for the shader to read.
+fn texture_of(gpu: &Gpu<'_>, [width, height]: [u32; 2], pixels: &[u8]) -> wgpu::BindGroup {
+    let size = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("SVG Rendered Texture"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    gpu.queue.write_texture(
+        texture.as_image_copy(),
+        pixels,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * width),
+            rows_per_image: Some(height),
+        },
+        size,
+    );
+    gpu.bind_group("SVG Bind Group", &texture.create_view(&Default::default()))
 }

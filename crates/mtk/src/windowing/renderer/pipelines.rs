@@ -119,7 +119,7 @@ pub struct Pipelines {
     pub blit: wgpu::RenderPipeline,
     pub clear_rect: wgpu::RenderPipeline,
 
-    dummy_solid_bind_group: wgpu::BindGroup,
+    pub(super) dummy_solid_bind_group: wgpu::BindGroup,
     pub scene_data_layout: wgpu::BindGroupLayout,
     pub text_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -279,7 +279,12 @@ impl Pipelines {
         let solid_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Solid Pipeline Layout"),
-                bind_group_layouts: &[Some(&texture_bind_group_layout), Some(&scene_data_layout)],
+                bind_group_layouts: &[
+                    Some(&texture_bind_group_layout),
+                    Some(&scene_data_layout),
+                    // The icons.
+                    Some(&texture_bind_group_layout),
+                ],
                 immediate_size: std::mem::size_of::<SolidPushConstants>() as u32,
             });
 

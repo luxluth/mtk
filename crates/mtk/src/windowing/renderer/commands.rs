@@ -7,6 +7,7 @@ use super::pipelines::ImmediateData;
 use super::quad_batch::QuadInstance;
 use super::retained::prepare_items_retained;
 use super::scene_data::SceneData;
+use super::svg_textures::SvgStore;
 use super::text_batch::RenderTextData;
 use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
@@ -463,6 +464,23 @@ impl Painter<'_> {
             immediate.premultiplied = 1.0;
             (immediate.pos, immediate.quad_size, world) =
                 svg_quad(x, y, w, h, &place.world, svg.raster.size, svg.zoom);
+            if let SvgStore::Icon(slot) = svg.store() {
+                let [x, y] = slot.at.map(|v| v as f32);
+                // Not read by the shader: it tells the icon from another that
+                // was in the same place. A float holds 24 bits.
+                let revision = (svg.revision() & 0xff_ffff) as f32;
+                let icon = QuadInstance {
+                    pos: immediate.pos,
+                    quad_size: immediate.quad_size,
+                    gradient_params: [3.0, x, y, revision],
+                    gradient_range: svg.raster.size,
+                    // Nothing behind it, and none of it under its border.
+                    effects: [0.0, 0.0, 0.0, 1.0],
+                    ..*quad
+                };
+                self.push(icon.with_transform(&world));
+                return true;
+            }
             Kind::Svg
         } else {
             return false;
