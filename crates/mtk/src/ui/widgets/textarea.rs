@@ -138,6 +138,9 @@ pub struct TextAreaInner {
     caret: Node,
     /// Where the pointer is while it selects, in the window.
     drag: Option<(f32, f32)>,
+    /// Where Up and Down aim for, and the caret they left: another caret
+    /// starts from where it is.
+    aim: Option<(usize, f32)>,
     last_click: Option<Instant>,
     click_count: u8,
 }
@@ -149,6 +152,7 @@ impl TextAreaInner {
             editor,
             caret,
             drag: None,
+            aim: None,
             last_click: None,
             click_count: 0,
         }
@@ -192,6 +196,58 @@ impl TextAreaInner {
             &ctx.text_context,
             &[],
         ))
+    }
+
+    /// Moves the caret `lines` lines down, or up when negative, as they are
+    /// drawn. Whether there was a line to go to.
+    fn move_by_lines(&mut self, lines: isize, extend: bool, ctx: &Context) -> bool {
+        let Some([_, _, w, _]) = self.viewport(ctx) else {
+            return false;
+        };
+        let from = self.editor.cursor();
+        let aim = self.aim.filter(|aim| aim.0 == from).map(|aim| aim.1);
+        let to = crate::text::move_by_lines(
+            Some(self.node),
+            self.editor.text(),
+            &self.text_style(ctx),
+            w,
+            from,
+            aim,
+            lines,
+            &ctx.text_context,
+        );
+        let anchor = self.editor.selection_anchor().unwrap_or(from);
+        self.editor.set_selection_anchor(extend.then_some(anchor));
+        let Some((index, x)) = to else {
+            return false;
+        };
+        self.editor.set_cursor(index);
+        self.aim = Some((index, x));
+        true
+    }
+
+    /// Moves the caret by as many lines as show, or to the end of the text
+    /// when it is on its last line.
+    fn move_by_page(&mut self, down: bool, extend: bool, ctx: &Context) {
+        let Some([_, _, w, h]) = self.viewport(ctx) else {
+            return;
+        };
+        let (_, _, line) = crate::text::get_cursor_geometry(
+            Some(self.node),
+            self.editor.text(),
+            &self.text_style(ctx),
+            w,
+            self.editor.cursor(),
+            &ctx.text_context,
+        );
+        let lines = (h / line.max(1.0)).floor().max(1.0) as isize;
+        if !self.move_by_lines(if down { lines } else { -lines }, extend, ctx) {
+            if down {
+                self.editor.move_to_end(extend);
+            } else {
+                self.editor.move_to_start(extend);
+            }
+        }
     }
 
     /// Selects up to the pointer, or up to the edge it went past: what is
@@ -469,12 +525,12 @@ impl View<String> for TextArea {
                             ctx.request_frame();
                         }
                         Key::Named(NamedKey::ArrowUp) => {
-                            element.editor.move_up(shift);
+                            element.move_by_lines(-1, shift, ctx);
                             handled = EventResult::Handled;
                             ctx.request_frame();
                         }
                         Key::Named(NamedKey::ArrowDown) => {
-                            element.editor.move_down(shift);
+                            element.move_by_lines(1, shift, ctx);
                             handled = EventResult::Handled;
                             ctx.request_frame();
                         }
@@ -497,12 +553,12 @@ impl View<String> for TextArea {
                             ctx.request_frame();
                         }
                         Key::Named(NamedKey::PageUp) => {
-                            element.editor.move_up(shift);
+                            element.move_by_page(false, shift, ctx);
                             handled = EventResult::Handled;
                             ctx.request_frame();
                         }
                         Key::Named(NamedKey::PageDown) => {
-                            element.editor.move_down(shift);
+                            element.move_by_page(true, shift, ctx);
                             handled = EventResult::Handled;
                             ctx.request_frame();
                         }
@@ -988,5 +1044,96 @@ mod tests {
         ctx.modifiers = Default::default();
         let typed = Event::Ime(Ime::Commit("x".into()));
         assert_eq!(send(typed, &mut ctx), (true, true, true));
+    }
+
+    /// Up and Down go through every line as it is drawn, one at a time, and
+    /// come back the same way; a page is several.
+    #[test]
+    fn test_the_caret_moves_by_drawn_lines() {
+        let text = "one two three four five six seven eight nine ten\n\n\
+            \u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9} accents here\n\
+            averyveryverylongwordthatdoesnotfitatall and more\nend";
+        for wrap in [true, false] {
+            for width in [70.0, 130.0, 400.0] {
+                let mut ctx = Context::new();
+                let style = TextStyle::new().wrap(wrap);
+                let view = text_area().style(
+                    Style::new()
+                        .width(Size::px(width))
+                        .height(Size::px(60.0))
+                        .set_text_style(style.clone()),
+                );
+                let mut element = view.build(&mut ctx);
+                let node = element.node;
+                ctx.root_attach(node);
+                ctx.request_focus(node);
+                let state = text.to_string();
+                view.handle_event(&mut element, &state, Event::Tick { dt: 0.01 }, &mut ctx);
+                ctx.compute_layout(500.0, 500.0);
+                let place = |element: &TextAreaInner, ctx: &Context| {
+                    let at = element.editor.cursor();
+                    crate::text::get_cursor_geometry(
+                        Some(node),
+                        text,
+                        &style,
+                        width,
+                        at,
+                        &ctx.text_context,
+                    )
+                };
+                let lines = {
+                    let mut cx = ctx.text_context.lock().unwrap();
+                    let entry = cx.get_or_create_layout(Some(node), text, &style, width, &[]);
+                    entry.layout.len()
+                };
+                let press = |key, element: &mut TextAreaInner, ctx: &mut Context| {
+                    let event = Event::KeyboardInput {
+                        event: crate::ui::KeyEvent::new(
+                            Key::Named(key),
+                            winit::event::ElementState::Pressed,
+                        ),
+                        is_synthetic: false,
+                    };
+                    view.handle_event(element, &state, event, ctx);
+                    ctx.compute_layout(500.0, 500.0);
+                };
+                let name = format!("wrap {wrap}, {width}");
+                for start in [0, 4] {
+                    element.editor.set_cursor(start);
+                    let (x, mut y, h) = place(&element, &ctx);
+                    let mut stops = vec![start];
+                    for line in 1..lines {
+                        press(NamedKey::ArrowDown, &mut element, &mut ctx);
+                        let (to_x, to_y, _) = place(&element, &ctx);
+                        assert!((to_y - y - h).abs() < 1.5, "{name}: {line} {y} {to_y}");
+                        assert!(to_x < x + 8.0, "{name}: {line} {x} {to_x}");
+                        y = to_y;
+                        stops.push(element.editor.cursor());
+                    }
+                    press(NamedKey::ArrowDown, &mut element, &mut ctx);
+                    assert_eq!(element.editor.cursor(), stops[lines - 1], "{name}");
+                    for stop in stops.iter().rev().skip(1) {
+                        press(NamedKey::ArrowUp, &mut element, &mut ctx);
+                        assert_eq!(element.editor.cursor(), *stop, "{name}: {stops:?}");
+                    }
+                    let page = (60.0 / h) as usize;
+                    press(NamedKey::PageDown, &mut element, &mut ctx);
+                    assert_eq!(
+                        element.editor.cursor(),
+                        stops[page.min(lines - 1)],
+                        "{name}"
+                    );
+                }
+                for _ in 0..lines + 1 {
+                    press(NamedKey::PageDown, &mut element, &mut ctx);
+                }
+                assert_eq!(element.editor.cursor(), text.len(), "{name}");
+                ctx.modifiers = winit::keyboard::ModifiersState::SHIFT;
+                for _ in 0..lines + 1 {
+                    press(NamedKey::PageUp, &mut element, &mut ctx);
+                }
+                assert_eq!(element.editor.selection(), Some((0, text.len())), "{name}");
+            }
+        }
     }
 }

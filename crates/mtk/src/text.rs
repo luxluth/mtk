@@ -789,6 +789,55 @@ fn index_at(layout: &parley::Layout<Color>, x: f32, y: f32) -> usize {
     }
 }
 
+/// Where a caret goes from the byte `from`, `lines` lines down, or up when
+/// negative, as they are drawn. It aims for `x`, where it was before it went
+/// through shorter lines, or else where it is. Returns the byte, and `x`.
+///
+/// None when there is no line there.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn move_by_lines(
+    node: Option<Node>,
+    text: &str,
+    text_style: &TextStyle,
+    avail_w: f32,
+    from: usize,
+    x: Option<f32>,
+    lines: isize,
+    shared_ctx: &SharedTextContext,
+) -> Option<(usize, f32)> {
+    let mut ctx_guard = shared_ctx.lock().unwrap();
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, &[]);
+    let layout = &entry.layout;
+    let caret = Cursor::from_byte_index(layout, from, parley::layout::Affinity::Downstream)
+        .geometry(layout, 1.0);
+    let x = x.unwrap_or(caret.x0 as f32);
+    let middle = ((caret.y0 + caret.y1) * 0.5) as f32;
+    let last = layout.len().checked_sub(1)?;
+    let at = (0..=last)
+        .find(|&i| {
+            layout
+                .get(i)
+                .is_some_and(|l| middle < l.metrics().block_max_coord)
+        })
+        .unwrap_or(last);
+    let to = at.saturating_add_signed(lines).min(last);
+    if to == at {
+        return None;
+    }
+    let line = layout.get(to)?;
+    let metrics = line.metrics();
+    let y = (metrics.block_min_coord + metrics.block_max_coord) * 0.5;
+    let mut index = index_at(layout, x, y);
+    // The end of a line that wraps is the start of the next: stay before the
+    // last letter.
+    let range = line.text_range();
+    if to != last && line.break_reason() != BreakReason::Explicit && index >= range.end {
+        let ends = Cluster::from_byte_index(layout, range.end.saturating_sub(1));
+        index = ends.map_or(range.start, |cluster| cluster.text_range().start);
+    }
+    Some((index, x))
+}
+
 /// Room added to the width lines wrap at, for a text as wide as its box.
 const WRAP_ROOM: f32 = 0.5;
 
