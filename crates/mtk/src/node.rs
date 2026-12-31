@@ -441,6 +441,7 @@ impl Node {
         let inner_h = (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
         crate::text::get_range_geometry(
+            Some(*self),
             text,
             style,
             inner_w,

@@ -86,7 +86,7 @@ fn test_frosted_glass_layout() {
             };
 
         let text_ctx = ctx.text_context.clone();
-        crate::text::measure_text(text, style, avail_w, avail_h, &text_ctx, spans)
+        crate::text::measure_text(None, text, style, avail_w, avail_h, &text_ctx, spans)
     });
 
     let view = row((column((

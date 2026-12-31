@@ -1,5 +1,6 @@
 mod elide;
 
+use crate::Node;
 use crate::colors::Color;
 use crate::style::{Ellipsis, TextStyle};
 use parley::fontique::Blob;
@@ -280,8 +281,6 @@ pub struct TextLayoutCacheKey {
     pub ellipsis: Option<Ellipsis>,
     pub strikethrough: bool,
     pub underline: bool,
-    pub selection: Option<(usize, usize)>,
-    pub preedit_range: Option<(usize, usize)>,
     pub inner_w_bits: u32,
     pub spans_hash: u64,
 }
@@ -299,8 +298,6 @@ pub struct TextLayoutLookupKey<'a> {
     pub ellipsis: Option<Ellipsis>,
     pub strikethrough: bool,
     pub underline: bool,
-    pub selection: Option<(usize, usize)>,
-    pub preedit_range: Option<(usize, usize)>,
     pub inner_w_bits: u32,
     pub spans_hash: u64,
 }
@@ -318,8 +315,6 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
         self.ellipsis.hash(state);
         self.strikethrough.hash(state);
         self.underline.hash(state);
-        self.selection.hash(state);
-        self.preedit_range.hash(state);
         self.inner_w_bits.hash(state);
         self.spans_hash.hash(state);
     }
@@ -327,8 +322,7 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
 
 impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
     fn equivalent(&self, key: &TextLayoutCacheKey) -> bool {
-        self.text == key.text
-            && self.font_size_bits == key.font_size_bits
+        self.font_size_bits == key.font_size_bits
             && self.line_height_bits == key.line_height_bits
             && self.font_family == key.font_family
             && self.font_weight_bits == key.font_weight_bits
@@ -338,10 +332,9 @@ impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
             && self.ellipsis == key.ellipsis
             && self.strikethrough == key.strikethrough
             && self.underline == key.underline
-            && self.selection == key.selection
-            && self.preedit_range == key.preedit_range
             && self.inner_w_bits == key.inner_w_bits
             && self.spans_hash == key.spans_hash
+            && self.text == key.text
     }
 }
 
@@ -359,8 +352,6 @@ impl<'a> TextLayoutLookupKey<'a> {
             ellipsis: self.ellipsis,
             strikethrough: self.strikethrough,
             underline: self.underline,
-            selection: self.selection,
-            preedit_range: self.preedit_range,
             inner_w_bits: self.inner_w_bits,
             spans_hash: self.spans_hash,
         }
@@ -400,6 +391,14 @@ impl TextLayoutCacheEntry {
     }
 }
 
+/// Bytes from which a text belongs to its node instead of being shared: it is
+/// seldom shown twice, and its layout takes some 50 times as many.
+const OWNED_LEN: usize = 1024;
+/// Layouts a node keeps of its long text, one for each width it was asked for.
+const OWNED_LAYOUTS: usize = 2;
+/// Bytes of text that fill a generation of the shared layouts.
+const GENERATION_BYTES: usize = 1 << 20;
+
 /// Holds the shared text rendering state.
 pub struct TextContext {
     pub font_cx: FontContext,
@@ -411,6 +410,11 @@ pub struct TextContext {
     pub previous_cache: hashbrown::HashMap<TextLayoutCacheKey, Arc<TextLayoutCacheEntry>>,
     /// Maximum capacity per generation before aging out `previous_cache`.
     pub generation_capacity: usize,
+    /// Bytes of text in `current_cache`: a generation is full of them too.
+    current_bytes: usize,
+    /// The layouts of each node with a long text, the last used at the end.
+    /// They are of one text: a new one drops those of the old.
+    owned: hashbrown::HashMap<Node, Vec<(TextLayoutCacheKey, Arc<TextLayoutCacheEntry>)>>,
     /// What font sizes in `rem`, viewport units or calcs refer to: the units
     /// of the last layout (`Context` keeps it up to date).
     pub units: crate::style::UnitContext,
@@ -425,6 +429,8 @@ impl TextContext {
             current_cache: hashbrown::HashMap::new(),
             previous_cache: hashbrown::HashMap::new(),
             generation_capacity: 4096,
+            current_bytes: 0,
+            owned: hashbrown::HashMap::new(),
             units: crate::style::UnitContext::default(),
         }
     }
@@ -440,15 +446,35 @@ impl TextContext {
         self.clear_cache();
     }
 
-    /// Clears both generations of the layout cache.
+    /// Clears both generations of the layout cache, and the nodes' layouts.
     pub fn clear_cache(&mut self) {
+        self.owned.clear();
+        self.current_bytes = 0;
         self.current_cache.clear();
         self.previous_cache.clear();
     }
 
-    /// Returns the total number of cached layout entries across both generations.
+    /// Returns the total number of cached layouts.
     pub fn cached_layout_count(&self) -> usize {
-        self.current_cache.len() + self.previous_cache.len()
+        let owned: usize = self.owned.values().map(Vec::len).sum();
+        self.current_cache.len() + self.previous_cache.len() + owned
+    }
+
+    /// Drops the layouts of a node that is gone.
+    pub(crate) fn forget(&mut self, node: Node) {
+        self.owned.remove(&node);
+    }
+
+    /// Keeps a layout for every text like it to share.
+    fn share(&mut self, key: TextLayoutCacheKey, entry: Arc<TextLayoutCacheEntry>) {
+        if self.current_cache.len() >= self.generation_capacity
+            || self.current_bytes >= GENERATION_BYTES
+        {
+            self.previous_cache = std::mem::take(&mut self.current_cache);
+            self.current_bytes = 0;
+        }
+        self.current_bytes += key.text.len();
+        self.current_cache.insert(key, entry);
     }
 
     /// Loads and registers a font file from disk.
@@ -461,13 +487,15 @@ impl TextContext {
     /// The layout of `text` for a box `avail_w` wide, made once and kept.
     /// Text that wraps breaks its lines at that width, and text with an
     /// [`Ellipsis`] is shortened to it.
+    ///
+    /// A long text belongs to the `node` that shows it, for each edit not to
+    /// leave a layout behind. Short ones are shared.
     pub fn get_or_create_layout(
         &mut self,
+        node: Option<Node>,
         text: &str,
         text_style: &TextStyle,
         avail_w: f32,
-        selection: Option<(usize, usize)>,
-        preedit_range: Option<(usize, usize)>,
         spans: &[TextSpan<()>],
     ) -> Arc<TextLayoutCacheEntry> {
         let font_style_u8 = match text_style.font_style {
@@ -486,14 +514,7 @@ impl TextContext {
             .filter(|_| !text_style.wrap && avail_w.is_finite());
         let mut natural = None;
         if ellipsis.is_some() {
-            let full = self.get_or_create_layout(
-                text,
-                text_style,
-                f32::INFINITY,
-                selection,
-                preedit_range,
-                spans,
-            );
+            let full = self.get_or_create_layout(node, text, text_style, f32::INFINITY, spans);
             if full.actual_text_width <= room + elide::TOLERANCE {
                 return full;
             }
@@ -521,11 +542,23 @@ impl TextContext {
             ellipsis,
             strikethrough: text_style.strikethrough,
             underline: text_style.underline,
-            selection,
-            preedit_range,
             inner_w_bits,
             spans_hash,
         };
+
+        let owner = node.filter(|_| text.len() >= OWNED_LEN);
+        if let Some(owner) = owner {
+            if let Some(layouts) = self.owned.get_mut(&owner)
+                && let Some(at) = layouts.iter().position(|(k, _)| lookup_key.equivalent(k))
+            {
+                layouts[at..].rotate_left(1);
+                return Arc::clone(&layouts[layouts.len() - 1].1);
+            }
+        } else if let Some(node) = node
+            && !self.owned.is_empty()
+        {
+            self.owned.remove(&node);
+        }
 
         // 1. Check current active generation (fast path, zero allocation)
         if let Some(entry) = self.current_cache.get(&lookup_key) {
@@ -534,35 +567,17 @@ impl TextContext {
 
         // 2. Check previous generation; if found, promote to current generation (zero allocation)
         if let Some((prev_key, entry)) = self.previous_cache.remove_entry(&lookup_key) {
-            let cloned_entry = Arc::clone(&entry);
-            if self.current_cache.len() >= self.generation_capacity {
-                self.previous_cache = std::mem::take(&mut self.current_cache);
-            }
-            self.current_cache.insert(prev_key, entry);
-            return cloned_entry;
+            self.share(prev_key, Arc::clone(&entry));
+            return entry;
         }
 
         let entry = Arc::new(match (ellipsis, natural) {
-            (Some(at), Some(natural)) => self.elide(
-                &natural.layout,
-                text,
-                text_style,
-                at,
-                avail_w,
-                selection,
-                preedit_range,
-                spans,
-            ),
+            (Some(at), Some(natural)) => {
+                self.elide(&natural.layout, text, text_style, at, avail_w, spans)
+            }
             _ => {
                 let max_advance = wraps.then_some(avail_w + 0.5);
-                let layout = self.shape(
-                    text,
-                    text_style,
-                    max_advance,
-                    selection,
-                    preedit_range,
-                    spans,
-                );
+                let layout = self.shape(text, text_style, max_advance, spans);
                 TextLayoutCacheEntry {
                     actual_text_width: layout.width(),
                     actual_text_height: layout.height(),
@@ -572,12 +587,17 @@ impl TextContext {
             }
         });
 
-        if self.current_cache.len() >= self.generation_capacity {
-            self.previous_cache = std::mem::take(&mut self.current_cache);
+        let key = lookup_key.to_cache_key();
+        if let Some(owner) = owner {
+            let layouts = self.owned.entry(owner).or_default();
+            layouts.retain(|(k, _)| k.text == text);
+            if layouts.len() >= OWNED_LAYOUTS {
+                layouts.remove(0);
+            }
+            layouts.push((key, Arc::clone(&entry)));
+        } else {
+            self.share(key, Arc::clone(&entry));
         }
-
-        self.current_cache
-            .insert(lookup_key.to_cache_key(), Arc::clone(&entry));
         entry
     }
 
@@ -587,8 +607,6 @@ impl TextContext {
         text: &str,
         text_style: &TextStyle,
         max_advance: Option<f32>,
-        selection: Option<(usize, usize)>,
-        preedit_range: Option<(usize, usize)>,
         spans: &[TextSpan<()>],
     ) -> parley::Layout<Color> {
         let display_scale = 1.0;
@@ -618,14 +636,6 @@ impl TextContext {
 
         if text_style.underline {
             builder.push_default(StyleProperty::Underline(true));
-        }
-
-        if let Some((start, end)) = preedit_range {
-            builder.push(StyleProperty::Underline(true), start..end);
-        }
-
-        if let Some((start, end)) = selection {
-            builder.push(StyleProperty::Brush(text_style.selection_color), start..end);
         }
 
         for span in spans {
@@ -670,7 +680,9 @@ impl Default for TextContext {
 
 pub type SharedTextContext = Arc<Mutex<TextContext>>;
 
+/// The size of `text`, shown by `node` if there is one yet.
 pub fn measure_text(
+    node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
     avail_w: f32,
@@ -687,7 +699,7 @@ pub fn measure_text(
     } else {
         (avail_w, f32::INFINITY)
     };
-    let entry = ctx_guard.get_or_create_layout(text, text_style, layout_w, None, None, spans);
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, layout_w, spans);
 
     TextComputedOutput {
         computed_width: entry.actual_text_width.ceil().min(max_w),
@@ -702,6 +714,7 @@ pub fn measure_text(
 }
 
 pub fn hit_test_text(
+    node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
     avail_w: f32,
@@ -712,7 +725,7 @@ pub fn hit_test_text(
     spans: &[TextSpan<()>],
 ) -> usize {
     let mut ctx_guard = shared_ctx.lock().unwrap();
-    let entry = ctx_guard.get_or_create_layout(text, text_style, avail_w, None, None, spans);
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
     let layout = &entry.layout;
     let actual_text_width = entry.actual_text_width;
     let actual_text_height = entry.actual_text_height;
@@ -777,7 +790,9 @@ pub fn hit_test_text(
 }
 
 /// Returns the bounding rectangles (in local text coordinates `[x, y, w, h]`) of a byte range in the text.
+#[allow(clippy::too_many_arguments)]
 pub fn get_range_geometry(
+    node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
     avail_w: f32,
@@ -787,7 +802,7 @@ pub fn get_range_geometry(
     spans: &[TextSpan<()>],
 ) -> Vec<[f32; 4]> {
     let mut ctx_guard = shared_ctx.lock().unwrap();
-    let entry = ctx_guard.get_or_create_layout(text, text_style, avail_w, None, None, spans);
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
     let layout = &entry.layout;
     let actual_text_width = entry.actual_text_width;
     let actual_text_height = entry.actual_text_height;
@@ -851,6 +866,7 @@ pub fn get_range_geometry(
 }
 
 pub fn get_cursor_geometry(
+    node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
     avail_w: f32,
@@ -860,7 +876,7 @@ pub fn get_cursor_geometry(
     // The very layout that is drawn and clicked on: laid out in any other way,
     // the caret would be told to be on another line.
     let mut ctx_guard = shared_ctx.lock().unwrap();
-    let entry = ctx_guard.get_or_create_layout(text, text_style, avail_w, None, None, &[]);
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, &[]);
     let layout = &entry.layout;
 
     let actual_text_width = layout.width();
@@ -959,14 +975,8 @@ mod tests {
             TextSpan::new(3..12).color(clr!(red)),
         ];
 
-        let entry = text_cx.get_or_create_layout(
-            "fn calculate",
-            &text_style,
-            f32::INFINITY,
-            None,
-            None,
-            &spans,
-        );
+        let entry =
+            text_cx.get_or_create_layout(None, "fn calculate", &text_style, f32::INFINITY, &spans);
 
         let line = entry
             .layout
@@ -1008,28 +1018,28 @@ mod tests {
         let style = TextStyle::default();
 
         // 1. Insert 3 items to fill generation 0
-        let entry1 = text_cx.get_or_create_layout("Item 1", &style, 100.0, None, None, &[]);
-        let _entry2 = text_cx.get_or_create_layout("Item 2", &style, 100.0, None, None, &[]);
-        let _entry3 = text_cx.get_or_create_layout("Item 3", &style, 100.0, None, None, &[]);
+        let entry1 = text_cx.get_or_create_layout(None, "Item 1", &style, 100.0, &[]);
+        let _entry2 = text_cx.get_or_create_layout(None, "Item 2", &style, 100.0, &[]);
+        let _entry3 = text_cx.get_or_create_layout(None, "Item 3", &style, 100.0, &[]);
 
         assert_eq!(text_cx.current_cache.len(), 3);
         assert_eq!(text_cx.previous_cache.len(), 0);
 
         // 2. Insert 4th item -> causes generation rollover!
         // current_cache moves to previous_cache; 4th item goes into new current_cache
-        let _entry4 = text_cx.get_or_create_layout("Item 4", &style, 100.0, None, None, &[]);
+        let _entry4 = text_cx.get_or_create_layout(None, "Item 4", &style, 100.0, &[]);
         assert_eq!(text_cx.current_cache.len(), 1);
         assert_eq!(text_cx.previous_cache.len(), 3);
 
         // 3. Query "Item 1" which lives in previous_cache -> should be promoted to current_cache!
-        let entry1_hit = text_cx.get_or_create_layout("Item 1", &style, 100.0, None, None, &[]);
+        let entry1_hit = text_cx.get_or_create_layout(None, "Item 1", &style, 100.0, &[]);
         assert!(Arc::ptr_eq(&entry1, &entry1_hit));
         assert_eq!(text_cx.current_cache.len(), 2);
         assert_eq!(text_cx.previous_cache.len(), 2); // "Item 1" was moved out of previous_cache
 
         // 4. Fill up current_cache until rollover again
-        let _entry5 = text_cx.get_or_create_layout("Item 5", &style, 100.0, None, None, &[]);
-        let _entry6 = text_cx.get_or_create_layout("Item 6", &style, 100.0, None, None, &[]);
+        let _entry5 = text_cx.get_or_create_layout(None, "Item 5", &style, 100.0, &[]);
+        let _entry6 = text_cx.get_or_create_layout(None, "Item 6", &style, 100.0, &[]);
         // Now current has 1, 4, 5, 6 -> rollover!
         // "Item 2" and "Item 3" (which were never queried) get naturally evicted!
         assert!(
@@ -1055,12 +1065,55 @@ mod tests {
         use crate::style::LineHeight;
         let cx: SharedTextContext = Arc::default();
         let tall = |ratio| TextStyle::new().line_height(LineHeight::Relative(ratio));
-        let height = |ratio| measure_text("a\nb\nc", &tall(ratio), 100., 100., &cx, &[]);
+        let height = |ratio| measure_text(None, "a\nb\nc", &tall(ratio), 100., 100., &cx, &[]);
         let (one, two) = (height(1.0).computed_height, height(2.0).computed_height);
         assert_eq!(two, one * 2.0);
 
-        let (_, y, _) = get_cursor_geometry("a\nb\nc", &tall(2.0), 100., 4, &cx);
-        let index = hit_test_text("a\nb\nc", &tall(2.0), 100., 100., 0., y + 1., &cx, &[]);
+        let (_, y, _) = get_cursor_geometry(None, "a\nb\nc", &tall(2.0), 100., 4, &cx);
+        let index = hit_test_text(
+            None,
+            "a\nb\nc",
+            &tall(2.0),
+            100.,
+            100.,
+            0.,
+            y + 1.,
+            &cx,
+            &[],
+        );
         assert_eq!(index, 4);
+    }
+
+    /// Editing a long text leaves no layout of what it was, and a text that is
+    /// gone none at all.
+    #[test]
+    fn a_long_text_replaces_its_layout() {
+        let mut ctx = crate::Context::new();
+        let node = ctx.create_node();
+        let style = TextStyle::default();
+        let mut text = "some words ".repeat(200);
+        for i in 0..20 {
+            text.push('a');
+            let mut cx = ctx.text_context.lock().unwrap();
+            let mut at = |w| cx.get_or_create_layout(Some(node), &text, &style, w, &[]);
+            let (wide, narrow) = (at(f32::INFINITY), at(300.0));
+            assert!(Arc::ptr_eq(&wide, &at(f32::INFINITY)), "edit {i}");
+            assert!(Arc::ptr_eq(&narrow, &at(300.0)), "edit {i}");
+            assert!(cx.cached_layout_count() <= 2, "edit {i}");
+        }
+        ctx.destroy_node(node);
+        assert_eq!(ctx.text_context.lock().unwrap().cached_layout_count(), 0);
+    }
+
+    /// Shared layouts are bounded by how much text they are of.
+    #[test]
+    fn shared_layouts_are_bounded_by_size() {
+        let mut cx = TextContext::new();
+        let style = TextStyle::default();
+        for i in 0..12 {
+            let text = format!("{i} {}", "words ".repeat(50_000));
+            cx.get_or_create_layout(None, &text, &style, 300.0, &[]);
+            assert!(cx.cached_layout_count() <= 8);
+        }
     }
 }

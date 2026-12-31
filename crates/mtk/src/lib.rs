@@ -1167,8 +1167,11 @@ impl Context {
         let morph_suppressed_nodes = &mut self.morph_suppressed_nodes;
         let morph_flight_nodes = &mut self.morph_flight_nodes;
 
+        let mut text_context = self.text_context.lock().unwrap();
+
         self.layout.destroy_node_with(node.0, |destroyed_id| {
             let n = Node(destroyed_id);
+            text_context.forget(n);
             accessibility_nodes.remove(&n);
             accessible_parts.remove(&n);
             dirty_accessibility.remove(&n);
@@ -1343,6 +1346,7 @@ impl Context {
                         (&default_style, &[][..])
                     };
                     let out = crate::text::measure_text(
+                        Some(Node(node_id)),
                         text,
                         style,
                         avail_w,

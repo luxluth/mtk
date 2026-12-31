@@ -4207,3 +4207,171 @@ fn test_no_seam_between_a_border_and_its_background() {
     let diagonal = pixels[18 * 80 + 18];
     assert!(diagonal[0] <= 2, "{diagonal:?}");
 }
+
+/// Only the glyphs around what shows of a long text are made: the pixels are
+/// those of the whole text, wherever it scrolls and however it is drawn.
+#[test]
+fn test_long_text_is_drawn_as_if_whole() {
+    use super::text_batch::shown::ALL;
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let line =
+        |i: usize| format!("{i} quick brown foxes \u{645}\u{631}\u{62d}\u{628}\u{627} jump over");
+    let tall: String = (0..400).map(|i| line(i) + "\n").collect();
+    let wide: String = (0..400).map(|i| line(i) + " ").collect();
+    let blue = Color::blue;
+    let plain = crate::TextStyle::new().color(Color::black).font_size(14.0);
+    let decorated = plain.clone().underline(true).strikethrough(true);
+    let (w, h) = (260, 120);
+    let mut pipe = OffscreenReferencePipe::new(device.clone(), queue.clone(), w, h, false);
+    let mut whole = OffscreenReferencePipe::new(device, queue, w, h, true);
+    for (name, text, style, look) in [
+        ("tall", &tall, &plain, Style::new()),
+        ("wide", &wide, &plain, Style::new()),
+        ("decorated", &tall, &decorated, Style::new()),
+        ("decorated, wide", &wide, &decorated, Style::new()),
+        ("wraps", &wide, &plain.clone().wrap(true), Style::new()),
+        ("blurred", &tall, &plain, Style::new().blur(3.0)),
+        ("turned", &tall, &plain, Style::new().rotate_deg(20.0)),
+    ] {
+        let mut ctx = Context::new();
+        let root = white_page(&mut ctx, w, h);
+        let node = put_box(&mut ctx, root, [20.0, 10.0, 200.0, 90.0], look);
+        node.update_constraints(&mut ctx, |c| c.overflow = crate::Overflow::Hidden);
+        let mut info = crate::TextRenderInfo::new(style.clone());
+        info.style.selection_color = Color::red;
+        info.style.selection_bg = blue;
+        let mut fewest = usize::MAX;
+        for step in 0..60usize {
+            // Mostly small steps, that keep the glyphs, and some jumps.
+            let at = (step * 13 + step / 10 * 900) as f32;
+            node.update_constraints(&mut ctx, |c| {
+                if name.contains("wide") {
+                    c.scroll.x = at;
+                } else {
+                    c.scroll.y = at;
+                }
+            });
+            info.cursor = Some(text.floor_char_boundary(step / 7 * 31));
+            info.selection = match step / 6 % 4 {
+                0 => None,
+                1 => Some((0, text.len())),
+                2 => Some((40, 900 + step * 7)),
+                _ => Some((1000, 1030)),
+            }
+            .map(|(a, b)| (text.floor_char_boundary(a), text.floor_char_boundary(b)));
+            node.set_text_with_userdata(&mut ctx, text, info.clone());
+            ctx.compute_layout(w as f32, h as f32);
+            let area = crate::style::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+            };
+            ctx.build_render_list(area);
+            let (shown, _) = pipe.render(&mut ctx);
+            fewest = fewest.min(pipe.text_batch.scratch_instances.len());
+            ALL.set(true);
+            let (all, _) = whole.render(&mut ctx);
+            ALL.set(false);
+            let glyphs = whole.text_batch.scratch_instances.len();
+            assert!(fewest * 2 < glyphs, "{name}: {fewest} of {glyphs}");
+            let worst = largest_difference(&shown, &all);
+            // The GPU rounds a turned glyph otherwise among others.
+            let allowed = match name {
+                "blurred" => 3,
+                "turned" => 2,
+                _ => 0,
+            };
+            assert!(worst <= allowed, "{name}, step {step}: {worst}");
+            ctx.dirty_effects.clear();
+            ctx.dirty_text.clear();
+        }
+    }
+}
+
+/// Selected letters look as if a span coloured them.
+#[test]
+fn test_selected_letters_change_colour() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let text = "One fine day \u{645}\u{631}\u{62d}\u{628}\u{627} \u{628}\u{643} and more";
+    let words = |a: &str, b: &str| (text.find(a).unwrap(), text.find(b).unwrap());
+    for underline in [false, true] {
+        for range in [
+            words("fine", "day"),
+            words("day", "\u{628}\u{643}"),
+            (0, text.len()),
+        ] {
+            let draw = |selected: bool| {
+                let mut ctx = Context::new();
+                let root = white_page(&mut ctx, 300, 40);
+                let node = put_box(&mut ctx, root, [5.0, 5.0, 290.0, 30.0], Style::new());
+                let style = crate::TextStyle::new()
+                    .color(Color::black)
+                    .font_size(16.0)
+                    .underline(underline);
+                let mut info = crate::TextRenderInfo::new(style);
+                info.style.selection_color = Color::red;
+                info.style.selection_bg = Color::transparent;
+                if selected {
+                    info.selection = Some(range);
+                } else {
+                    let span = crate::text::TextSpan::new(range.0..range.1);
+                    info.spans = vec![span.color(Color::red)];
+                }
+                node.set_text_with_userdata(&mut ctx, text, info);
+                ctx.compute_layout(300.0, 40.0);
+                ctx.build_render_list(crate::style::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 300.0,
+                    h: 40.0,
+                });
+                let (device, queue) = (device.clone(), queue.clone());
+                OffscreenReferencePipe::new(device, queue, 300, 40, true)
+                    .render(&mut ctx)
+                    .0
+            };
+            let worst = largest_difference(&draw(true), &draw(false));
+            assert_eq!(worst, 0, "{range:?}, underlined: {underline}");
+        }
+    }
+}
+
+/// A box that opens over a long text shows the lines it uncovers, though the
+/// text itself does not change.
+#[test]
+fn test_opening_a_clip_shows_more_of_a_long_text() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let text: String = (0..400).map(|i| format!("line number {i}\n")).collect();
+    let (w, h) = (200, 900);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    let clip = put_box(&mut ctx, root, [0.0, 0.0, 200.0, 40.0], Style::new());
+    clip.update_constraints(&mut ctx, |c| c.overflow = crate::Overflow::Hidden);
+    let node = put_box(&mut ctx, clip, [0.0, 0.0, 200.0, 8000.0], Style::new());
+    let style = crate::TextStyle::new().color(Color::black).font_size(14.0);
+    node.set_text_with_userdata(&mut ctx, &text, style);
+    let mut kept = OffscreenReferencePipe::new(device.clone(), queue.clone(), w, h, false);
+    for height in [40.0, 300.0, 880.0] {
+        clip.update_constraints(&mut ctx, |c| c.height = Size::px(height));
+        ctx.compute_layout(w as f32, h as f32);
+        ctx.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: w as f32,
+            h: h as f32,
+        });
+        let (shown, _) = kept.render(&mut ctx);
+        let (device, queue) = (device.clone(), queue.clone());
+        let (fresh, _) = OffscreenReferencePipe::new(device, queue, w, h, true).render(&mut ctx);
+        assert_eq!(largest_difference(&shown, &fresh), 0, "{height}");
+        ctx.dirty_effects.clear();
+        ctx.dirty_text.clear();
+    }
+}

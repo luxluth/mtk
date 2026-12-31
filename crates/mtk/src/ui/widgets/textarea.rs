@@ -178,6 +178,7 @@ impl TextAreaInner {
         let [left, top, w, h] = self.viewport(ctx)?;
         let scroll = self.node.get_constraints(ctx)?.scroll;
         Some(crate::text::hit_test_text(
+            Some(self.node),
             &self.editor.display_text(),
             &self.text_style(ctx),
             w,
@@ -220,6 +221,7 @@ impl TextAreaInner {
             return false;
         };
         let measured = crate::text::measure_text(
+            Some(self.node),
             &self.editor.display_text(),
             &self.text_style(ctx),
             w,
@@ -664,6 +666,7 @@ impl View<String> for TextArea {
             let text_style_for_scroll = element.text_style(ctx);
 
             let (cx, cy, ch) = crate::text::get_cursor_geometry(
+                Some(element.node),
                 &element.editor.display_text(),
                 &text_style_for_scroll,
                 inner_w,
@@ -672,6 +675,7 @@ impl View<String> for TextArea {
             );
 
             let measured = crate::text::measure_text(
+                Some(element.node),
                 &element.editor.display_text(),
                 &text_style_for_scroll,
                 inner_w,
@@ -931,6 +935,7 @@ mod tests {
                 ctx.compute_layout(400.0, 2000.0);
                 let around = 2.0 * (padding + border);
                 let lines = crate::text::measure_text(
+                    None,
                     &text,
                     &style,
                     width - around,

@@ -135,6 +135,7 @@ impl<Id> RichTextElement<Id> {
 }
 
 fn compute_span_geometry(
+    node: Node,
     text: &str,
     text_style: &TextStyle,
     inner_w: f32,
@@ -145,8 +146,16 @@ fn compute_span_geometry(
     text_cx: &crate::text::SharedTextContext,
     spans: &[TextSpan<()>],
 ) -> SpanGeometry {
-    let local_rects =
-        crate::text::get_range_geometry(text, text_style, inner_w, inner_h, range, text_cx, spans);
+    let local_rects = crate::text::get_range_geometry(
+        Some(node),
+        text,
+        text_style,
+        inner_w,
+        inner_h,
+        range,
+        text_cx,
+        spans,
+    );
 
     let (min_x, min_y, max_x, max_y) = local_rects.iter().fold(
         (
@@ -295,6 +304,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                         let initial_untyped = element.compute_effective_untyped_spans();
 
                         let offset = crate::text::hit_test_text(
+                            Some(element.node),
                             &element.current_text,
                             &text_style,
                             inner_w,
@@ -367,6 +377,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
 
                             let new_geom = matched_span.map(|s| {
                                 compute_span_geometry(
+                                    element.node,
                                     &element.current_text,
                                     &text_style,
                                     inner_w,

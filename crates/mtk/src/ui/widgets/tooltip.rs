@@ -231,6 +231,7 @@ pub(crate) fn compute_absolute_position(
 
 fn measure_tooltip_dimensions(text: &str, style: &Style, ctx: &Context) -> (f32, f32) {
     let out = crate::text::measure_text(
+        None,
         text,
         &style.base_text_style,
         f32::INFINITY,

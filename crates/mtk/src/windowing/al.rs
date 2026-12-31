@@ -168,6 +168,7 @@ where
             let text_context = ctx.text_context.clone();
             std::thread::spawn(move || {
                 crate::text::measure_text(
+                    None,
                     "Aa \u{2715}",
                     &TextStyle::default(),
                     f32::INFINITY,
@@ -184,7 +185,7 @@ where
         let root_node = view.get_node(&element);
         ctx.root_attach(root_node);
 
-        ctx.set_text_sizing_func(move |ctx, _node, text, userdata, avail_w, avail_h| {
+        ctx.set_text_sizing_func(move |ctx, node, text, userdata, avail_w, avail_h| {
             let default_style = TextStyle::default();
             let (style, spans) = if let Some(info) =
                 userdata.and_then(|u| u.downcast_ref::<crate::TextRenderInfo>())
@@ -197,7 +198,7 @@ where
             };
 
             let text_ctx = ctx.text_context.clone();
-            crate::text::measure_text(text, style, avail_w, avail_h, &text_ctx, spans)
+            crate::text::measure_text(Some(node), text, style, avail_w, avail_h, &text_ctx, spans)
         });
 
         Self {

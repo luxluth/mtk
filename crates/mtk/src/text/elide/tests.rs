@@ -89,12 +89,11 @@ fn it_fits_at_any_width() {
         spans[0].range = boundary(3).unwrap()..boundary(12).unwrap();
         for at in ALL {
             for spans in [&[][..], &spans[..]] {
-                let natural =
-                    cx.get_or_create_layout(text, &style(at), f32::INFINITY, None, None, spans);
+                let natural = cx.get_or_create_layout(None, text, &style(at), f32::INFINITY, spans);
                 assert!(!natural.is_elided());
                 let mut width = 0.0;
                 while width < natural.actual_text_width + 3.0 {
-                    let entry = cx.get_or_create_layout(text, &style(at), width, None, None, spans);
+                    let entry = cx.get_or_create_layout(None, text, &style(at), width, spans);
                     assert!(
                         entry.actual_text_width <= width + TOLERANCE,
                         "{text:?} {at:?} is {} wide in {width}",
@@ -121,9 +120,8 @@ fn it_fits_at_any_width() {
 fn each_line_is_shortened_by_itself() {
     let mut cx = TextContext::new();
     let text = "Hi\nA line much too long for its box\nHo";
-    let natural =
-        cx.get_or_create_layout(text, &style(Ellipsis::End), f32::INFINITY, None, None, &[]);
-    let entry = cx.get_or_create_layout(text, &style(Ellipsis::End), 80.0, None, None, &[]);
+    let natural = cx.get_or_create_layout(None, text, &style(Ellipsis::End), f32::INFINITY, &[]);
+    let entry = cx.get_or_create_layout(None, text, &style(Ellipsis::End), 80.0, &[]);
     let elision = entry.elision.as_ref().unwrap();
     assert_eq!(elision.cuts.len(), 1);
     assert_eq!(elision.cuts[0].hidden.end, text.len() - 3);
@@ -135,7 +133,7 @@ fn each_line_is_shortened_by_itself() {
 fn text_that_wraps_is_not_shortened() {
     let mut cx = TextContext::new();
     let style = style(Ellipsis::End).wrap(true);
-    let entry = cx.get_or_create_layout("some words to wrap", &style, 50.0, None, None, &[]);
+    let entry = cx.get_or_create_layout(None, "some words to wrap", &style, 50.0, &[]);
     assert!(!entry.is_elided());
     assert!(entry.layout.len() > 1);
 }
@@ -144,7 +142,7 @@ fn text_that_wraps_is_not_shortened() {
 fn clicks_and_places_speak_of_the_full_text() {
     let cx = Arc::new(Mutex::new(TextContext::new()));
     let text = "Tyler, The Creator, Kali Uchis";
-    let hit = |at, x| hit_test_text(text, &style(at), 100.0, 20.0, x, 8.0, &cx, &[]);
+    let hit = |at, x| hit_test_text(None, text, &style(at), 100.0, 20.0, x, 8.0, &cx, &[]);
     assert_eq!(hit(Ellipsis::End, 1.0), 0);
     // The last letters shown at the start are the last of the text.
     assert!(hit(Ellipsis::Start, 90.0) > 25);
@@ -153,7 +151,16 @@ fn clicks_and_places_speak_of_the_full_text() {
     assert!(hit(Ellipsis::End, 95.0) < 18);
 
     let place = |range: Range<usize>| {
-        get_range_geometry(text, &style(Ellipsis::End), 100.0, 20.0, range, &cx, &[])[0]
+        get_range_geometry(
+            None,
+            text,
+            &style(Ellipsis::End),
+            100.0,
+            20.0,
+            range,
+            &cx,
+            &[],
+        )[0]
     };
     let [x, _, w, _] = place(0..text.len());
     assert_eq!(x, 0.0);
@@ -168,7 +175,16 @@ fn it_asks_for_its_full_width_up_to_what_there_is() {
     let cx = Arc::new(Mutex::new(TextContext::new()));
     let wide = |w| {
         let style = style(Ellipsis::End);
-        measure_text("A fairly long title", &style, w, f32::INFINITY, &cx, &[]).computed_width
+        measure_text(
+            None,
+            "A fairly long title",
+            &style,
+            w,
+            f32::INFINITY,
+            &cx,
+            &[],
+        )
+        .computed_width
     };
     let full = wide(f32::INFINITY);
     assert_eq!(wide(full + 40.0), full);
@@ -182,7 +198,7 @@ mod in_a_layout {
     /// The widths of the children of `view`'s root, in a window 200 wide.
     fn widths(view: impl View<(), Message = ()>) -> Vec<f32> {
         let mut ctx = Context::new();
-        ctx.set_text_sizing_func(|ctx, _, text, userdata, w, h| {
+        ctx.set_text_sizing_func(|ctx, node, text, userdata, w, h| {
             let (style, spans) = match userdata {
                 Some(u) => match u.downcast_ref::<TextRenderInfo>() {
                     Some(info) => (info.style.clone(), &info.spans[..]),
@@ -190,7 +206,15 @@ mod in_a_layout {
                 },
                 None => (TextStyle::default(), &[][..]),
             };
-            measure_text(text, &style, w, h, &ctx.text_context.clone(), spans)
+            measure_text(
+                Some(node),
+                text,
+                &style,
+                w,
+                h,
+                &ctx.text_context.clone(),
+                spans,
+            )
         });
         let element = view.build(&mut ctx);
         let root = view.get_node(&element);

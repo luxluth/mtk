@@ -4,11 +4,13 @@ use crate::TextRenderInfo;
 use crate::render::RenderCommandKind;
 use crate::style::TextStyle;
 use bytemuck::{Pod, Zeroable};
+use parley::Cursor;
 use parley::layout::{Affinity, PositionedLayoutItem};
-use parley::{Cursor, Selection};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+pub(super) mod shown;
 
 /// The largest font, in pixels, that text is enlarged to: past it, a few
 /// letters would fill the atlas, and an edge is soft over few of their pixels.
@@ -74,6 +76,8 @@ struct TextPlace {
     transform: crate::layout::Affine,
     /// How far the text is scrolled in its own box.
     scroll: Option<[f32; 2]>,
+    /// What shows of it: a long text has only the glyphs around it.
+    clip: crate::style::Rect,
 }
 
 impl TextPlace {
@@ -83,6 +87,7 @@ impl TextPlace {
             computed: cmd.computed(),
             transform: cmd.transform(),
             scroll: constraints.map(|c| [c.scroll.x, c.scroll.y]),
+            clip: cmd.clip(),
         }
     }
 }
@@ -208,6 +213,7 @@ impl TextBatch {
             alpha,
             full_alpha,
             clip_text: text_effects,
+            blur,
         } = node_render_state(context, node);
         if full_alpha <= 0.0 {
             return Some((
@@ -252,14 +258,8 @@ impl TextBatch {
                 (&default_style, None, None, None, &[][..])
             };
 
-        let layout_entry = text_ctx.get_or_create_layout(
-            text,
-            text_style,
-            inner_w,
-            selection,
-            preedit_range,
-            spans,
-        );
+        let layout_entry =
+            text_ctx.get_or_create_layout(Some(node), text, text_style, inner_w, spans);
         let layout = &layout_entry.layout;
         let shown = |(start, end)| {
             let range = layout_entry.shown_range(start..end);
@@ -318,54 +318,89 @@ impl TextBatch {
         let phase = (base_quarters as i64).rem_euclid(4) as u8;
         let pixel_x = (base_quarters - phase as f32) * 0.25;
 
-        let fresh;
-        let glyphs: &[CachedGlyph] = if let Some(eff) = text_effects {
-            let mut out = Vec::new();
+        let needed = shown::needed(cmd, [text_x, text_y], text, text_style, spans, blur, &units);
+        let area = match (needed, node_glyphs.get(&node)) {
+            (None, _) => None,
+            (
+                Some(needed),
+                Some(NodeGlyphs {
+                    area: Some(area), ..
+                }),
+            ) if area.holds(&needed) => Some(*area),
+            (Some(needed), _) => Some(needed.with_room()),
+        };
+        let entry = node_glyphs.entry(node).or_insert_with(|| NodeGlyphs {
+            layout: layout_entry.clone(),
+            raster_scale,
+            phase,
+            frame: 0,
+            stale: true,
+            area,
+            selection,
+            selection_color: text_style.selection_color,
+            selection_rects: Vec::new(),
+            caret: None,
+            glyphs: Vec::new(),
+        });
+        entry.frame = frame;
+        let anew = entry.stale || !Arc::ptr_eq(&entry.layout, &layout_entry);
+        // Finding a place walks its whole line: both are kept.
+        if anew || entry.caret.map(|(at, _)| at) != cursor {
+            entry.caret = cursor.map(|at| {
+                let geom =
+                    Cursor::from_byte_index(layout, at, Affinity::Downstream).geometry(layout, 1.0);
+                let mut h = (geom.y1 - geom.y0) as f32;
+                if h <= 0.0 {
+                    h = layout.height();
+                }
+                if h <= 0.0 {
+                    h = text_style.font_px(&units);
+                }
+                let w = (geom.x1 - geom.x0) as f32;
+                (at, [geom.x0 as f32, geom.y0 as f32, w, h])
+            });
+        }
+        let reselected = anew || entry.area != area || entry.selection != selection;
+        if reselected {
+            entry.selection_rects = selection.map_or_else(Vec::new, |range| {
+                shown::range_rects(layout, range, area.as_ref())
+            });
+        }
+        let selected = Selected {
+            rects: &entry.selection_rects,
+            from: text_style.color,
+            to: text_style.selection_color,
+        };
+
+        // Glyphs that take the colours of a background are made each time.
+        if text_effects.is_some()
+            || reselected
+            || entry.raster_scale != raster_scale
+            || entry.phase != phase
+            || (selection.is_some() && entry.selection_color != text_style.selection_color)
+        {
+            entry.layout = layout_entry.clone();
+            entry.raster_scale = raster_scale;
+            entry.phase = phase;
+            entry.stale = text_effects.is_some();
+            entry.area = area;
+            entry.selection = selection;
+            entry.selection_color = text_style.selection_color;
+            entry.glyphs.clear();
             build_glyphs(
-                &mut out,
+                &mut entry.glyphs,
                 layout,
                 raster_scale,
                 phase,
-                Some((eff, actual_text_width, actual_text_height)),
+                text_effects.map(|eff| (eff, actual_text_width, actual_text_height)),
+                area.as_ref(),
+                &selected,
                 atlas,
                 queue,
                 &mut text_ctx.scale_cx,
             );
-            fresh = out;
-            &fresh
-        } else {
-            let entry = node_glyphs.entry(node).or_insert_with(|| NodeGlyphs {
-                layout: layout_entry.clone(),
-                raster_scale,
-                phase,
-                frame: 0,
-                stale: true,
-                glyphs: Vec::new(),
-            });
-            if entry.stale
-                || !Arc::ptr_eq(&entry.layout, &layout_entry)
-                || entry.raster_scale != raster_scale
-                || entry.phase != phase
-            {
-                entry.layout = layout_entry.clone();
-                entry.raster_scale = raster_scale;
-                entry.phase = phase;
-                entry.stale = false;
-                entry.glyphs.clear();
-                build_glyphs(
-                    &mut entry.glyphs,
-                    layout,
-                    raster_scale,
-                    phase,
-                    None,
-                    atlas,
-                    queue,
-                    &mut text_ctx.scale_cx,
-                );
-            }
-            entry.frame = frame;
-            &entry.glyphs
-        };
+        }
+        let glyphs = &entry.glyphs;
 
         let mut glyph_bounds: Option<[f32; 4]> = None;
         for g in glyphs {
@@ -425,56 +460,24 @@ impl TextBatch {
             });
         }
 
-        let mut caret_rect = None;
-        if let Some(c) = cursor {
-            let cursor_layout = Cursor::from_byte_index(layout, c, Affinity::Downstream);
-            let geom = cursor_layout.geometry(layout, 1.0);
-            let mut ch = (geom.y1 - geom.y0) as f32;
-            if ch <= 0.0 {
-                ch = layout.height();
-            }
-            if ch <= 0.0 {
-                ch = text_style.font_px(&units);
-            }
-            caret_rect = Some([
-                text_x + geom.x0 as f32,
-                text_y + geom.y0 as f32,
-                (geom.x1 - geom.x0) as f32,
-                ch,
-            ]);
-        }
-
-        let mut selection_rects = Vec::new();
-        if let Some((start, end)) = selection {
-            let start_cursor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
-            let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
-
-            let selection_obj = Selection::new(start_cursor, end_cursor);
-            for rect in selection_obj.geometry(layout) {
-                selection_rects.push([
-                    text_x + rect.0.x0 as f32,
-                    text_y + rect.0.y0 as f32,
-                    (rect.0.x1 - rect.0.x0) as f32,
-                    (rect.0.y1 - rect.0.y0) as f32,
-                ]);
-            }
-        }
+        let caret_rect = entry
+            .caret
+            .map(|(_, [x, y, w, h])| [text_x + x, text_y + y, w, h]);
 
         let need_strike = text_style.strikethrough || spans.iter().any(|s| s.style.strikethrough);
         let need_under = text_style.underline || spans.iter().any(|s| s.style.underline);
         let mut strikethroughs: Vec<DecorationLine> = Vec::new();
         let mut underlines: Vec<DecorationLine> = Vec::new();
         if need_strike || need_under {
-            for line in layout.lines() {
+            for line in shown::lines(layout, area.as_ref()) {
                 for item in line.items() {
                     let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                         continue;
                     };
                     let font_size = glyph_run.run().font_size();
                     let base_y = glyph_run.baseline();
-                    let run_x = text_x + glyph_run.offset();
-                    let run_w = glyph_run.advance();
-                    if run_w <= 0.0 {
+                    let run = [glyph_run.offset(), glyph_run.advance()];
+                    if run[1] <= 0.0 {
                         continue;
                     }
 
@@ -482,20 +485,9 @@ impl TextBatch {
                         let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
                         let offset = decor.offset.unwrap_or(font_size * 0.28);
                         let line_y = text_y + base_y - offset - (thickness * 0.5);
-                        let color: [f32; 4] = decor.brush.into();
-
-                        if let Some(last) = strikethroughs.last_mut()
-                            && (last.rect[1] - line_y).abs() < 0.2
-                            && (last.rect[3] - thickness).abs() < 0.2
-                            && last.color == color
-                            && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
-                        {
-                            last.rect[2] = (run_x + run_w) - last.rect[0];
-                        } else {
-                            strikethroughs.push(DecorationLine {
-                                rect: [run_x, line_y, run_w, thickness],
-                                color,
-                            });
+                        for ([x, w], color) in selected.split(run, base_y, decor.brush) {
+                            let rect = [text_x + x, line_y, w, thickness];
+                            push_decoration(&mut strikethroughs, rect, color.into());
                         }
                     }
 
@@ -503,42 +495,23 @@ impl TextBatch {
                         let thickness = decor.size.unwrap_or(font_size * 0.08).max(1.5);
                         let offset = decor.offset.unwrap_or(font_size * 0.12);
                         let line_y = text_y + base_y + offset;
-                        let color: [f32; 4] = decor.brush.into();
-
-                        if let Some(last) = underlines.last_mut()
-                            && (last.rect[1] - line_y).abs() < 0.2
-                            && (last.rect[3] - thickness).abs() < 0.2
-                            && last.color == color
-                            && (last.rect[0] + last.rect[2] - run_x).abs() < 0.5
-                        {
-                            last.rect[2] = (run_x + run_w) - last.rect[0];
-                        } else {
-                            underlines.push(DecorationLine {
-                                rect: [run_x, line_y, run_w, thickness],
-                                color,
-                            });
+                        for ([x, w], color) in selected.split(run, base_y, decor.brush) {
+                            let rect = [text_x + x, line_y, w, thickness];
+                            push_decoration(&mut underlines, rect, color.into());
                         }
                     }
                 }
             }
         }
 
-        if let Some((start, end)) = preedit_range
-            && start < end
-            && underlines.is_empty()
+        // Text that the input method composes is underlined.
+        if let Some(range) = preedit_range
+            && !text_style.underline
         {
-            let start_cursor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
-            let end_cursor = Cursor::from_byte_index(layout, end, Affinity::Upstream);
-
-            let selection_obj = Selection::new(start_cursor, end_cursor);
             let thickness = (text_style.font_px(&units) * 0.08).max(1.5);
-            for rect in selection_obj.geometry(layout) {
-                let u_x = text_x + rect.0.x0 as f32;
-                let u_y = text_y + rect.0.y1 as f32 - (thickness * 0.5);
-                let u_w = (rect.0.x1 - rect.0.x0) as f32;
-                let u_h = thickness;
+            for [x, y, w, h] in shown::range_rects(layout, range, area.as_ref()) {
                 underlines.push(DecorationLine {
-                    rect: [u_x, u_y, u_w, u_h],
+                    rect: [text_x + x, text_y + y + h - thickness * 0.5, w, thickness],
                     color: text_style.color.into(),
                 });
             }
@@ -558,7 +531,11 @@ impl TextBatch {
             RenderTextData {
                 glyphs: (start as usize)..(end as usize),
                 glyph_bounds,
-                selections: selection_rects,
+                selections: selected
+                    .rects
+                    .iter()
+                    .map(|&[x, y, w, h]| [text_x + x, text_y + y, w, h])
+                    .collect(),
                 strikethroughs,
                 underlines,
                 caret: caret_rect,
@@ -965,6 +942,8 @@ pub(crate) struct NodeRenderState<'a> {
     pub full_alpha: f32,
     /// The nearest `background-clip: text` box, the node included.
     pub clip_text: Option<&'a crate::effects::Effects>,
+    /// How far blurs spread it.
+    pub blur: f32,
 }
 
 pub(crate) fn node_render_state(
@@ -975,6 +954,7 @@ pub(crate) fn node_render_state(
         alpha: 1.0,
         full_alpha: 1.0,
         clip_text: None,
+        blur: 0.0,
     };
     let mut inside_group = false;
     let mut curr = Some(node);
@@ -984,6 +964,7 @@ pub(crate) fn node_render_state(
                 inside_group = true;
             }
             state.full_alpha *= eff.opacity;
+            state.blur += eff.blur.max(0.0);
             if !inside_group {
                 state.alpha *= eff.opacity;
             }
@@ -1023,14 +1004,87 @@ struct NodeGlyphs {
     phase: u8,
     frame: u64,
     stale: bool,
+    /// The part of the text they are of, or all of it.
+    area: Option<shown::Area>,
+    selection: Option<(usize, usize)>,
+    selection_color: crate::Color,
+    /// In layout units from the text's origin, like the caret.
+    selection_rects: Vec<[f32; 4]>,
+    /// The caret's byte and box.
+    caret: Option<(usize, [f32; 4])>,
     glyphs: Vec<CachedGlyph>,
+}
+
+/// The selected part of a text, whose letters change colour.
+struct Selected<'a> {
+    /// In layout units from the text's origin.
+    rects: &'a [[f32; 4]],
+    /// The text's own colour: letters that a span colours keep theirs.
+    from: crate::Color,
+    to: crate::Color,
+}
+
+impl Selected<'_> {
+    /// Where the selection is, from left to right, on a line with this baseline.
+    fn on_line(&self, baseline: f32) -> impl Iterator<Item = [f32; 2]> {
+        let on_line = move |r: &&[f32; 4]| r[1] <= baseline && baseline < r[1] + r[3];
+        self.rects
+            .iter()
+            .filter(on_line)
+            .map(|r| [r[0], r[0] + r[2]])
+    }
+
+    /// The parts of a run `[x, width]`, each with its colour.
+    fn split(
+        &self,
+        [x, w]: [f32; 2],
+        baseline: f32,
+        color: crate::Color,
+    ) -> Vec<([f32; 2], crate::Color)> {
+        let mut parts = Vec::new();
+        let mut at = x;
+        let end = x + w;
+        if color == self.from {
+            let mut spans: Vec<_> = self.on_line(baseline).collect();
+            spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            for [from, to] in spans {
+                let (from, to) = (from.clamp(at, end), to.clamp(at, end));
+                if from > at {
+                    parts.push(([at, from - at], color));
+                }
+                if to > from {
+                    parts.push(([from, to - from], self.to));
+                }
+                at = to;
+            }
+        }
+        if end > at {
+            parts.push(([at, end - at], color));
+        }
+        parts
+    }
+}
+
+/// Adds a line under or through a run, to the one before when it goes on.
+fn push_decoration(lines: &mut Vec<DecorationLine>, rect: [f32; 4], color: [f32; 4]) {
+    if let Some(last) = lines.last_mut()
+        && (last.rect[1] - rect[1]).abs() < 0.2
+        && (last.rect[3] - rect[3]).abs() < 0.2
+        && last.color == color
+        && (last.rect[0] + last.rect[2] - rect[0]).abs() < 0.5
+    {
+        last.rect[2] = rect[0] + rect[2] - last.rect[0];
+    } else {
+        lines.push(DecorationLine { rect, color });
+    }
 }
 
 /// Rasterises (or finds in the atlas) every glyph of `layout` for a text
 /// drawn `raster_scale` times as large as laid out, with its
 /// origin `phase` quarter pixels right of a pixel column, and places each on
 /// whole pixels from that column. `clip_text` colours glyphs from a
-/// `background-clip: text` ancestor's background.
+/// `background-clip: text` ancestor's background. Only the lines and letters
+/// in `area` are made, when there is one.
 #[allow(clippy::too_many_arguments)]
 fn build_glyphs(
     out: &mut Vec<CachedGlyph>,
@@ -1038,19 +1092,30 @@ fn build_glyphs(
     raster_scale: f32,
     phase: u8,
     clip_text: Option<(&crate::effects::Effects, f32, f32)>,
+    area: Option<&shown::Area>,
+    selected: &Selected<'_>,
     atlas: &mut Atlas,
     queue: &wgpu::Queue,
     scale_cx: &mut swash::scale::ScaleContext,
 ) {
-    for line in layout.lines() {
+    for line in shown::lines(layout, area) {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
+            let (run_x, run_w) = (glyph_run.offset(), glyph_run.advance());
+            if area.is_some_and(|area| !area.meets_x(run_x, run_x + run_w)) {
+                continue;
+            }
 
             let font_data = glyph_run.run().font();
             let font_size = glyph_run.run().font_size() * raster_scale;
             let brush = glyph_run.style().brush;
+            let selection: Vec<[f32; 2]> = if brush == selected.from {
+                selected.on_line(glyph_run.baseline()).collect()
+            } else {
+                Vec::new()
+            };
 
             // Variable-font coordinates are part of the glyph's identity:
             // hash them in place (most runs have none).
@@ -1065,6 +1130,12 @@ fn build_glyphs(
 
             let mut scaler = None;
             for glyph in glyph_run.positioned_glyphs() {
+                if area.is_some_and(|area| !area.meets_x(glyph.x, glyph.x + glyph.advance)) {
+                    continue;
+                }
+                let middle = glyph.x + glyph.advance * 0.5;
+                let is_selected = selection.iter().any(|s| s[0] <= middle && middle < s[1]);
+                let brush = if is_selected { selected.to } else { brush };
                 // Pen position from the origin's pixel column, on the
                 // quarter-pixel grid: the variant is rasterised that far into
                 // the pixel, and its bitmap starts on the pixel itself.

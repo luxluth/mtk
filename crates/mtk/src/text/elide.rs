@@ -233,11 +233,9 @@ impl TextContext {
         style: &TextStyle,
         at: Ellipsis,
         width: f32,
-        selection: Option<(usize, usize)>,
-        preedit_range: Option<(usize, usize)>,
         spans: &[TextSpan<()>],
     ) -> TextLayoutCacheEntry {
-        let mark_w = self.shape(MARK, style, None, None, None, &[]).width();
+        let mark_w = self.shape(MARK, style, None, &[]).width();
         let lines = wide_lines(natural, text, width);
 
         // Letters do not always keep their width once cut from their
@@ -249,18 +247,7 @@ impl TextContext {
         loop {
             let hidden = lines.iter().map(|line| cut(line, at, room)).collect();
             let (shown, elision) = Elision::new(text, hidden, at, mark);
-            let range = |r: Option<(usize, usize)>| {
-                r.map(|(start, end)| elision.shown(start..end))
-                    .map(|r| (r.start, r.end))
-            };
-            let layout = self.shape(
-                &shown,
-                style,
-                None,
-                range(selection),
-                range(preedit_range),
-                &elision.spans(spans),
-            );
+            let layout = self.shape(&shown, style, None, &elision.spans(spans));
             let excess = layout.width() - width;
             if excess <= TOLERANCE || mark.is_empty() {
                 return TextLayoutCacheEntry {

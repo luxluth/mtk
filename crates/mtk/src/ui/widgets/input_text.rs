@@ -348,6 +348,7 @@ impl View<String> for InputText {
                             }
 
                             let index = crate::text::hit_test_text(
+                                Some(element.node),
                                 &element.editor.display_text(),
                                 &text_style,
                                 f32::INFINITY,
@@ -424,6 +425,7 @@ impl View<String> for InputText {
                     }
 
                     let index = crate::text::hit_test_text(
+                        Some(element.node),
                         &element.editor.display_text(),
                         &text_style,
                         f32::INFINITY,
@@ -675,6 +677,7 @@ impl View<String> for InputText {
             }
 
             let (cx, cy, ch) = crate::text::get_cursor_geometry(
+                Some(element.node),
                 &element.editor.display_text(),
                 &text_style_for_scroll,
                 f32::INFINITY,
@@ -683,6 +686,7 @@ impl View<String> for InputText {
             );
 
             let measured = crate::text::measure_text(
+                Some(element.node),
                 &element.editor.display_text(),
                 &text_style_for_scroll,
                 f32::INFINITY,
