@@ -3973,3 +3973,89 @@ fn test_content_moving_in_place_is_redrawn() {
     });
     check(&mut ctx, "padding", &mut last);
 }
+
+/// A box that vanishes and comes back, at any number of layers, is patched:
+/// the others are not built again, but for the first time it needs the room.
+#[test]
+fn test_boxes_that_blink_are_patched() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (300u32, 200u32);
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    let style = || Style::new().bg_color(Color::green);
+    let color = put_box(&mut ctx, root, [20.0, 20.0, 40.0, 40.0], style());
+    let faded = put_box(&mut ctx, root, [80.0, 20.0, 40.0, 40.0], style());
+    let shadowed = put_box(&mut ctx, root, [150.0, 40.0, 40.0, 40.0], style());
+    // Drawn as a texture between its shadows and nothing else.
+    let svg = crate::image::SvgData::from_bytes(
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="red"/></svg>"#,
+    )
+    .unwrap();
+    let fit = crate::image::ObjectFit::Contain;
+    let picture = icon(&mut ctx, root, [220.0, 120.0, 40.0, 40.0], &svg, fit);
+    let shadow = crate::effects::BoxShadow {
+        color: Color::black,
+        blur_radius: crate::Length::Px(6.0),
+        ..Default::default()
+    };
+    for node in [picture, shadowed] {
+        let shadow = shadow.clone();
+        node.update_effects(&mut ctx, |e| e.additional_shadows.push(shadow));
+    }
+
+    let mut check = |ctx: &mut Context, name: &str| {
+        let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+        let a = cached.render(ctx).0;
+        ctx.dirty_effects = effects;
+        ctx.dirty_text = texts;
+        let b = uncached.render(ctx).0;
+        let worst = largest_difference(&a, &b);
+        assert!(worst <= 1, "{name}: {worst}");
+        cached.last_patched
+    };
+    for _ in 0..3 {
+        check(&mut ctx, "start");
+    }
+    for turn in 0..3 {
+        // Built again while they do not show: the room must outlive it.
+        for on in [false, true] {
+            let background = if on { Color::green } else { Color::transparent };
+            let opacity = if on { 1.0 } else { 0.0 };
+            color.update_effects(&mut ctx, |e| e.background = background.into());
+            let patched = check(&mut ctx, &format!("color {turn} {on}"));
+            assert!(patched || (turn == 0 && on), "color {turn} {on}");
+            faded.update_effects(&mut ctx, |e| e.opacity = opacity);
+            let patched = check(&mut ctx, &format!("opacity {turn} {on}"));
+            assert!(patched || (turn == 0 && on), "opacity {turn} {on}");
+            if !on {
+                put_box(
+                    &mut ctx,
+                    root,
+                    [10.0 + 20.0 * turn as f32, 150.0, 10.0, 10.0],
+                    style(),
+                );
+                check(&mut ctx, "another box");
+            }
+        }
+        shadowed.update_effects(&mut ctx, |e| {
+            if turn % 2 == 0 {
+                e.additional_shadows.clear();
+            } else {
+                e.additional_shadows.push(shadow.clone());
+            }
+        });
+        check(&mut ctx, &format!("shadow {turn}"));
+        for opacity in [0.5, 0.0, 1.0] {
+            picture.update_effects(&mut ctx, |e| e.opacity = opacity);
+            check(&mut ctx, &format!("picture {turn} {opacity}"));
+        }
+        // Of its texture and of its shadow.
+        let radius = crate::Radius::all(if turn % 2 == 0 { 20.0 } else { 0.0 });
+        picture.update_effects(&mut ctx, |e| e.border.radius = radius);
+        check(&mut ctx, &format!("picture's corners {turn}"));
+    }
+}

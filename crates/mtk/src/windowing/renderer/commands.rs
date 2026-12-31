@@ -57,7 +57,7 @@ pub(super) enum DrawBatch {
 }
 
 #[inline]
-fn push_solid_quad(
+pub(super) fn push_solid_quad(
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
     instance: QuadInstance,

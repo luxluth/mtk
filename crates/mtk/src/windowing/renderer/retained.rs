@@ -1,7 +1,7 @@
 //! The scene kept from one frame to the next, patched in place when little changed.
 
 use super::clip;
-use super::commands::{DrawBatch, prepare_commands, prepare_debug_highlight};
+use super::commands::{DrawBatch, prepare_commands, prepare_debug_highlight, push_solid_quad};
 use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
 use super::glass::{self, Layer};
@@ -31,8 +31,13 @@ pub(super) struct RetainedScene {
     layer: usize,
     pub(super) resource_topology_rev: u64,
     pub(super) blur_plan: Option<BlurPlan>,
-    /// `node -> (cmd_index, quad_start, quad_count, batch_idx)` for `DrawQuad` in `top`.
-    quad_slots: HashMap<crate::Node, (usize, usize, usize, usize)>,
+    /// Where the quads of each box in `top` are.
+    quad_slots: HashMap<crate::Node, QuadSlot>,
+    /// The boxes in `top` that draw a texture and quads: not patched.
+    mixed_nodes: std::collections::HashSet<crate::Node>,
+    /// How many quads to keep for the boxes that have had more than they do
+    /// now, or may: they come back without building the scene again.
+    room: HashMap<crate::Node, usize>,
     /// `node -> (cmd_index, layer, batch_idx)` for textured `DrawQuad` in `top`.
     tex_slots: HashMap<crate::Node, (usize, usize, usize)>,
     /// Cached effective opacity per node, to detect ancestor opacity changes.
@@ -47,6 +52,19 @@ pub(super) struct RetainedScene {
     blurred_members: std::collections::HashSet<crate::Node>,
     /// Nodes that emitted `ScrollbarV` or `ScrollbarH` in `top`.
     scrollbar_nodes: std::collections::HashSet<crate::Node>,
+}
+
+/// The quads a box draws, and after them, those it could.
+#[derive(Clone, Copy)]
+struct QuadSlot {
+    cmd: usize,
+    start: usize,
+    count: usize,
+}
+
+/// A quad that is a point: the GPU draws nothing for it.
+fn no_quad() -> QuadInstance {
+    bytemuck::Zeroable::zeroed()
 }
 
 pub(super) struct RetainPatchResult {
@@ -73,6 +91,7 @@ pub(super) fn prepare_layers(
     if let Some(ret) = retained.as_deref_mut() {
         ret.quad_slots.clear();
         ret.tex_slots.clear();
+        ret.mixed_nodes.clear();
         ret.node_opacity.clear();
         ret.node_clip_text.clear();
         ret.clip_radii.clear();
@@ -158,24 +177,31 @@ pub(super) fn prepare_items_retained(
                         quad_instances,
                         draw_batches,
                     );
-                    let q_end = quad_instances.len();
-                    let b_end = draw_batches.len();
+                    let is_texture = |batch: &DrawBatch| {
+                        matches!(
+                            batch,
+                            DrawBatch::CanvasTexture { .. }
+                                | DrawBatch::ImageTexture { .. }
+                                | DrawBatch::SvgTexture { .. }
+                        )
+                    };
+                    let textured = draw_batches[b_start..].iter().any(is_texture);
                     if cmds[i].kind() == RenderCommandKind::DrawQuad {
-                        if q_end > q_start {
-                            ret.quad_slots
-                                .insert(node, (i, q_start, q_end - q_start, b_start));
-                        } else if b_end > b_start
-                            && matches!(
-                                draw_batches[b_start],
-                                DrawBatch::CanvasTexture { .. }
-                                    | DrawBatch::ImageTexture { .. }
-                                    | DrawBatch::SvgTexture { .. }
-                            )
-                        {
+                        if !textured {
+                            let room = ret.room.get(&node).copied().unwrap_or(0);
+                            while quad_instances.len() - q_start < room {
+                                push_solid_quad(quad_instances, draw_batches, no_quad());
+                            }
+                            let slot = QuadSlot {
+                                cmd: i,
+                                start: q_start,
+                                count: quad_instances.len() - q_start,
+                            };
+                            ret.quad_slots.insert(node, slot);
+                        } else if quad_instances.len() == q_start {
                             ret.tex_slots.insert(node, (i, ret.layer, b_start));
                         } else {
-                            // Empty DrawQuad (e.g. transparent container): still track it.
-                            ret.quad_slots.insert(node, (i, q_start, 0, b_start));
+                            ret.mixed_nodes.insert(node);
                         }
                     } else if matches!(
                         cmds[i].kind(),
@@ -256,6 +282,7 @@ impl RetainedScene {
         self.morph_suppressed_count = context.morph_suppressed_nodes.len();
         self.opacity_groups.clone_from(&context.opacity_groups);
         self.layers = layers;
+        self.room.retain(|n, _| self.quad_slots.contains_key(n));
         self.resource_topology_rev = resource_topology_rev;
         if let Some(ref p) = plan {
             for g in &p.groups {
@@ -446,14 +473,14 @@ pub(super) fn try_retain_and_patch_scene(
 
     // If any affected node or dirty text command is inside a ContentBlur group,
     // or has scrollbar quads (whose quad slots are not tracked per-node), fall back.
-    if affected
-        .iter()
-        .any(|n| retained.blurred_members.contains(n) || retained.scrollbar_nodes.contains(n))
-        || text_out.dirty_cmds.iter().any(|&ci| {
-            cmds.get(ci)
-                .is_some_and(|c| retained.blurred_members.contains(&c.node()))
-        })
-    {
+    if affected.iter().any(|n| {
+        retained.blurred_members.contains(n)
+            || retained.scrollbar_nodes.contains(n)
+            || retained.mixed_nodes.contains(n)
+    }) || text_out.dirty_cmds.iter().any(|&ci| {
+        cmds.get(ci)
+            .is_some_and(|c| retained.blurred_members.contains(&c.node()))
+    }) {
         return None;
     }
 
@@ -462,12 +489,12 @@ pub(super) fn try_retain_and_patch_scene(
     let mut dirty_quad_ranges: Vec<(usize, usize)> = Vec::new();
 
     for &node in &affected {
-        if let Some(&(cmd_idx, q_start, q_count, _b_idx)) = retained.quad_slots.get(&node) {
-            let cmd = cmds.get(cmd_idx)?;
+        if let Some(&slot) = retained.quad_slots.get(&node) {
+            let cmd = cmds.get(slot.cmd)?;
             patch_quads.clear();
             patch_batches.clear();
             prepare_commands(
-                std::iter::once((cmd_idx, cmd.clone())),
+                std::iter::once((slot.cmd, cmd.clone())),
                 None,
                 screen,
                 text_ranges,
@@ -477,12 +504,18 @@ pub(super) fn try_retain_and_patch_scene(
                 &mut patch_quads,
                 &mut patch_batches,
             );
-            if patch_quads.len() != q_count {
-                return None;
+            if patch_quads.len() != slot.count {
+                let most = patch_quads.len().max(slot.count);
+                retained.room.insert(node, most);
+                if most > slot.count {
+                    return None;
+                }
+                patch_quads.resize(most, no_quad());
             }
-            if q_count > 0 {
-                quad_instances[q_start..q_start + q_count].copy_from_slice(&patch_quads);
-                dirty_quad_ranges.push((q_start, q_count));
+            if slot.count > 0 {
+                let range = slot.start..slot.start + slot.count;
+                quad_instances[range].copy_from_slice(&patch_quads);
+                dirty_quad_ranges.push((slot.start, slot.count));
             }
             retained
                 .node_opacity
