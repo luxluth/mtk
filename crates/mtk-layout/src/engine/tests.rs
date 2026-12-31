@@ -1778,3 +1778,118 @@ fn a_width_measured_in_a_narrow_box_is_not_the_full_one() {
     assert_eq!(width(f32::INFINITY), 110.0);
     assert_eq!(width(80.0), 60.0);
 }
+
+/// A tree with nested scroll containers, absolute children and texts.
+struct ScrollTree {
+    engine: LayoutEngine,
+    nodes: Vec<NodeId>,
+}
+
+impl ScrollTree {
+    fn new(scale: f32) -> Self {
+        let mut engine = LayoutEngine::new();
+        engine.set_scale_factor(scale);
+        let root = engine.create_node();
+        engine.set_constraints(root, Self::constraints(0, 0));
+        engine.root_attach(root);
+        let mut nodes = vec![root];
+        for i in 1..60 {
+            let node = engine.create_node();
+            engine.set_constraints(node, Self::constraints(i, 0));
+            engine.append(nodes[(i - 1) / 3], node);
+            if i > 40 {
+                engine.set_text(node, "text".repeat(i), None);
+            }
+            nodes.push(node);
+        }
+        Self { engine, nodes }
+    }
+
+    fn constraints(i: usize, look: u32) -> Constraints {
+        let mut c = Constraints::default();
+        if i < 20 && i.is_multiple_of(2) {
+            c.overflow = Overflow::Scroll;
+            c.height = Size::px(80.3 + i as f32);
+            c.width = Size::px(190.7 - look as f32);
+        }
+        if i % 7 == 3 {
+            c.positioning = PositionStrategy::Absolute {
+                top: Length::Px(3.3),
+                left: Length::Auto,
+                bottom: Length::Auto,
+                right: Length::Px(1.7),
+            };
+        }
+        if i >= 20 {
+            c.height = Size::px(33.4 + look as f32);
+        }
+        c.padding = crate::Edges::all(i as f32 % 4.0 * 0.6).into();
+        c
+    }
+
+    fn layout(&mut self) {
+        self.engine.compute_layout(300.0, 200.0, dummy_measure);
+    }
+}
+
+/// Moving what scrolled gives what laying everything out again does.
+#[test]
+fn test_scrolled_content_is_where_a_layout_puts_it() {
+    let mut seed = 7u32;
+    let mut random = move |below: u32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) % below
+    };
+    let mut moved = 0;
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let (mut fast, mut full) = (ScrollTree::new(scale), ScrollTree::new(scale));
+        fast.layout();
+        full.layout();
+        for step in 0..300 {
+            let mut only_scrolls = true;
+            for _ in 0..=random(3) {
+                let i = random(20) as usize;
+                let (x, y) = (random(900) as f32 * 0.13, random(4000) as f32 * 0.07);
+                let kind = random(12);
+                let look = random(9);
+                only_scrolls &= kind > 2;
+                for tree in [&mut fast, &mut full] {
+                    let node = tree.nodes[i];
+                    let mut c = tree.engine.get_constraints(node).unwrap().clone();
+                    match kind {
+                        0 => {
+                            let scroll = c.scroll;
+                            c = ScrollTree::constraints(i, look);
+                            c.scroll = scroll;
+                        }
+                        // A percentage.
+                        1 => c.scroll.y = -0.5,
+                        2 => {
+                            let last = *tree.nodes.last().unwrap();
+                            tree.engine.append(node, last);
+                        }
+                        _ => c.scroll = Vector2 { x, y },
+                    }
+                    tree.engine.set_constraints(node, c);
+                }
+            }
+            if only_scrolls && fast.engine.dirties.is_empty() {
+                moved += 1;
+            }
+            let root = full.nodes[0];
+            full.engine.set_dirty(root);
+            fast.layout();
+            full.layout();
+            assert!(!fast.engine.needs_layout());
+            for (a, b) in fast.nodes.iter().zip(&full.nodes) {
+                let [a, b] = [(&fast, a), (&full, b)].map(|(t, n)| {
+                    let c = t.engine.get_computed(*n).unwrap();
+                    [c.x, c.y, c.w, c.h, c.content_w, c.content_h]
+                });
+                let close = a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+                assert!(close, "scale {scale}, step {step}: {a:?} {b:?}");
+            }
+        }
+    }
+    assert!(moved > 300, "{moved}");
+}

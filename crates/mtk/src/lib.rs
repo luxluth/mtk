@@ -1137,7 +1137,7 @@ impl Context {
 
     /// Returns `true` if the layout engine has any dirty nodes pending recomputation.
     pub fn has_dirties(&self) -> bool {
-        !self.layout.dirties.is_empty()
+        self.layout.needs_layout()
     }
 
     /// Destroys a node and all of its recursive children from the layout engine and cleans up associated text/effect state.

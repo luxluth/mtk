@@ -24,6 +24,9 @@ pub struct LayoutEngine {
     pub constraints: SparseSet<Constraints>,
     pub computed: SparseSet<Computed>,
     pub dirties: SparseSet<()>,
+    /// The nodes that only scrolled since the last layout, with the offset it
+    /// placed their content at.
+    scrolled: SparseSet<Vector2>,
     pub texts: SparseSet<TextNode>,
     /// See [`LayoutEngine::set_text_width`].
     pub(crate) text_widths: SparseSet<f32>,
@@ -75,6 +78,7 @@ impl LayoutEngine {
             constraints: SparseSet::new(),
             computed: SparseSet::new(),
             dirties: SparseSet::new(),
+            scrolled: SparseSet::new(),
             texts: SparseSet::new(),
             text_widths: SparseSet::new(),
             grids: SparseSet::new(),
@@ -160,6 +164,7 @@ impl LayoutEngine {
         self.constraints.remove(node);
         self.computed.remove(node);
         self.dirties.remove(node);
+        self.scrolled.remove(node);
         self.texts.remove(node);
         self.text_widths.remove(node);
         self.grids.remove(node);
@@ -517,10 +522,67 @@ impl LayoutEngine {
 
     pub fn set_constraints(&mut self, node: NodeId, constraints: Constraints) {
         if self.is_valid(node) {
+            if let Some(from) = self.scrolled_from(node, &constraints) {
+                if !self.scrolled.has(node) {
+                    self.scrolled.insert(node, from);
+                }
+                self.constraints.insert(node, constraints);
+                self.render_list_dirty = true;
+                return;
+            }
             self.constraints.insert(node, constraints);
             self.style_written(node);
             self.set_dirty(node);
         }
+    }
+
+    /// The offset `node` scrolls from, if `next` changes nothing else.
+    fn scrolled_from(&self, node: NodeId, next: &Constraints) -> Option<Vector2> {
+        let old = self.constraints.get(node)?;
+        let from = old.scroll;
+        // Negative offsets are percentages, which a layout resolves.
+        let known = |v: Vector2| v.x >= 0.0 && v.y >= 0.0;
+        if from == next.scroll || !known(from) || !known(next.scroll) {
+            return None;
+        }
+        let mut moved = old.clone();
+        moved.scroll = next.scroll;
+        (moved == *next).then_some(from)
+    }
+
+    /// Whether the next [`Self::compute_layout`] has something to do, the units
+    /// aside.
+    pub fn needs_layout(&self) -> bool {
+        !self.dirties.is_empty() || !self.scrolled.is_empty()
+    }
+
+    /// Moves what scrolled, all that a new offset changes. Returns `false` if it
+    /// takes a layout instead.
+    fn move_scrolled(&mut self) -> bool {
+        // Snapped positions move by whole device pixels, to exactly where a
+        // layout would put them. Others would drift with the rounding.
+        if self.layout_order_dirty || !self.pixel_snapping {
+            for i in 0..self.scrolled.len() {
+                self.set_dirty(self.scrolled.dense()[i]);
+            }
+            return false;
+        }
+        let scale = self.scale_factor;
+        for i in 0..self.scrolled.len() {
+            let node = self.scrolled.dense()[i];
+            let from = self.scrolled.values()[i];
+            let Some(to) = self.constraints.get(node).map(|c| c.scroll) else {
+                continue;
+            };
+            let dx = self.applied_scroll(from.x) - self.applied_scroll(to.x);
+            let dy = self.applied_scroll(from.y) - self.applied_scroll(to.y);
+            if dx != 0.0 || dy != 0.0 {
+                self.shift_subtree(node, dx, dy, |v| snap_px(v, scale));
+            }
+        }
+        self.scrolled.clear();
+        self.render_list_dirty = true;
+        true
     }
 
     /// How many times the look of `node` was written: its constraints, its
@@ -708,14 +770,14 @@ impl LayoutEngine {
         }
     }
 
-    fn shift_subtree(&mut self, node: NodeId, dx: f32, dy: f32) {
+    fn shift_subtree(&mut self, node: NodeId, dx: f32, dy: f32, place: impl Fn(f32) -> f32 + Copy) {
         let mut curr = self.first_child(node);
         while let Some(child) = curr {
             if let Some(comp) = self.computed.get_mut(child) {
-                comp.x += dx;
-                comp.y += dy;
+                comp.x = place(comp.x + dx);
+                comp.y = place(comp.y + dy);
             }
-            self.shift_subtree(child, dx, dy);
+            self.shift_subtree(child, dx, dy, place);
             curr = self.next_sibling(child);
         }
     }
@@ -805,8 +867,15 @@ impl LayoutEngine {
         }
 
         if self.dirties.is_empty() {
-            return false;
+            if self.scrolled.is_empty() {
+                return false;
+            }
+            if self.move_scrolled() {
+                return true;
+            }
         }
+        // A layout places everything from the offsets of now.
+        self.scrolled.clear();
 
         // Nodes marked dirty since the last layout come first in `dirties`: pass 1
         // appends their descendants and `Fit` ancestors after them.
@@ -1029,7 +1098,7 @@ impl LayoutEngine {
 
             let (dx, dy) = (-self.applied_scroll(-dx), -self.applied_scroll(-dy));
             if dx != 0.0 || dy != 0.0 {
-                self.shift_subtree(node, dx, dy);
+                self.shift_subtree(node, dx, dy, |v| v);
             }
         }
     }
