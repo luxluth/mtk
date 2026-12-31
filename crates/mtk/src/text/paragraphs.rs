@@ -5,6 +5,7 @@
 //! one: it only counts at the end of the text, as the next paragraph is what
 //! follows elsewhere.
 
+use super::shaping::Job;
 use super::{Color, TextContext, TextSpan, TextStyle, hash_spans, line_alignment};
 use parley::layout::{Affinity, Line};
 use parley::{Cluster, Cursor, Layout, Selection};
@@ -25,9 +26,52 @@ pub struct Paragraph {
     /// The lines of the text before it, and how many it has.
     first_line: usize,
     lines: usize,
+    /// The size of those lines. Kept here for an edit not to go through the
+    /// layout of every other paragraph.
+    width: f32,
+    height: f32,
+    /// Whether another paragraph comes after it.
+    follows: bool,
 }
 
 impl Paragraph {
+    fn new(
+        layout: Arc<Layout<Color>>,
+        range: Range<usize>,
+        spans_hash: u64,
+        follows: bool,
+    ) -> Self {
+        let lines = layout.len().saturating_sub(follows as usize).max(1);
+        let heights = (0..lines).filter_map(|i| layout.get(i));
+        Self {
+            range,
+            spans_hash,
+            x: 0.0,
+            y: 0.0,
+            first_line: 0,
+            lines,
+            width: layout.width(),
+            height: heights.map(|l| l.metrics().line_height).sum(),
+            follows,
+            layout,
+        }
+    }
+
+    /// Whether its lines are the same in another width: it has a single one,
+    /// that fits and is not placed in that width. Spaces that end it only count
+    /// in its own width when it can wrap.
+    fn fits(&self, text: &str, style: &TextStyle, max_advance: Option<f32>) -> bool {
+        use parley::Alignment::*;
+        self.lines == 1
+            && self.layout.len() <= 2
+            && !self.layout.is_rtl()
+            && !text
+                .trim_end_matches(['\r', '\n'])
+                .ends_with(char::is_whitespace)
+            && !matches!(line_alignment(style), Some(Center | Right))
+            && max_advance.is_none_or(|room| self.layout.full_width() <= room)
+    }
+
     /// Its first byte in the text.
     pub fn start(&self) -> usize {
         self.range.start
@@ -254,10 +298,17 @@ fn common_suffix(a: &[u8], b: &[u8]) -> usize {
     at + rest.take_while(|(a, b)| a == b).count()
 }
 
-/// The paragraphs of another text shown alike, to take the shapes of those
-/// that are in both.
+/// A text laid out before, shaped in the same way.
+pub(super) struct Old<'a> {
+    pub text: &'a str,
+    pub layout: &'a Paragraphs,
+    /// Whether its lines are as wide as those asked for.
+    pub same_room: bool,
+}
+
+/// Where the paragraphs of a text are in an old one.
 struct Known<'a> {
-    paragraphs: &'a [Paragraph],
+    old: &'a Old<'a>,
     /// The paragraph reached: they are asked for in order.
     at: usize,
     prefix: usize,
@@ -268,18 +319,24 @@ struct Known<'a> {
 }
 
 impl<'a> Known<'a> {
-    fn new((old, paragraphs): (&str, &'a Paragraphs), text: &str) -> Self {
-        let (a, b) = (old.as_bytes(), text.as_bytes());
+    fn new(old: &'a Old<'a>, text: &str) -> Self {
+        let (a, b) = (old.text.as_bytes(), text.as_bytes());
+        let prefix = common_prefix(a, b);
+        let is_same = prefix == a.len() && prefix == b.len();
         Self {
-            paragraphs: &paragraphs.all,
+            old,
             at: 0,
-            prefix: common_prefix(a, b),
-            suffix: b.len() - common_suffix(a, b),
+            prefix,
+            suffix: if is_same {
+                0
+            } else {
+                b.len() - common_suffix(a, b)
+            },
             shift: a.len() as isize - b.len() as isize,
         }
     }
 
-    fn find(&mut self, range: &Range<usize>, spans_hash: u64) -> Option<Arc<Layout<Color>>> {
+    fn find(&mut self, range: &Range<usize>, spans_hash: u64) -> Option<&'a Paragraph> {
         let shift = if range.end <= self.prefix {
             0
         } else if range.start >= self.suffix {
@@ -289,11 +346,12 @@ impl<'a> Known<'a> {
         };
         let start = range.start.checked_add_signed(shift)?;
         let end = range.end.checked_add_signed(shift)?;
-        while self.paragraphs.get(self.at)?.range.start < start {
+        let all = &self.old.layout.all;
+        while all.get(self.at)?.range.start < start {
             self.at += 1;
         }
-        let old = &self.paragraphs[self.at];
-        (old.range == (start..end) && old.spans_hash == spans_hash).then(|| old.layout.clone())
+        let old = &all[self.at];
+        (old.range == (start..end) && old.spans_hash == spans_hash).then_some(old)
     }
 }
 
@@ -328,14 +386,14 @@ fn spans_by_paragraph(
 
 impl TextContext {
     /// Lays `text` out in lines at most `max_advance` wide. Paragraphs that
-    /// are in `old` too, a text laid out in the same way, are not shaped again.
+    /// are in one of `old` too are not shaped again, nor are those that repeat.
     pub(super) fn lay_out(
         &mut self,
         text: &str,
         style: &TextStyle,
         max_advance: Option<f32>,
         spans: &[TextSpan<()>],
-        old: Option<(&str, &Paragraphs)>,
+        old: &[Old<'_>],
     ) -> Paragraphs {
         let mut ranges = Vec::new();
         let mut start = 0;
@@ -347,48 +405,84 @@ impl TextContext {
             ranges.push(0..0);
         }
 
-        let mut known = old.map(|old| Known::new(old, text));
+        let count = ranges.len();
+        let mut known: Vec<_> = old.iter().map(|old| Known::new(old, text)).collect();
         let parts = spans_by_paragraph(&ranges, spans);
         let mut parts = parts.into_iter().peekable();
-        let mut own_spans = Vec::new();
-        let mut all = Vec::with_capacity(ranges.len());
-        let count = ranges.len();
-        let (mut width, mut y, mut first_line) = (0.0f32, 0.0f64, 0);
+        let mut all = Vec::with_capacity(count);
+        // Those to lay out, and which ones each is for.
+        let mut jobs = Vec::new();
+        let mut wanted = Vec::new();
+        let mut repeated = hashbrown::HashMap::new();
         for (i, range) in ranges.into_iter().enumerate() {
-            own_spans.clear();
+            let mut own_spans = Vec::new();
             while let Some((_, span)) = parts.next_if(|(of, _)| *of == i) {
                 own_spans.push(span);
             }
             let spans_hash = hash_spans(&own_spans);
-            let found = known.as_mut().and_then(|k| k.find(&range, spans_hash));
-            let layout = found.unwrap_or_else(|| {
-                Arc::new(self.shape(&text[range.clone()], style, max_advance, &own_spans))
-            });
-
             let follows = i + 1 < count;
-            let lines = layout.len().saturating_sub(follows as usize).max(1);
-            width = width.max(layout.width());
-            all.push(Paragraph {
-                range,
-                spans_hash,
-                x: 0.0,
-                // Whole pixels, as parley places lines.
-                y: y.round() as f32,
-                first_line,
-                lines,
-                layout,
+            let mut shaped = None;
+            let found = known.iter_mut().find_map(|known| {
+                let found = known.find(&range, spans_hash)?;
+                if known.old.same_room || found.fits(&text[range.clone()], style, max_advance) {
+                    return Some(found);
+                }
+                shaped = Some(found.layout.clone());
+                None
             });
-            first_line += lines;
-            let layout = &all[i].layout;
-            let heights = (0..lines).filter_map(|i| layout.get(i));
-            y += heights.map(|l| l.metrics().line_height as f64).sum::<f64>();
+            all.push(match found {
+                Some(found) if found.follows == follows => Some(Paragraph {
+                    range,
+                    ..found.clone()
+                }),
+                Some(found) => Some(Paragraph::new(
+                    found.layout.clone(),
+                    range,
+                    spans_hash,
+                    follows,
+                )),
+                None => {
+                    let text = &text[range.clone()];
+                    let job = *repeated.entry((text, spans_hash)).or_insert(jobs.len());
+                    if job == jobs.len() {
+                        jobs.push(Job {
+                            text,
+                            spans: own_spans,
+                            shaped,
+                        });
+                    }
+                    wanted.push((job, range, spans_hash, follows));
+                    None
+                }
+            });
         }
+
+        let layouts = self.run(&jobs, style, max_advance);
+        let mut wanted = wanted.into_iter();
+        let (mut width, mut y, mut first_line) = (0.0f32, 0.0f64, 0);
+        let mut all: Vec<Paragraph> = all
+            .into_iter()
+            .map(|found| {
+                let mut p = found.unwrap_or_else(|| {
+                    let (job, range, spans_hash, follows) = wanted.next().expect("one for each");
+                    Paragraph::new(layouts[job].clone(), range, spans_hash, follows)
+                });
+                p.x = 0.0;
+                // Whole pixels, as parley places lines.
+                p.y = y.round() as f32;
+                p.first_line = first_line;
+                width = width.max(p.width);
+                y += p.height as f64;
+                first_line += p.lines;
+                p
+            })
+            .collect();
 
         // Lines that wrap are placed in the whole width already, others in
         // the widest of their own paragraph.
         if max_advance.is_none() && count > 1 {
             for p in &mut all {
-                let room = width - p.layout.width();
+                let room = width - p.width;
                 p.x = match line_alignment(style) {
                     Some(parley::Alignment::Center) => room * 0.5,
                     Some(parley::Alignment::Right) => room,

@@ -1,13 +1,15 @@
 mod elide;
 mod paragraphs;
+mod shaping;
 
 pub use paragraphs::{Paragraph, Paragraphs, PlacedLine};
 
 use crate::Node;
 use crate::colors::Color;
 use crate::style::{Ellipsis, TextStyle};
+use paragraphs::Old;
 use parley::fontique::Blob;
-use parley::style::{FontStyle, LineHeight, StyleProperty};
+use parley::style::FontStyle;
 use parley::{BreakReason, FontContext, LayoutContext};
 use std::ops::Range;
 use std::sync::Arc;
@@ -335,13 +337,16 @@ impl<'a> std::hash::Hash for TextLayoutLookupKey<'a> {
 
 impl<'a> Equivalent<TextLayoutCacheKey> for TextLayoutLookupKey<'a> {
     fn equivalent(&self, key: &TextLayoutCacheKey) -> bool {
-        self.same_look(key) && self.spans_hash == key.spans_hash && self.text == key.text
+        self.same_shape(key)
+            && self.inner_w_bits == key.inner_w_bits
+            && self.spans_hash == key.spans_hash
+            && self.text == key.text
     }
 }
 
 impl TextLayoutLookupKey<'_> {
-    /// Whether another text is laid out in the same way.
-    fn same_look(&self, key: &TextLayoutCacheKey) -> bool {
+    /// Whether another text is shaped in the same way, at any width.
+    fn same_shape(&self, key: &TextLayoutCacheKey) -> bool {
         self.font_size_bits == key.font_size_bits
             && self.line_height_bits == key.line_height_bits
             && self.font_family == key.font_family
@@ -352,7 +357,6 @@ impl TextLayoutLookupKey<'_> {
             && self.ellipsis == key.ellipsis
             && self.strikethrough == key.strikethrough
             && self.underline == key.underline
-            && self.inner_w_bits == key.inner_w_bits
             && self.alignment == key.alignment
             && self.overflow_wrap == key.overflow_wrap
     }
@@ -599,21 +603,28 @@ impl TextContext {
             return entry;
         }
 
-        // What the node showed before, in the same way: most of a long text is
-        // still there after an edit.
-        let old = owner.and_then(|owner| {
-            let layouts = self.owned.get_mut(&owner)?;
-            let at = layouts.iter().position(|(k, _)| lookup_key.same_look(k))?;
-            Some(layouts.remove(at))
-        });
+        // What the node showed before: most of a long text is still there after
+        // an edit, and all of it at another width.
+        let mut layouts = owner
+            .and_then(|o| self.owned.remove(&o))
+            .unwrap_or_default();
         let entry = Arc::new(match (ellipsis, natural) {
             (Some(at), Some(natural)) => {
                 self.elide(&natural.layout, text, text_style, at, avail_w, spans)
             }
             _ => {
                 let max_advance = wraps.then_some(avail_w + WRAP_ROOM);
-                let old = old.as_ref().map(|(key, entry)| (&*key.text, &entry.layout));
-                let layout = self.lay_out(text, text_style, max_advance, spans, old);
+                let mut old: Vec<_> = layouts
+                    .iter()
+                    .filter(|(key, entry)| lookup_key.same_shape(key) && !entry.is_elided())
+                    .map(|(key, entry)| Old {
+                        text: &key.text,
+                        layout: &entry.layout,
+                        same_room: key.inner_w_bits == inner_w_bits,
+                    })
+                    .collect();
+                old.sort_by_key(|old| !old.same_room);
+                let layout = self.lay_out(text, text_style, max_advance, spans, &old);
                 TextLayoutCacheEntry {
                     actual_text_width: layout.width,
                     actual_text_height: layout.height,
@@ -625,88 +636,19 @@ impl TextContext {
 
         let key = lookup_key.to_cache_key();
         if let Some(owner) = owner {
-            let layouts = self.owned.entry(owner).or_default();
-            if layouts.len() >= OWNED_LAYOUTS {
-                layouts.remove(0);
+            // The one it takes the place of, or else the oldest.
+            let replaced = layouts.iter().position(|(k, _)| {
+                lookup_key.same_shape(k) && k.inner_w_bits == lookup_key.inner_w_bits
+            });
+            if let Some(at) = replaced.or((layouts.len() >= OWNED_LAYOUTS).then_some(0)) {
+                layouts.remove(at);
             }
             layouts.push((key, Arc::clone(&entry)));
+            self.owned.insert(owner, layouts);
         } else {
             self.share(key, Arc::clone(&entry));
         }
         entry
-    }
-
-    /// Shapes one paragraph and breaks it into lines at most `max_advance` wide.
-    fn shape(
-        &mut self,
-        text: &str,
-        text_style: &TextStyle,
-        max_advance: Option<f32>,
-        spans: &[TextSpan<()>],
-    ) -> parley::Layout<Color> {
-        let display_scale = 1.0;
-        let quantize = true;
-
-        let mut builder =
-            self.layout_cx
-                .ranged_builder(&mut self.font_cx, text, display_scale, quantize);
-
-        builder.push_default(StyleProperty::Brush(text_style.color));
-        builder.push_default(StyleProperty::FontSize(text_style.font_px(&self.units)));
-        builder.push_default(StyleProperty::LineHeight(LineHeight::FontSizeRelative(
-            text_style.line_height.resolve(),
-        )));
-        builder.push_default(StyleProperty::FontWeight(text_style.font_weight));
-        builder.push_default(StyleProperty::FontStyle(text_style.font_style));
-        builder.push_default(parley::style::FontFamily::from(
-            text_style.font_family.as_ref(),
-        ));
-        if text_style.wrap {
-            builder.push_default(StyleProperty::OverflowWrap(text_style.overflow_wrap));
-        }
-
-        if text_style.strikethrough {
-            builder.push_default(StyleProperty::Strikethrough(true));
-        }
-
-        if text_style.underline {
-            builder.push_default(StyleProperty::Underline(true));
-        }
-
-        for span in spans {
-            let start = span.range.start.min(text.len());
-            let end = span.range.end.min(text.len());
-            if start >= end {
-                continue;
-            }
-
-            if let Some(color) = span.style.color {
-                builder.push(StyleProperty::Brush(color), start..end);
-            }
-            if let Some(weight) = span.style.font_weight {
-                builder.push(StyleProperty::FontWeight(weight), start..end);
-            }
-            if let Some(style) = span.style.font_style {
-                builder.push(StyleProperty::FontStyle(style), start..end);
-            }
-            if let Some(size) = span.style.font_size {
-                builder.push(StyleProperty::FontSize(size), start..end);
-            }
-            if span.style.underline {
-                builder.push(StyleProperty::Underline(true), start..end);
-            }
-            if span.style.strikethrough {
-                builder.push(StyleProperty::Strikethrough(true), start..end);
-            }
-        }
-
-        let mut layout = builder.build(text);
-
-        if let Some(alignment) = line_alignment(text_style) {
-            layout.set_alignment(alignment, Default::default());
-        }
-        layout.break_all_lines(max_advance);
-        layout
     }
 }
 

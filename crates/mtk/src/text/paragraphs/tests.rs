@@ -73,6 +73,26 @@ fn assert_near(a: &[[f32; 4]], b: &[[f32; 4]], what: &str) {
     assert!(same, "{what}\n{a:?}\n{b:?}");
 }
 
+/// A text laid out by parley in one piece.
+fn whole(
+    cx: &mut TextContext,
+    text: &str,
+    style: &TextStyle,
+    room: Option<f32>,
+    spans: &[TextSpan<()>],
+) -> Layout<Color> {
+    let units = cx.units;
+    super::super::shaping::shape(
+        &mut cx.font_cx,
+        &mut cx.layout_cx,
+        &units,
+        text,
+        style,
+        room,
+        spans,
+    )
+}
+
 /// Each glyph with its place, and each line with its own.
 type Drawn = (Vec<(u32, [f32; 4])>, Vec<(Range<usize>, [f32; 4])>);
 
@@ -120,8 +140,8 @@ fn paragraphs_are_as_the_whole_text() {
         let spans = random.spans(&text);
         let style = random.style();
         let room = [None, Some(60.0), Some(150.0)][random.below(3)];
-        let whole = cx.shape(&text, &style, room, &spans);
-        let split = cx.lay_out(&text, &style, room, &spans, None);
+        let whole = whole(&mut cx, &text, &style, room, &spans);
+        let split = cx.lay_out(&text, &style, room, &spans, &[]);
         let what = format!("round {round}, {room:?}, {:?}, {text:?}", style.alignment);
 
         assert!((whole.width() - split.width).abs() < 0.01, "{what}");
@@ -225,7 +245,7 @@ fn an_edit_is_as_a_new_text() {
         let room = [None, Some(100.0)][random.below(2)];
         let mut text = random.text(WORDS, 60);
         let mut spans = random.spans(&text);
-        let mut kept = cx.lay_out(&text, &style, room, &spans, None);
+        let mut kept = cx.lay_out(&text, &style, room, &spans, &[]);
         for edit in 0..25 {
             let before = text.clone();
             let (a, b) = (random.place(&text), random.place(&text));
@@ -238,8 +258,15 @@ fn an_edit_is_as_a_new_text() {
                 spans = random.spans(&text);
             }
             spans.retain(|s| text.get(s.range.clone()).is_some());
-            kept = cx.lay_out(&text, &style, room, &spans, Some((&before, &kept)));
-            let anew = cx.lay_out(&text, &style, room, &spans, None);
+            kept = {
+                let old = Old {
+                    text: &before,
+                    layout: &kept,
+                    same_room: true,
+                };
+                cx.lay_out(&text, &style, room, &spans, &[old])
+            };
+            let anew = cx.lay_out(&text, &style, room, &spans, &[]);
             assert_eq!(kept.width, anew.width, "{before:?} -> {text:?}");
             assert_eq!(kept.height, anew.height, "{before:?} -> {text:?}");
             assert_eq!(
@@ -280,8 +307,107 @@ fn paragraphs_have_their_own_direction() {
     let mut cx = TextContext::new();
     let style = TextStyle::default();
     let text = "a long line of latin letters\nשלום";
-    let split = cx.lay_out(text, &style, None, &[], None);
+    let split = cx.lay_out(text, &style, None, &[], &[]);
     let [x, ..] = split.caret(29);
     assert!((x - split.width).abs() < 1.0, "{x} of {}", split.width);
     assert_eq!(split.caret(0)[0], 0.0);
+}
+
+/// At another width, the shapes are taken and only the lines are found again:
+/// it is as if the text were laid out anew.
+#[test]
+fn another_width_is_as_a_new_text() {
+    let mut cx = TextContext::new();
+    let mut random = Random(0x0dd_ba11);
+    for round in 0..60 {
+        let style = random.style();
+        let words = if round % 6 == 5 { HEBREW } else { WORDS };
+        let text = random.text(words, 80);
+        let spans = random.spans(&text);
+        let mut room = None;
+        let mut kept = cx.lay_out(&text, &style, room, &spans, &[]);
+        for _ in 0..12 {
+            room = [None, Some(20.0 + random.below(300) as f32)][random.below(4).min(1)];
+            let old = Old {
+                text: &text,
+                layout: &kept,
+                same_room: false,
+            };
+            kept = cx.lay_out(&text, &style, room, &spans, &[old]);
+            let anew = cx.lay_out(&text, &style, room, &spans, &[]);
+            let what = format!("{room:?}, {:?}, {text:?}", style.alignment);
+            assert_eq!(
+                (kept.width, kept.height),
+                (anew.width, anew.height),
+                "{what}"
+            );
+            assert_eq!(drawn_paragraphs(&kept), drawn_paragraphs(&anew), "{what}");
+        }
+    }
+}
+
+/// On several threads, a text is the same as on one, in the same fonts.
+#[test]
+fn threads_shape_alike() {
+    let mut random = Random(0xfeed_beef);
+    let style = TextStyle::default();
+    let text = random.text(WORDS, 60_000);
+    let fonts = |text: &Paragraphs| {
+        let mut fonts = Vec::new();
+        for line in text.lines() {
+            for run in line.line.runs() {
+                let id = run.font().data.id();
+                if !fonts.contains(&id) {
+                    fonts.push(id);
+                }
+            }
+        }
+        fonts
+    };
+    let mut cx = TextContext::new();
+    let many = cx.lay_out(&text, &style, Some(200.0), &[], &[]);
+    // Few enough at a time to stay on this thread.
+    let mut start = 0;
+    let mut glyphs = Vec::new();
+    while start < text.len() {
+        let end = text[start..]
+            .char_indices()
+            .filter(|(i, c)| *c == '\n' && *i > 10_000)
+            .map(|(i, _)| start + i + 1)
+            .next()
+            .unwrap_or(text.len());
+        let part = cx.lay_out(&text[start..end], &style, Some(200.0), &[], &[]);
+        assert!(fonts(&part).iter().all(|f| fonts(&many).contains(f)));
+        glyphs.extend(drawn_paragraphs(&part).0.iter().map(|g| (g.0, g.1[0])));
+        start = end;
+    }
+    let all: Vec<_> = drawn_paragraphs(&many)
+        .0
+        .iter()
+        .map(|g| (g.0, g.1[0]))
+        .collect();
+    assert!(all == glyphs);
+}
+
+/// The empty line at the end of a text is only there while nothing follows.
+#[test]
+fn typing_at_the_end_is_as_a_new_text() {
+    let mut cx = TextContext::new();
+    let style = TextStyle::default();
+    let steps = [
+        "", "\n", "a\n", "a\nb", "a\nb\n", "a\nb\n\n", "a\nb\n", "a\n",
+    ];
+    let mut kept = cx.lay_out(steps[0], &style, None, &[], &[]);
+    for step in steps.windows(2) {
+        let old = Old {
+            text: step[0],
+            layout: &kept,
+            same_room: true,
+        };
+        kept = cx.lay_out(step[1], &style, None, &[], &[old]);
+        let anew = cx.lay_out(step[1], &style, None, &[], &[]);
+        assert_eq!(kept.line_count(), anew.line_count(), "{step:?}");
+        assert_eq!(kept.height, anew.height, "{step:?}");
+        assert_eq!(drawn_paragraphs(&kept), drawn_paragraphs(&anew), "{step:?}");
+    }
 }

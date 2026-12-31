@@ -237,7 +237,7 @@ impl TextContext {
         width: f32,
         spans: &[TextSpan<()>],
     ) -> TextLayoutCacheEntry {
-        let mark_w = self.shape(MARK, style, None, &[]).width();
+        let mark_w = self.lay_out(MARK, style, None, &[], &[]).width;
         let lines = wide_lines(natural, text, width);
 
         // Letters do not always keep their width once cut from their
@@ -249,7 +249,7 @@ impl TextContext {
         loop {
             let hidden = lines.iter().map(|line| cut(line, at, room)).collect();
             let (shown, elision) = Elision::new(text, hidden, at, mark);
-            let layout = self.lay_out(&shown, style, None, &elision.spans(spans), None);
+            let layout = self.lay_out(&shown, style, None, &elision.spans(spans), &[]);
             let excess = layout.width - width;
             if excess <= TOLERANCE || mark.is_empty() {
                 return TextLayoutCacheEntry {
