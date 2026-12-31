@@ -850,4 +850,49 @@ mod tests {
             assert_eq!(area.element.editor.cursor(), area.text.len());
         }
     }
+
+    /// A box around wrapped text is as tall as the text at the width inside its
+    /// padding and border.
+    #[test]
+    fn padded_wrapped_text_is_as_tall_as_its_lines() {
+        use crate::style::FlexDirection::{Column, Row};
+        let style = TextStyle::new().wrap(true);
+        for direction in [Row, Column] {
+            for (width, padding, border) in [(80.0, 0.0, 0.0), (80.0, 20.0, 0.0), (192.0, 6.0, 3.0)]
+            {
+                let mut ctx = Context::new();
+                let root = ctx.create_node();
+                Style::new()
+                    .width(Size::px(260.0))
+                    .height(Size::px(2000.0))
+                    .align_items(crate::style::AlignItems::Start)
+                    .flex_direction(direction)
+                    .apply_to_node(&mut ctx, root);
+                ctx.root_attach(root);
+                let node = ctx.create_node();
+                let text = "words that go on and on ".repeat(10);
+                node.set_text_with_userdata(&mut ctx, &text, style.clone());
+                Style::new()
+                    .width(Size::px(width))
+                    .padding(Edges::all(padding))
+                    .border(border, crate::rgb!(0, 0, 0))
+                    .set_text_style(style.clone())
+                    .apply_to_node(&mut ctx, node);
+                root.append(&mut ctx, node);
+                ctx.compute_layout(400.0, 2000.0);
+                let around = 2.0 * (padding + border);
+                let lines = crate::text::measure_text(
+                    &text,
+                    &style,
+                    width - around,
+                    f32::INFINITY,
+                    &ctx.text_context,
+                    &[],
+                );
+                let h = node.get_computed(&ctx).unwrap().h;
+                let needed = lines.computed_height + around;
+                assert!((h - needed).abs() < 2.0, "{width} {padding}: {h} {needed}");
+            }
+        }
+    }
 }

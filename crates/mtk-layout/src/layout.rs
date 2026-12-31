@@ -256,7 +256,9 @@ where
         let measure_text = &mut *self.measure_text;
         let style = engine.taffy.styles.get(id).expect("leaf has a taffy style");
         let texts = &mut engine.texts;
-        let text_width = engine.text_widths.get(id).copied();
+        // It stands for the text until something else sets the width.
+        let sized = inputs.known_dimensions.width.is_some() || !style.size.width.is_auto();
+        let text_width = engine.text_widths.get(id).copied().filter(|_| !sized);
         // Taffy also passes heights it derived from an earlier measurement of the
         // same text: only a height the node's style sets is a real constraint.
         let style_sets_height = engine
@@ -272,13 +274,16 @@ where
                 if !texts.has(id) {
                     return taffy::Size::ZERO;
                 }
-                let avail_w = known.width.unwrap_or(match available.width {
-                    AvailableSpace::Definite(w) => w,
+                // The width and height taffy knows include the padding and the
+                // border; what is available is then the room inside them.
+                let inside = |space, otherwise| match space {
+                    AvailableSpace::Definite(v) => v,
                     AvailableSpace::MinContent => 0.0,
-                    AvailableSpace::MaxContent => f32::INFINITY,
-                });
+                    AvailableSpace::MaxContent => otherwise,
+                };
+                let avail_w = text_width.unwrap_or(inside(available.width, f32::INFINITY));
                 let avail_h = match known.height {
-                    Some(h) if style_sets_height => h,
+                    Some(h) if style_sets_height => inside(available.height, h),
                     _ => f32::INFINITY,
                 };
                 let metrics =
