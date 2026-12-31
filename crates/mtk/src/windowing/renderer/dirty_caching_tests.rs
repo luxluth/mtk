@@ -506,7 +506,10 @@ struct OffscreenReferencePipe {
     blur: BlurPipeline,
     scene_signature: Option<u64>,
     textures: Textures,
-    svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
+    svg_rasters: super::svg_textures::SvgRasters,
+    /// Whether SVGs made in the background take until the next frame.
+    svgs_come_late: bool,
+    late_svgs: Vec<super::svg_cache::SvgRasterResponse>,
     retained: RetainedScene,
     damage: DamageTracker,
     scratch_quads: Vec<QuadInstance>,
@@ -547,6 +550,8 @@ impl OffscreenReferencePipe {
         );
         // Not the time a test takes: the next frame.
         text_batch.zooms.settle_delay = std::time::Duration::ZERO;
+        let mut svg_rasters = super::svg_textures::SvgRasters::new(no_cache);
+        svg_rasters.zooms.settle_delay = std::time::Duration::ZERO;
         let quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
         let content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
         let scene = SceneTarget::new(
@@ -594,7 +599,9 @@ impl OffscreenReferencePipe {
             blur,
             scene_signature: None,
             textures: Textures::default(),
-            svg_raster_cache: HashMap::new(),
+            svg_rasters,
+            svgs_come_late: false,
+            late_svgs: Vec::new(),
             retained: RetainedScene::default(),
             damage: DamageTracker::default(),
             scratch_quads: Vec::new(),
@@ -613,124 +620,29 @@ impl OffscreenReferencePipe {
     }
 
     fn sync_svgs(&mut self, ctx: &Context, dirty_res: &mut std::collections::HashSet<Node>) {
-        self.textures
-            .svgs
-            .retain(|node, _| ctx.svgs.borrow().contains_key(node));
-        if self.no_cache {
-            self.svg_raster_cache.clear();
-        } else {
-            self.svg_raster_cache
-                .retain(|_, s| Arc::strong_count(s) > 1);
+        let gpu = super::svg_textures::Gpu {
+            device: &self.device,
+            queue: &self.queue,
+            layout: &self.pipelines.texture_bind_group_layout,
+            sampler: &self.pipelines.texture_sampler,
+        };
+        let (svgs, rev) = (&mut self.textures.svgs, &mut self.next_rev);
+        for late in self.late_svgs.drain(..) {
+            self.svg_rasters.receive(late, &gpu, svgs, rev);
         }
-        let scale = ctx.scale_factor.max(0.1);
-        for (node, (svg_data, fit)) in ctx.svgs.borrow().iter() {
-            let Some(computed) = node.get_computed(ctx) else {
-                continue;
-            };
-            let tw = ((computed.w * scale).round() as u32).max(1);
-            let th = ((computed.h * scale).round() as u32).max(1);
-            let needs = self.textures.svgs.get(node).is_none_or(|r| {
-                r.svg_id != svg_data.id || r.fit != *fit || r.width != tw || r.height != th
-            });
-            if !needs {
-                continue;
-            }
-            if !self.no_cache
-                && let Some(shared) = self
-                    .svg_raster_cache
-                    .get(&(svg_data.id, tw, th, *fit))
-                    .cloned()
-            {
-                self.textures.svgs.insert(
-                    *node,
-                    SvgGpuResource {
-                        shared,
-                        svg_id: svg_data.id,
-                        width: tw,
-                        height: th,
-                        fit: *fit,
-                    },
-                );
-                dirty_res.insert(*node);
-                continue;
-            }
-            if let Some(pixmap) = svg_data.render_to_pixmap(tw, th, *fit) {
-                self.svgs_uploaded += 1;
-                self.next_rev = self.next_rev.wrapping_add(1);
-                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("SVG Rendered Texture"),
-                    size: wgpu::Extent3d {
-                        width: tw,
-                        height: th,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                    texture_binding_view_dimension: None,
-                });
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    pixmap.data(),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * tw),
-                        rows_per_image: Some(th),
-                    },
-                    wgpu::Extent3d {
-                        width: tw,
-                        height: th,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                let view = texture.create_view(&Default::default());
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("SVG Bind Group"),
-                    layout: &self.pipelines.texture_bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(
-                                &self.pipelines.texture_sampler,
-                            ),
-                        },
-                    ],
-                });
-                let shared = Arc::new(SvgSharedTexture {
-                    texture,
-                    _view: view,
-                    bind_group,
-                    revision: self.next_rev,
-                });
-                if !self.no_cache {
-                    self.svg_raster_cache
-                        .insert((svg_data.id, tw, th, *fit), Arc::clone(&shared));
-                }
-                self.textures.svgs.insert(
-                    *node,
-                    SvgGpuResource {
-                        shared,
-                        svg_id: svg_data.id,
-                        width: tw,
-                        height: th,
-                        fit: *fit,
-                    },
-                );
-                dirty_res.insert(*node);
+        self.svg_rasters.rasterized = 0;
+        self.svg_rasters.sync(ctx, &gpu, svgs, rev);
+        self.svgs_uploaded += self.svg_rasters.rasterized;
+        for request in std::mem::take(&mut self.svg_rasters.requests) {
+            self.svgs_uploaded += 1;
+            let response = request.rasterize();
+            if self.svgs_come_late {
+                self.late_svgs.push(response);
+            } else {
+                self.svg_rasters.receive(response, &gpu, svgs, rev);
             }
         }
+        dirty_res.extend(self.svg_rasters.changed.drain());
     }
 
     fn render(&mut self, ctx: &mut Context) -> (Vec<[u8; 4]>, (u32, u32, u32, bool)) {
@@ -3314,4 +3226,145 @@ fn test_text_is_sharp_once_its_scale_settles() {
         settle(&mut ctx, &mut cached, "alone");
     }
     assert!(cached.last_damage_pct < 50.0, "{}", cached.last_damage_pct);
+}
+
+fn star() -> crate::image::SvgData {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><path d="M10 1 L12.5 7.5 L19 8 L14 12.5 L15.5 19 L10 15.5 L4.5 19 L6 12.5 L1 8 L7.5 7.5 Z" fill="#205080"/></svg>"##;
+    crate::image::SvgData::from_str(svg).unwrap()
+}
+
+fn icon(
+    ctx: &mut Context,
+    parent: Node,
+    rect: [f32; 4],
+    svg: &crate::image::SvgData,
+    fit: crate::image::ObjectFit,
+) -> Node {
+    let node = put_box(ctx, parent, rect, Style::new());
+    ctx.svgs.borrow_mut().insert(node, (svg.clone(), fit));
+    node
+}
+
+fn largest_difference(a: &[[u8; 4]], b: &[[u8; 4]]) -> u8 {
+    let pixels = a.iter().zip(b);
+    pixels
+        .flat_map(|(a, b)| (0..4).map(|k| a[k].abs_diff(b[k])))
+        .max()
+        .unwrap()
+}
+
+/// A scaled SVG looks like one laid out at that size.
+#[test]
+fn test_scaled_svg_is_drawn_as_one_of_that_size() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (100u32, 80u32);
+    let svg = star();
+    let draw = |side: f32, scale: f32| {
+        let mut pipe = OffscreenReferencePipe::new(device.clone(), queue.clone(), w, h, false);
+        let mut ctx = Context::new();
+        let root = white_page(&mut ctx, w, h);
+        let fit = crate::image::ObjectFit::Contain;
+        let node = icon(&mut ctx, root, [10.3, 10.0, side, side], &svg, fit);
+        scale_from_corner(&mut ctx, node, scale);
+        pipe.render(&mut ctx);
+        pipe.render(&mut ctx).0
+    };
+    for (side, scale) in [(20.0, 3.0), (16.0, 1.5), (40.0, 0.25)] {
+        let worst = largest_difference(&draw(side, scale), &draw(side * scale, 1.0));
+        assert!(worst <= 2, "{side} x {scale}: {worst}");
+    }
+}
+
+/// SVGs get sharp once their scale settles and their new texture arrives,
+/// wherever they are, whatever their fit.
+#[test]
+fn test_svgs_are_sharp_once_their_scale_settles() {
+    use crate::image::ObjectFit;
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (300u32, 300u32);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    let svg = star();
+    let mut icons = Vec::new();
+    for (i, style) in [
+        Style::new(),
+        Style::new().opacity(0.6),
+        Style::new().blur(1.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let card = put_box(
+            &mut ctx,
+            root,
+            [10.0, 10.0 + 90.0 * i as f32, 120.0, 40.0],
+            style.bg_color(Color::from_rgb8(230, 220, 200)),
+        );
+        for (k, fit) in [ObjectFit::Contain, ObjectFit::None, ObjectFit::ScaleDown]
+            .into_iter()
+            .enumerate()
+        {
+            let at = [2.0 + 38.0 * k as f32, 2.0, 30.0, 26.0];
+            icons.push(icon(&mut ctx, card, at, &svg, fit));
+        }
+    }
+    let mut cached = OffscreenReferencePipe::new(device.clone(), queue.clone(), w, h, false);
+    cached.svgs_come_late = true;
+    cached.render(&mut ctx);
+    let mut rasters = cached.svgs_uploaded;
+    for scale in [1.3, 1.301, 0.4, 2.2, 1.0] {
+        for step in [0.98, 0.99, 1.0] {
+            for &node in &icons {
+                scale_from_corner(&mut ctx, node, scale * step);
+            }
+            // Frames of an animation, faster than a scale settles.
+            cached.svg_rasters.zooms.settle_delay = std::time::Duration::from_secs(3600);
+            cached.render(&mut ctx);
+            assert_eq!(cached.svgs_uploaded, rasters, "{scale}: while it changes");
+        }
+        cached.svg_rasters.zooms.settle_delay = std::time::Duration::ZERO;
+        cached.render(&mut ctx);
+        let got = cached.render(&mut ctx).0;
+        // The nine show three pictures. Their own size was kept, and 1.301 is
+        // as many pixels as 1.3.
+        rasters += if [1.0, 1.301].contains(&scale) { 0 } else { 3 };
+        assert_eq!(cached.svgs_uploaded, rasters, "{scale}");
+        assert_eq!(cached.svg_rasters.zooms.settle_at(), None, "{scale}");
+
+        let mut fresh = OffscreenReferencePipe::new(device.clone(), queue.clone(), w, h, true);
+        fresh.render(&mut ctx);
+        let want = fresh.render(&mut ctx).0;
+        let worst = largest_difference(&got, &want);
+        assert!(worst <= 1, "{scale}: {worst}");
+    }
+}
+
+/// A texture that arrives after its SVG went back to another size is dropped.
+#[test]
+fn test_a_late_svg_does_not_replace_a_newer_one() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, 100, 100);
+    let fit = crate::image::ObjectFit::Contain;
+    let node = icon(&mut ctx, root, [10.0, 10.0, 20.0, 20.0], &star(), fit);
+    let mut pipe = OffscreenReferencePipe::new(device, queue, 100, 100, false);
+    pipe.svgs_come_late = true;
+    let before = pipe.render(&mut ctx).0;
+    scale_from_corner(&mut ctx, node, 2.0);
+    pipe.render(&mut ctx);
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.late_svgs.len(), 1);
+    // Back before it arrives.
+    let late = std::mem::take(&mut pipe.late_svgs);
+    scale_from_corner(&mut ctx, node, 1.0);
+    pipe.render(&mut ctx);
+    pipe.late_svgs = late;
+    assert_eq!(largest_difference(&pipe.render(&mut ctx).0, &before), 0);
+    assert_eq!(pipe.textures.svgs[&node].raster.size, [20, 20]);
 }

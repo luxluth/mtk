@@ -380,6 +380,7 @@ pub(super) fn group_local_signature(
                         } else if let Some(r) = textures.svgs.get(&node) {
                             3u8.hash(&mut h);
                             r.revision().hash(&mut h);
+                            r.zoom.to_bits().hash(&mut h);
                         } else {
                             0u8.hash(&mut h);
                         }

@@ -453,10 +453,11 @@ impl Painter<'_> {
                     object_fit_rect(*fit, data.width as f32, data.height as f32, w, h);
             }
             Kind::Image
-        } else if self.textures.svgs.contains_key(&node) {
+        } else if let Some(svg) = self.textures.svgs.get(&node) {
             // resvg rasterizes premultiplied.
             immediate.premultiplied = 1.0;
-            (immediate.pos, immediate.quad_size, world) = svg_quad(x, y, w, h, &place.world);
+            (immediate.pos, immediate.quad_size, world) =
+                svg_quad(x, y, w, h, &place.world, svg.raster.size, svg.zoom);
             Kind::Svg
         } else {
             return false;
@@ -785,23 +786,45 @@ fn highlight_quads(context: &crate::Context) -> Option<[QuadInstance; 5]> {
 /// Where an SVG's quad goes, as its position, its size and the transform it
 /// is drawn through, from its box in physical layout space (`x`, `y`, `w`,
 /// `h`) and the node's world transform. The SVG is rasterized at its box's
-/// size rounded to device pixels (`update_svg_textures`). A node that is
+/// size rounded to device pixels, `zoom` times enlarged into a texture of
+/// `raster` pixels (see `svg_textures`). A node that is
 /// only moved is drawn at that size, its move folded into its position and
 /// rounded to a whole device pixel, so each texel covers one pixel: the
 /// texture pipeline's linear sampler would blur it anywhere in between.
-/// A scaled or turned SVG is resampled anyway and keeps its exact box.
+/// One scaled by just `zoom` lands on whole pixels too, still drawn through
+/// its scale, which its corners and borders need. Any other scaled or turned
+/// SVG is resampled anyway and keeps its exact box.
 fn svg_quad(
     x: f32,
     y: f32,
     w: f32,
     h: f32,
     world: &mtk_layout::Affine,
+    raster: [u32; 2],
+    zoom: f32,
 ) -> ([f32; 2], [f32; 2], mtk_layout::Affine) {
     if world.is_translation() {
         (
             [(x + world.e).round(), (y + world.f).round()],
             [w.round().max(1.0), h.round().max(1.0)],
             mtk_layout::Affine::IDENTITY,
+        )
+    } else if world.b == 0.0
+        && world.c == 0.0
+        && (world.a / zoom - 1.0).abs() < 1e-4
+        && (world.d / zoom - 1.0).abs() < 1e-4
+    {
+        let shift = |v: f32, by: f32| (v * zoom + by).round() - v * zoom;
+        (
+            [x, y],
+            raster.map(|side| side as f32 / zoom),
+            mtk_layout::Affine {
+                a: zoom,
+                d: zoom,
+                e: shift(x, world.e),
+                f: shift(y, world.f),
+                ..*world
+            },
         )
     } else {
         ([x, y], [w, h], *world)
@@ -845,15 +868,23 @@ mod svg_quad_tests {
     #[test]
     fn test_moved_svg_quads_land_on_whole_pixels() {
         for (x, e) in [(5.5, 0.0), (5.0, 0.3), (6.0, -12.7), (5.5, 100.25)] {
-            let (pos, size, world) = svg_quad(x, 5.5, 14.0, 14.4, &Affine::translate(e, 0.4));
+            let (pos, size, world) = svg_quad(
+                x,
+                5.5,
+                14.0,
+                14.4,
+                &Affine::translate(e, 0.4),
+                [14, 14],
+                1.0,
+            );
             assert_eq!(pos, [(x + e).round(), 6.0], "x {x}, moved by {e}");
             assert_eq!(size, [14.0, 14.0]);
             assert_eq!(world, Affine::IDENTITY);
         }
         // At a fractional scale factor (1.2), the raster's size in device
-        // pixels: `update_svg_textures` rounds the same product.
+        // pixels: `SvgRasters::sync` rounds the same product.
         let w = 14.0_f32 * 1.2;
-        let (_, size, _) = svg_quad(0.0, 0.0, w, w, &Affine::IDENTITY);
+        let (_, size, _) = svg_quad(0.0, 0.0, w, w, &Affine::IDENTITY, [17, 17], 1.0);
         assert_eq!(size[0], ((w.round() as u32).max(1)) as f32);
     }
 
@@ -867,9 +898,17 @@ mod svg_quad_tests {
             e: 3.3,
             ..Affine::IDENTITY
         };
-        let (pos, size, w) = svg_quad(5.5, 5.5, 14.4, 14.4, &world);
+        let (pos, size, w) = svg_quad(5.5, 5.5, 14.4, 14.4, &world, [14, 14], 1.0);
         assert_eq!((pos, size), ([5.5, 5.5], [14.4, 14.4]));
         assert_eq!(w, world);
+
+        // Rasterized at that scale, it covers its texture's pixels.
+        let (pos, size, w) = svg_quad(5.5, 5.5, 14.4, 14.4, &world, [22, 22], 1.5);
+        let (x0, y0) = w.apply(pos[0], pos[1]);
+        let (x1, y1) = w.apply(pos[0] + size[0], pos[1] + size[1]);
+        for (edge, whole) in [(x0, 12.0), (y0, 8.0), (x1, 34.0), (y1, 30.0)] {
+            assert!((edge - whole).abs() < 1e-4, "{edge} is not {whole}");
+        }
     }
 }
 

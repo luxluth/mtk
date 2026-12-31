@@ -11,12 +11,13 @@ pub(crate) mod gradients;
 pub(crate) mod opacity_groups;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
+mod raster_zoom;
 mod retained;
 pub(crate) mod scene;
 mod signature;
 pub(crate) mod svg_cache;
+mod svg_textures;
 pub(crate) mod text_batch;
-mod text_zoom;
 mod textures;
 mod visibility;
 
@@ -39,8 +40,9 @@ use self::retained::{
 use self::scene::SceneTarget;
 use self::signature::batches_signature;
 use self::svg_cache::SvgRasterPool;
+use self::svg_textures::SvgRasters;
 use self::text_batch::TextBatch;
-use self::textures::{ImageSharedTexture, SvgSharedTexture, Textures};
+use self::textures::{ImageSharedTexture, Textures};
 use self::visibility::{has_backdrop_blur, is_node_invisible};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -56,7 +58,7 @@ use self::commands::prepare_command_slice;
 #[cfg(test)]
 use self::text_batch::RenderTextData;
 #[cfg(test)]
-use self::textures::{SvgGpuResource, canvas_premultiplied_mode, sync_canvas_textures};
+use self::textures::{canvas_premultiplied_mode, sync_canvas_textures};
 #[cfg(test)]
 use crate::render::RenderCommandKind;
 #[cfg(test)]
@@ -86,11 +88,8 @@ pub struct Renderer {
     pub quad_batch: QuadBatch,
     textures: Textures,
     pub image_gpu_cache: HashMap<u64, Arc<ImageSharedTexture>>,
-    pub svg_raster_cache: HashMap<(u64, u32, u32, crate::image::ObjectFit), Arc<SvgSharedTexture>>,
+    svg_rasters: SvgRasters,
     pub(crate) svg_pool: SvgRasterPool,
-    pub(crate) svg_generations: HashMap<crate::Node, u64>,
-    pub(crate) svg_requested_sizes: HashMap<crate::Node, (u64, u32, u32, crate::image::ObjectFit)>,
-    pub(crate) next_svg_gen: u64,
     next_resource_rev: u64,
     no_cache: bool,
     supports_view_formats: bool,
@@ -99,7 +98,7 @@ pub struct Renderer {
     retained: RetainedScene,
     damage: DamageTracker,
     resource_topology_rev: u64,
-    /// When a scaled text is to be made sharp (see [`text_zoom`]).
+    /// When a scaled text or SVG is to be made sharp (see [`raster_zoom`]).
     wake_at: Option<std::time::Instant>,
 }
 
@@ -331,11 +330,8 @@ impl Renderer {
             timings: Default::default(),
             gpu_timer: None,
             measuring: false,
-            svg_raster_cache: HashMap::new(),
+            svg_rasters: SvgRasters::new(crate::windowing::frame_stats::no_cache_enabled()),
             svg_pool,
-            svg_generations: HashMap::new(),
-            svg_requested_sizes: HashMap::new(),
-            next_svg_gen: 0,
             next_resource_rev: 1,
             no_cache: crate::windowing::frame_stats::no_cache_enabled(),
             supports_view_formats,
@@ -373,8 +369,6 @@ impl Renderer {
             || self.retained.morph_suppressed_count != context.morph_suppressed_nodes.len()
             || self.svg_pool.has_pending_responses()
             || self
-                .text_batch
-                .zooms
                 .settle_at()
                 .is_some_and(|at| at <= std::time::Instant::now())
         {
@@ -410,8 +404,15 @@ impl Renderer {
                 self.textures
                     .svgs
                     .get(n)
-                    .is_none_or(|r| r.svg_id != svg.id || r.fit != *fit)
+                    .is_none_or(|r| r.raster.svg_id != svg.id || r.raster.fit != *fit)
             })
+    }
+
+    /// When the scale of a text or an SVG can be taken for final.
+    fn settle_at(&self) -> Option<std::time::Instant> {
+        let text = self.text_batch.zooms.settle_at();
+        let svgs = self.svg_rasters.zooms.settle_at();
+        text.into_iter().chain(svgs).min()
     }
 
     /// When to draw a frame though nothing asks for one.
@@ -472,7 +473,6 @@ impl Renderer {
             self.no_cache,
         );
         let focused_caret = text_out.focused_caret;
-        self.wake_at = self.text_batch.zooms.settle_at();
 
         self.timings.text = t_text.elapsed();
         self.timings.glyphs = self.atlas.rasterized;
@@ -501,6 +501,7 @@ impl Renderer {
             self.resource_topology_rev = self.resource_topology_rev.wrapping_add(1);
         }
         self.timings.uploads = t_uploads.elapsed();
+        self.wake_at = self.settle_at();
         let t_encode = std::time::Instant::now();
 
         let cmds: Vec<crate::render::RenderCommand<'_>> = context.render_list().collect();

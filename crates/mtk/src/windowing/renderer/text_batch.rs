@@ -1,5 +1,5 @@
 use super::atlas::{Atlas, CacheKey};
-use super::text_zoom::TextZooms;
+use super::raster_zoom::{RasterZooms, WhileChanging};
 use crate::TextRenderInfo;
 use crate::render::RenderCommandKind;
 use crate::style::TextStyle;
@@ -9,6 +9,10 @@ use parley::{Cursor, Selection};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+/// The largest font, in pixels, that text is enlarged to: past it, a few
+/// letters would fill the atlas, and an edge is soft over few of their pixels.
+const MAX_FONT_PX: f32 = 512.0;
 
 /// Individual glyph GPU instance payload.
 #[repr(C)]
@@ -93,7 +97,7 @@ pub struct TextBatch {
     /// The context's opacity groups in the last frame: text that enters or
     /// leaves one changes opacity.
     opacity_groups: HashSet<crate::Node>,
-    pub(super) zooms: TextZooms,
+    pub(super) zooms: RasterZooms,
 }
 
 /// The bind group the text pipeline draws `buffer`'s glyphs with.
@@ -165,14 +169,14 @@ impl TextBatch {
             frame: 0,
             atlas_generation: 0,
             opacity_groups: HashSet::new(),
-            zooms: TextZooms::new(),
+            zooms: RasterZooms::new(WhileChanging::Step),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn prepare_one_command(
         node_glyphs: &mut foldhash::HashMap<crate::Node, NodeGlyphs>,
-        zooms: &mut TextZooms,
+        zooms: &mut RasterZooms,
         frame: u64,
         atlas: &mut Atlas,
         queue: &wgpu::Queue,
@@ -274,7 +278,8 @@ impl TextBatch {
         let world = cmd.transform().scaled_space(scale_factor);
         let zoom = zooms.raster_zoom(node, &world, || {
             let runs = layout.lines().flat_map(|line| line.runs());
-            runs.map(|run| run.font_size()).fold(0.0, f32::max) * scale_factor
+            let largest = runs.map(|run| run.font_size()).fold(0.0, f32::max);
+            MAX_FONT_PX / (largest * scale_factor).max(1.0)
         });
         let raster_scale = scale_factor * zoom;
         // From rasterised glyphs to the screen. Those as large as on the

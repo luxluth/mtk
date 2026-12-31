@@ -1,7 +1,7 @@
 //! The GPU textures of canvases, images and SVGs, and their uploads.
 
 use super::Renderer;
-use super::svg_cache::SvgRasterRequest;
+use super::svg_textures::SvgGpuResource;
 use super::visibility::is_node_invisible;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -41,33 +41,6 @@ impl Drop for ImageSharedTexture {
 pub struct ImageGpuResource {
     pub shared: Arc<ImageSharedTexture>,
     pub image_id: u64,
-}
-
-pub struct SvgSharedTexture {
-    pub texture: wgpu::Texture,
-    pub _view: wgpu::TextureView,
-    pub bind_group: wgpu::BindGroup,
-    pub revision: u64,
-}
-
-pub struct SvgGpuResource {
-    pub shared: Arc<SvgSharedTexture>,
-    pub svg_id: u64,
-    pub width: u32,
-    pub height: u32,
-    pub fit: crate::image::ObjectFit,
-}
-
-impl SvgGpuResource {
-    #[inline]
-    pub fn bind_group(&self) -> &wgpu::BindGroup {
-        &self.shared.bind_group
-    }
-
-    #[inline]
-    pub fn revision(&self) -> u64 {
-        self.shared.revision
-    }
 }
 
 /// The texture shader's `premultiplied` mode for a canvas: 0 for straight
@@ -336,12 +309,6 @@ impl Renderer {
             .iter()
             .map(|(&n, r)| (n, r.image_id))
             .collect();
-        let prev_svg: HashMap<crate::Node, (u64, u32, u32, u64)> = self
-            .textures
-            .svgs
-            .iter()
-            .map(|(&n, r)| (n, (r.svg_id, r.width, r.height, r.revision())))
-            .collect();
 
         self.update_canvas_textures(context, encoder);
         self.update_image_textures(context);
@@ -357,11 +324,7 @@ impl Renderer {
                 dirty.insert(n);
             }
         }
-        for (&n, r) in &self.textures.svgs {
-            if prev_svg.get(&n) != Some(&(r.svg_id, r.width, r.height, r.revision())) {
-                dirty.insert(n);
-            }
-        }
+        dirty.extend(self.svg_rasters.changed.drain());
         dirty
     }
 
@@ -527,259 +490,25 @@ impl Renderer {
         }
     }
 
-    fn upload_svg_texture(
-        &mut self,
-        node: crate::Node,
-        svg_id: u64,
-        width: u32,
-        height: u32,
-        fit: crate::image::ObjectFit,
-        pixmap: resvg::tiny_skia::Pixmap,
-    ) {
-        self.next_resource_rev = self.next_resource_rev.wrapping_add(1);
-        let revision = self.next_resource_rev;
-        if let Some(existing) = self.textures.svgs.get_mut(&node)
-            && existing.width == width
-            && existing.height == height
-            && Arc::strong_count(&existing.shared) == 1
-        {
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &existing.shared.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                pixmap.data(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * width),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let old_key = (
-                existing.svg_id,
-                existing.width,
-                existing.height,
-                existing.fit,
-            );
-            self.svg_raster_cache.remove(&old_key);
-            if let Some(shared) = Arc::get_mut(&mut existing.shared) {
-                shared.revision = revision;
-            }
-            existing.svg_id = svg_id;
-            existing.fit = fit;
-            if !self.no_cache {
-                self.svg_raster_cache
-                    .insert((svg_id, width, height, fit), Arc::clone(&existing.shared));
-            }
-            return;
-        }
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("SVG Rendered Texture"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            pixmap.data(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * width),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("SVG Bind Group"),
-            layout: &self.pipelines.texture_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.pipelines.texture_sampler),
-                },
-            ],
-        });
-
-        let shared = Arc::new(SvgSharedTexture {
-            texture,
-            _view: view,
-            bind_group,
-            revision,
-        });
-        if !self.no_cache {
-            self.svg_raster_cache
-                .insert((svg_id, width, height, fit), Arc::clone(&shared));
-        }
-        self.textures.svgs.insert(
-            node,
-            SvgGpuResource {
-                shared,
-                svg_id,
-                width,
-                height,
-                fit,
-            },
-        );
-    }
-
     fn update_svg_textures(&mut self, context: &crate::Context) {
-        self.textures
-            .svgs
-            .retain(|node, _| context.svgs.borrow().contains_key(node));
-        if self.no_cache {
-            self.svg_raster_cache.clear();
-        } else {
-            self.svg_raster_cache
-                .retain(|_, shared| Arc::strong_count(shared) > 1);
+        let gpu = super::svg_textures::Gpu {
+            device: &self.device,
+            queue: &self.queue,
+            layout: &self.pipelines.texture_bind_group_layout,
+            sampler: &self.pipelines.texture_sampler,
+        };
+        let (svgs, revision) = (&mut self.textures.svgs, &mut self.next_resource_rev);
+        while let Some(response) = self.svg_pool.try_recv() {
+            self.svg_rasters.receive(response, &gpu, svgs, revision);
         }
-        self.svg_generations
-            .retain(|node, _| context.svgs.borrow().contains_key(node));
-        self.svg_requested_sizes
-            .retain(|node, _| context.svgs.borrow().contains_key(node));
-
-        while let Some(res) = self.svg_pool.try_recv() {
-            if let Some(&expected_gen) = self.svg_generations.get(&res.node)
-                && expected_gen == res.generation
-                && let Some(pixmap) = res.pixmap
-            {
-                self.upload_svg_texture(
-                    res.node,
-                    res.svg_id,
-                    res.target_w,
-                    res.target_h,
-                    res.fit,
-                    pixmap,
-                );
-            }
-        }
-
-        let scale_factor = context.scale_factor.max(0.1);
-        let svgs = context.svgs.borrow();
-        for (node, (svg_data, fit)) in svgs.iter() {
-            if let Some(computed) = node.get_computed(context) {
-                let target_w = ((computed.w * scale_factor).round() as u32).max(1);
-                let target_h = ((computed.h * scale_factor).round() as u32).max(1);
-
-                match self.textures.svgs.get(node) {
-                    None => {
-                        if !self.no_cache
-                            && let Some(shared) = self
-                                .svg_raster_cache
-                                .get(&(svg_data.id, target_w, target_h, *fit))
-                                .cloned()
-                        {
-                            self.textures.svgs.insert(
-                                *node,
-                                SvgGpuResource {
-                                    shared,
-                                    svg_id: svg_data.id,
-                                    width: target_w,
-                                    height: target_h,
-                                    fit: *fit,
-                                },
-                            );
-                            self.svg_requested_sizes
-                                .insert(*node, (svg_data.id, target_w, target_h, *fit));
-                        } else {
-                            self.timings.svgs_sync += 1;
-                            if let Some(pixmap) =
-                                svg_data.render_to_pixmap(target_w, target_h, *fit)
-                            {
-                                self.upload_svg_texture(
-                                    *node,
-                                    svg_data.id,
-                                    target_w,
-                                    target_h,
-                                    *fit,
-                                    pixmap,
-                                );
-                                self.svg_requested_sizes
-                                    .insert(*node, (svg_data.id, target_w, target_h, *fit));
-                            }
-                        }
-                    }
-                    Some(res) => {
-                        let needs_update = res.svg_id != svg_data.id
-                            || res.fit != *fit
-                            || res.width != target_w
-                            || res.height != target_h;
-
-                        if needs_update {
-                            if !self.no_cache
-                                && let Some(shared) = self
-                                    .svg_raster_cache
-                                    .get(&(svg_data.id, target_w, target_h, *fit))
-                                    .cloned()
-                            {
-                                self.textures.svgs.insert(
-                                    *node,
-                                    SvgGpuResource {
-                                        shared,
-                                        svg_id: svg_data.id,
-                                        width: target_w,
-                                        height: target_h,
-                                        fit: *fit,
-                                    },
-                                );
-                                self.svg_requested_sizes
-                                    .insert(*node, (svg_data.id, target_w, target_h, *fit));
-                                continue;
-                            }
-                            let requested = self.svg_requested_sizes.get(node).copied();
-                            if requested != Some((svg_data.id, target_w, target_h, *fit)) {
-                                self.next_svg_gen += 1;
-                                let generation = self.next_svg_gen;
-                                self.svg_generations.insert(*node, generation);
-                                self.svg_requested_sizes
-                                    .insert(*node, (svg_data.id, target_w, target_h, *fit));
-
-                                self.timings.svgs_async += 1;
-                                self.svg_pool.schedule(SvgRasterRequest {
-                                    node: *node,
-                                    svg_data: svg_data.clone(),
-                                    target_w,
-                                    target_h,
-                                    fit: *fit,
-                                    generation,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
+        self.svg_rasters.rasterized = 0;
+        self.svg_rasters.sync(context, &gpu, svgs, revision);
+        self.timings.svgs_sync += self.svg_rasters.rasterized;
+        let requests = &mut self.svg_rasters.requests;
+        if !requests.is_empty() {
+            self.timings.svgs_async += requests.len() as u32;
+            self.svg_pool
+                .schedule(requests.drain(..), &self.svg_rasters.requested);
         }
     }
 }

@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use super::svg_textures::SvgRaster;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -7,27 +8,33 @@ use winit::window::Window;
 
 /// A request dispatched to background worker threads to rasterize an SVG.
 pub struct SvgRasterRequest {
-    pub node: crate::Node,
     pub svg_data: crate::image::SvgData,
-    pub target_w: u32,
-    pub target_h: u32,
-    pub fit: crate::image::ObjectFit,
-    pub generation: u64,
+    pub raster: SvgRaster,
+}
+
+impl SvgRasterRequest {
+    pub fn rasterize(self) -> SvgRasterResponse {
+        let SvgRaster {
+            laid_out,
+            size,
+            fit,
+            ..
+        } = self.raster;
+        SvgRasterResponse {
+            raster: self.raster,
+            pixmap: self.svg_data.render_enlarged(laid_out, size, fit),
+        }
+    }
 }
 
 /// A completed SVG rasterization result ready for GPU texture upload.
 pub struct SvgRasterResponse {
-    pub node: crate::Node,
-    pub svg_id: u64,
-    pub target_w: u32,
-    pub target_h: u32,
-    pub fit: crate::image::ObjectFit,
-    pub generation: u64,
+    pub raster: SvgRaster,
     pub pixmap: Option<resvg::tiny_skia::Pixmap>,
 }
 
 struct SvgPoolShared {
-    queue: HashMap<crate::Node, SvgRasterRequest>,
+    queue: HashMap<SvgRaster, SvgRasterRequest>,
     shutdown: bool,
     response_tx: Sender<SvgRasterResponse>,
     pending_responses: Arc<AtomicUsize>,
@@ -64,20 +71,7 @@ fn worker_loop(shared: Arc<(Mutex<SvgPoolShared>, Condvar)>) {
             (req, response_tx, pending_responses, window)
         };
 
-        let pixmap =
-            request
-                .svg_data
-                .render_to_pixmap(request.target_w, request.target_h, request.fit);
-
-        let response = SvgRasterResponse {
-            node: request.node,
-            svg_id: request.svg_data.id,
-            target_w: request.target_w,
-            target_h: request.target_h,
-            fit: request.fit,
-            generation: request.generation,
-            pixmap,
-        };
+        let response = request.rasterize();
 
         if response_tx.send(response).is_ok() {
             pending_responses.fetch_add(1, Ordering::Release);
@@ -125,12 +119,18 @@ impl SvgRasterPool {
         }
     }
 
-    /// Schedules an SVG rasterization request, overwriting any superseded pending request for this node.
-    pub fn schedule(&self, request: SvgRasterRequest) {
+    /// Schedules rasterization requests, and drops those not yet started that
+    /// are no longer `wanted`.
+    pub fn schedule(
+        &self,
+        requests: impl Iterator<Item = SvgRasterRequest>,
+        wanted: &HashSet<SvgRaster>,
+    ) {
         let (lock, cvar) = &*self.shared;
         let mut guard = lock.lock().unwrap();
-        guard.queue.insert(request.node, request);
-        cvar.notify_one();
+        guard.queue.retain(|raster, _| wanted.contains(raster));
+        guard.queue.extend(requests.map(|r| (r.raster, r)));
+        cvar.notify_all();
     }
 
     /// Tries to receive completed rasterization responses without blocking.

@@ -658,11 +658,24 @@ impl SvgData {
         target_h: u32,
         fit: ObjectFit,
     ) -> Option<resvg::tiny_skia::Pixmap> {
+        self.render_enlarged([target_w, target_h], [target_w, target_h], fit)
+    }
+
+    /// Fits the SVG into a box of `laid_out` pixels, then rasterizes it all
+    /// enlarged to `size`: unlike in a larger box, a fit that keeps the SVG's
+    /// own size looks the same.
+    pub(crate) fn render_enlarged(
+        &self,
+        laid_out: [u32; 2],
+        size: [u32; 2],
+        fit: ObjectFit,
+    ) -> Option<resvg::tiny_skia::Pixmap> {
+        let [target_w, target_h] = laid_out;
         if target_w == 0 || target_h == 0 {
             return None;
         }
 
-        let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)?;
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size[0], size[1])?;
 
         // Compute scaling transform based on ObjectFit
         let sx = target_w as f32 / self.width;
@@ -702,7 +715,11 @@ impl SvgData {
         };
 
         let transform = resvg::tiny_skia::Transform::from_scale(scale_x, scale_y)
-            .post_translate(offset_x, offset_y);
+            .post_translate(offset_x, offset_y)
+            .post_scale(
+                size[0] as f32 / target_w as f32,
+                size[1] as f32 / target_h as f32,
+            );
 
         resvg::render(&self.tree, transform, &mut pixmap.as_mut());
 
