@@ -10,8 +10,12 @@ struct ColorStop {
     color: vec4<f32>,
     position: f32,
 }
-// The stops of every gradient: a box's are a range of them.
-@group(1) @binding(0) var<storage, read> color_stops: array<ColorStop>;
+
+// A gradient's stops are a range of the scene data.
+fn colorStop(range: vec2<u32>, i: u32) -> ColorStop {
+    let at = range.x + i * 2u;
+    return ColorStop(scene_data[at], scene_data[at + 1u].x);
+}
 
 struct VertexInput {
     @builtin(vertex_index) in_vertex_index: u32,
@@ -49,8 +53,7 @@ struct VertexOutput {
     @location(7) @interpolate(flat) fragShadowOffset: vec4<f32>,
     // x: inset, y: one screen pixel in local units (anti-aliasing width), w: alpha.
     @location(8) @interpolate(flat) fragShadowParams: vec4<f32>,
-    // x: vibrancy; y, z: the clip's corner radii, packed (see clipRadii);
-    // w: background clip.
+    // x: vibrancy; y: the clip's shapes (see clipCoverage); w: background clip.
     @location(9) @interpolate(flat) fragEffects: vec4<f32>,
     @location(10) @interpolate(flat) fragClipRect: vec4<f32>,
     @location(11) @interpolate(flat) fragGradientParams: vec4<f32>,
@@ -126,104 +129,8 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     return out;
 }
 
-// Signed distance to a box of half-size `b` with corner radii `r_in` (tl, tr,
-// br, bl). Radii shrink the CSS way: when two adjacent ones add up to more
-// than their side, all four scale by the same factor, so one corner may span
-// the whole side when its neighbour is square.
-fn sdRoundedBox(p: vec2<f32>, b: vec2<f32>, r_in: vec4<f32>) -> f32 {
-    let size = 2.0 * b;
-    // Sums along the top, bottom, left and right sides.
-    let sums = vec4<f32>(r_in.x + r_in.y, r_in.w + r_in.z, r_in.x + r_in.w, r_in.y + r_in.z);
-    let ratios = vec4<f32>(size.x, size.x, size.y, size.y) / max(sums, vec4<f32>(1e-6));
-    let f = clamp(min(min(ratios.x, ratios.y), min(ratios.z, ratios.w)), 0.0, 1.0);
-    let r = max(r_in, vec4<f32>(0.0)) * f;
-
-    let q = abs(p) - b;
-    var d = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0);
-    // Past a corner's centre on both axes, the corner's circle is the edge.
-    // The scaled radii keep those four regions apart.
-    let v_tl = vec2<f32>(-b.x + r.x - p.x, -b.y + r.x - p.y);
-    let v_tr = vec2<f32>(p.x - (b.x - r.y), -b.y + r.y - p.y);
-    let v_br = vec2<f32>(p.x - (b.x - r.z), p.y - (b.y - r.z));
-    let v_bl = vec2<f32>(-b.x + r.w - p.x, p.y - (b.y - r.w));
-    d = select(d, length(v_tl) - r.x, all(v_tl > vec2<f32>(0.0)));
-    d = select(d, length(v_tr) - r.y, all(v_tr > vec2<f32>(0.0)));
-    d = select(d, length(v_br) - r.z, all(v_br > vec2<f32>(0.0)));
-    d = select(d, length(v_bl) - r.w, all(v_bl > vec2<f32>(0.0)));
-    return d;
-}
-
-// ---------------------------------------------------------------------------
-// Box shadows, CSS-style: the rounded box blurred by a Gaussian of
-// sigma = blur / 2. Closed form along x (erf) and a 4-sample integral along y,
-// after Evan Wallace, "Fast rounded rectangle shadows".
-// ---------------------------------------------------------------------------
-
-fn gaussian(x: f32, sigma: f32) -> f32 {
-    let pi = 3.141592653589793;
-    return exp(-(x * x) / (2.0 * sigma * sigma)) / (sqrt(2.0 * pi) * sigma);
-}
-
-fn erf2(x: vec2<f32>) -> vec2<f32> {
-    let s = sign(x);
-    let a = abs(x);
-    var r = 1.0 + (0.278393 + (0.230389 + 0.078108 * (a * a)) * a) * a;
-    r = r * r;
-    return s - s / (r * r);
-}
-
-// Coverage of one horizontal slice of the box at height y.
-fn shadowX(x: f32, y: f32, sigma: f32, corner: f32, half: vec2<f32>) -> f32 {
-    let delta = min(half.y - corner - abs(y), 0.0);
-    let curved = half.x - corner + sqrt(max(0.0, corner * corner - delta * delta));
-    let integral = 0.5 + 0.5 * erf2((x + vec2<f32>(-curved, curved)) * (sqrt(0.5) / sigma));
-    return integral.y - integral.x;
-}
-
-// Blurred coverage (0..1) at `p`, relative to the centre of a box of
-// half-size `half` with per-corner radii `r` (tl, tr, br, bl).
-fn blurredBox(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, sigma: f32) -> f32 {
-    let rad = select(vec2<f32>(r.x, r.w), vec2<f32>(r.y, r.z), p.x > 0.0);
-    let corner = min(select(rad.x, rad.y, p.y > 0.0), min(half.x, half.y));
-    let low = p.y - half.y;
-    let high = p.y + half.y;
-    let start = clamp(-3.0 * sigma, low, high);
-    let end = clamp(3.0 * sigma, low, high);
-    let step = (end - start) / 4.0;
-    var y = start + step * 0.5;
-    var value = 0.0;
-    for (var i = 0; i < 4; i++) {
-        value += shadowX(p.x, p.y - y, sigma, corner, half) * gaussian(y, sigma) * step;
-        y += step;
-    }
-    return value;
-}
-
-// Coverage of the (possibly spread) shadow shape: blurred when sigma is
-// meaningful, a sharp anti-aliased edge otherwise.
-fn shadowCoverage(p: vec2<f32>, half: vec2<f32>, r: vec4<f32>, blur_radius: f32, aa: f32) -> f32 {
-    if half.x <= 0.0 || half.y <= 0.0 {
-        return 0.0;
-    }
-    if blur_radius > 0.5 {
-        return clamp(blurredBox(p, half, r, blur_radius * 0.5), 0.0, 1.0);
-    }
-    return clamp(1.0 - smoothstep(-aa, aa, sdRoundedBox(p, half, r)), 0.0, 1.0);
-}
-
-// Clip radii (tl, tr, br, bl, physical pixels), two per float in quarter
-// pixels: see `pack_clip_radii`.
-fn clipRadii(packed: vec2<f32>) -> vec4<f32> {
-    let a = u32(packed.x);
-    let b = u32(packed.y);
-    return vec4<f32>(
-        f32(a & 4095u), f32(a >> 12u), f32(b & 4095u), f32(b >> 12u)
-    ) * 0.25;
-}
-
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    var clip_alpha = 1.0;
     if in.fragClipRect.z > 0.0 && in.fragClipRect.w > 0.0 {
         if in.clip_position.x < in.fragClipRect.x ||
             in.clip_position.x > in.fragClipRect.x + in.fragClipRect.z ||
@@ -231,20 +138,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             in.clip_position.y > in.fragClipRect.y + in.fragClipRect.w {
             discard;
         }
-        // A rounded clip (overflow: hidden on a rounded box), in screen
-        // pixels, anti-aliased like the box's own edge.
-        if in.fragEffects.y > 0.0 || in.fragEffects.z > 0.0 {
-            let half = in.fragClipRect.zw * 0.5;
-            let d = sdRoundedBox(
-                in.clip_position.xy - (in.fragClipRect.xy + half),
-                half,
-                clipRadii(in.fragEffects.yz)
-            );
-            clip_alpha = clamp(0.5 - d, 0.0, 1.0);
-            if clip_alpha <= 0.0 {
-                discard;
-            }
-        }
+    }
+    let clip_alpha = clipCoverage(in.fragEffects.y, in.clip_position.xy);
+    if clip_alpha <= 0.0 {
+        discard;
     }
     var color = shade(in);
     color.a = color.a * clip_alpha;
@@ -254,12 +151,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 // The color at `t` along the gradient whose stops are `range`, which holds
 // one at least.
 fn gradientColor(range: vec2<u32>, t: f32) -> vec4<f32> {
-    var before = color_stops[range.x];
+    var before = colorStop(range, 0u);
     if t <= before.position {
         return before.color;
     }
     for (var i = 1u; i < range.y; i++) {
-        let after = color_stops[range.x + i];
+        let after = colorStop(range, i);
         if t < after.position {
             let span = max(after.position - before.position, 0.000001);
             // Mixed premultiplied, as in CSS: a transparent stop fades the

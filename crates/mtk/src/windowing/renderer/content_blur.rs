@@ -61,9 +61,6 @@ pub(crate) struct GroupPlan {
     /// The clip the group is shown through (its root's), in physical
     /// pixels, for the scissor.
     pub clip: Option<Rect>,
-    /// That clip and its corner radii, for a rounded one.
-    pub clip_rect: [f32; 4],
-    pub clip_radii: [f32; 4],
     /// The clipping node the group's root is clipped by: its commands are
     /// drawn into the group unclipped by it, so the blur spreads past it as
     /// it would in CSS, and the clip applies to the blurred result.
@@ -294,8 +291,6 @@ pub(crate) fn plan(
                         composite_opacity,
                         downscale: downscale_for(sigma),
                         clip: None,
-                        clip_rect: [-1.0; 4],
-                        clip_radii: [0.0; 4],
                         unclip: None,
                     });
                     pending.push(Pending {
@@ -387,14 +382,8 @@ pub(crate) fn plan(
             // Content past the clip still blurs into it, from as far as the
             // blur reaches.
             physical = intersect(physical, grow(clip, reach));
-            let radii = match from.clip_node() {
-                Some(n) => super::clip::rounded_clip_radii(context, n, c).map(|r| r * scale),
-                None => [0.0; 4],
-            };
             let group = &mut groups[g];
             group.clip = Some(clip);
-            group.clip_rect = [clip.x, clip.y, clip.w, clip.h];
-            group.clip_radii = radii;
             group.unclip = from.clip_node();
         }
         let physical = intersect(physical, screen);
@@ -424,6 +413,7 @@ pub(crate) fn composite_immediate(
     slot: &Slot,
     screen_w: u32,
     screen_h: u32,
+    clip_shapes: f32,
 ) -> ImmediateData {
     let [x, y] = slot.draw_pos;
     let [_, _, cw, ch] = slot.captured_bounds;
@@ -457,8 +447,7 @@ pub(crate) fn composite_immediate(
         },
         transform: [1.0, 0.0, 0.0, 1.0],
         translate: [0.0; 2],
-        clip_rect: group.clip_rect,
-        clip_radii: group.clip_radii,
+        clip_shapes,
     }
 }
 

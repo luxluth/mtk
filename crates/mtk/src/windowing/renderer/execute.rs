@@ -5,7 +5,7 @@ use super::commands::DrawBatch;
 use super::content_blur;
 use super::damage::DamageRect;
 use super::pipelines::{Pipelines, TextureConstants};
-use super::quad_batch::{QuadBatch, SolidPushConstants};
+use super::quad_batch::{QuadBatch, SolidPushConstants, TextPushConstants};
 use super::textures::Textures;
 use winit::dpi::PhysicalSize;
 
@@ -75,6 +75,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
     let mut current_scissor = default_rect;
     let mut active_pipeline: Option<ActivePipeline> = None;
 
+    let scene_data = &quad_batch.scene_data_buffer.bind_group;
     for (batch_idx, batch) in batches.iter().enumerate() {
         if let Some(bounds) = cull_bounds
             && let Some(&b) = bounds.get(batch_idx)
@@ -124,7 +125,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                 if active_pipeline != Some(ActivePipeline::Solid) {
                     render_pass.set_pipeline(&pipelines.solid);
                     render_pass.set_bind_group(0, solid_bind_group, &[]);
-                    render_pass.set_bind_group(1, &quad_batch.gradient_buffer.bind_group, &[]);
+                    render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass.set_vertex_buffer(0, quad_batch.buffer.slice(..));
                     let push_constants = SolidPushConstants {
                         screen_size: [screen.width as f32, screen.height as f32],
@@ -134,14 +135,26 @@ pub(super) fn execute_draw_batches_inner<'a>(
                 }
                 render_pass.draw(0..6, *start..(*start + *count));
             }
-            DrawBatch::TextGlyphs { start, count, .. } => {
+            DrawBatch::TextGlyphs {
+                start,
+                count,
+                clip_shapes,
+                ..
+            } => {
                 if active_pipeline != Some(ActivePipeline::Text) {
                     render_pass.set_pipeline(&pipelines.text);
                     render_pass.set_bind_group(0, text_bind_group, &[]);
-                    let screen_size = [screen.width as f32, screen.height as f32];
-                    render_pass.set_immediates(0, bytemuck::bytes_of(&screen_size));
+                    render_pass.set_bind_group(1, scene_data, &[]);
                     active_pipeline = Some(ActivePipeline::Text);
                 }
+                render_pass.set_immediates(
+                    0,
+                    bytemuck::bytes_of(&TextPushConstants {
+                        screen_size: [screen.width as f32, screen.height as f32],
+                        clip_shapes: *clip_shapes,
+                        _pad: 0.0,
+                    }),
+                );
                 render_pass.draw(0..6, *start..(*start + *count));
             }
             DrawBatch::CanvasTexture {
@@ -153,6 +166,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, &canvas_res.bind_group, &[]);
+                    render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass
                         .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
@@ -167,6 +181,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, &image_res.shared.bind_group, &[]);
+                    render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass
                         .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
@@ -181,6 +196,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, svg_res.bind_group(), &[]);
+                    render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass
                         .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);
@@ -195,6 +211,7 @@ pub(super) fn execute_draw_batches_inner<'a>(
                         active_pipeline = Some(ActivePipeline::Texture);
                     }
                     render_pass.set_bind_group(0, &slot.out().bind_group, &[]);
+                    render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass
                         .set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(immediate)));
                     render_pass.draw(0..6, 0..1);

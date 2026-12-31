@@ -43,7 +43,7 @@ fn render_solid_alpha(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<u8>>
 /// Like [`render_solid_alpha`], with every channel of each pixel.
 fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 4]>> {
     use wgpu::util::DeviceExt;
-    render_rgba(w, h, |device, _, pipelines, pass| {
+    render_rgba(w, h, |device, queue, pipelines, pass| {
         let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: None,
             contents: bytemuck::cast_slice(quads),
@@ -51,8 +51,7 @@ fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 
         });
         pass.set_pipeline(&pipelines.solid);
         pass.set_bind_group(0, &pipelines.dummy_solid_bind_group, &[]);
-        let gradients = GradientBuffer::new(device, &pipelines.gradient_bind_group_layout);
-        pass.set_bind_group(1, &gradients.bind_group, &[]);
+        set_test_clip(device, queue, pipelines, pass);
         pass.set_immediates(
             0,
             bytemuck::bytes_of(&SolidPushConstants {
@@ -62,6 +61,33 @@ fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 
         pass.set_vertex_buffer(0, vertices.slice(..));
         pass.draw(0..6, 0..quads.len() as u32);
     })
+}
+
+/// The clip of one round corner in the scene data that the tests here draw
+/// with: the second there.
+const ONE_CORNER: f32 = 5.0;
+
+/// Binds a scene data that holds two clips: a 300×14 capsule, then at
+/// [`ONE_CORNER`] a 20 px box at 10, 10.
+fn set_test_clip(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: &Pipelines,
+    pass: &mut wgpu::RenderPass<'_>,
+) {
+    let clip = |pos: f32, half: [f32; 2], radii| super::super::clip::ClipShape {
+        to_local: mtk_layout::Affine::translate(-pos - half[0], -pos - half[1]),
+        half,
+        radii,
+        pixel: 1.0,
+    };
+    let mut data = super::super::scene_data::SceneData::default();
+    assert_eq!(data.push_clip(&[clip(0.0, [150.0, 7.0], [7.0; 4])]), 1.0);
+    let one_corner = clip(10.0, [10.0, 10.0], [0.0, 0.0, 8.0, 0.0]);
+    assert_eq!(data.push_clip(&[one_corner]), ONE_CORNER);
+    let mut buffer = SceneDataBuffer::new(device, &pipelines.scene_data_layout);
+    buffer.upload(&mut data, queue);
+    pass.set_bind_group(1, &buffer.bind_group, &[]);
 }
 
 /// Runs `draw` in a render pass over a transparent `w`×`h` target and
@@ -197,9 +223,7 @@ fn test_solid_shader_rounded_clip_and_css_radii() {
     let unclipped = [-1.0; 4];
     // Fill near the end of a 300×14 capsule track: square ends.
     let mut fill = white_box([0.0, 0.0], [299.0, 14.0], [0.0; 4], [0.0, 0.0, 300.0, 14.0]);
-    let packed = super::super::clip::pack_clip_radii([7.0; 4]);
-    fill.effects[1] = packed[0];
-    fill.effects[2] = packed[1];
+    fill.effects[1] = 1.0;
     // A 4×14 box rounded on its left only, at x = 310. (Interior samples
     // stay a pixel in from the boxes' own anti-aliased edges.)
     let half_pill = white_box([310.0, 0.0], [4.0, 14.0], [7.0, 0.0, 0.0, 7.0], unclipped);
@@ -275,8 +299,7 @@ fn draw_texel(texel: [u8; 4], premultiplied: f32) -> Option<[u8; 4]> {
         image_rect: [0.0; 4],
         transform: [1.0, 0.0, 0.0, 1.0],
         translate: [0.0; 2],
-        clip_rect: [0.0; 4],
-        clip_radii: [0.0; 4],
+        clip_shapes: 0.0,
     };
     draw_texture(4, texel, immediate).map(|p| p[4 + 1])
 }
@@ -326,6 +349,7 @@ fn draw_texture(side: u32, texel: [u8; 4], immediate: ImmediateData) -> Option<V
                 },
             ],
         });
+        set_test_clip(device, queue, pipelines, pass);
         pass.set_pipeline(&pipelines.texture);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.set_immediates(0, bytemuck::bytes_of(&TextureConstants::from(&immediate)));
@@ -402,8 +426,7 @@ fn draw_box(change: impl FnOnce(&mut ImmediateData)) -> Option<Vec<[u8; 4]>> {
         image_rect: [0.0; 4],
         transform: [1.0, 0.0, 0.0, 1.0],
         translate: [0.0; 2],
-        clip_rect: [0.0; 4],
-        clip_radii: [0.0; 4],
+        clip_shapes: 0.0,
     };
     change(&mut immediate);
     draw_texture(40, [255; 4], immediate)
@@ -454,8 +477,7 @@ fn test_texture_constants_survive_packing() {
 
     // A clip with one round corner.
     let p = draw_box(|d| {
-        d.clip_rect = [10.0, 10.0, 20.0, 20.0];
-        d.clip_radii = [0.0, 0.0, 8.0, 0.0];
+        d.clip_shapes = ONE_CORNER;
     })
     .unwrap();
     assert_eq!(at(&p, 28, 28)[3], 0);

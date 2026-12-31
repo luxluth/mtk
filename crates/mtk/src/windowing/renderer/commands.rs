@@ -1,12 +1,12 @@
 //! Turns render commands into quads and draw batches.
 
-use super::clip::{clip_pixels, pack_clip_radii, rounded_clip_radii};
+use super::clip::{ClipShape, clip_pixels, clip_shapes, hold};
 use super::content_blur::{BlurPlan, ContentBlur, Item};
-use super::damage_pass::quad_screen_bounds;
-use super::gradients::GradientStops;
+use super::damage_pass::{immediate_screen_bounds, quad_screen_bounds};
 use super::pipelines::ImmediateData;
 use super::quad_batch::QuadInstance;
 use super::retained::prepare_items_retained;
+use super::scene_data::SceneData;
 use super::text_batch::RenderTextData;
 use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
@@ -18,6 +18,7 @@ use bytemuck::Zeroable;
 use mtk_layout::Affine;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::rc::Rc;
 use winit::dpi::PhysicalSize;
 
 pub(super) enum DrawBatch {
@@ -29,6 +30,8 @@ pub(super) enum DrawBatch {
         start: u32,
         count: u32,
         clip: Option<crate::style::Rect>,
+        /// The shapes of that clip (see [`SceneData::push_clip`]).
+        clip_shapes: f32,
     },
     CanvasTexture {
         node: crate::Node,
@@ -92,7 +95,7 @@ pub(super) fn prepare_command_slice<'a, I>(
         text_ranges,
         textures,
         context,
-        &mut GradientStops::default(),
+        &mut SceneData::default(),
         quad_instances,
         draw_batches,
     );
@@ -109,7 +112,7 @@ pub(super) fn prepare_commands<'a, I>(
     text_ranges: &HashMap<usize, RenderTextData>,
     textures: &Textures,
     context: &crate::Context,
-    gradients: &mut GradientStops,
+    scene_data: &mut SceneData,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) where
@@ -120,16 +123,16 @@ pub(super) fn prepare_commands<'a, I>(
         textures,
         screen: [screen.width as f32, screen.height as f32],
         scale: context.scale_factor.max(0.1),
-        gradients,
+        scene_data,
         quads: quad_instances,
         batches: draw_batches,
     };
-    // Rounded clips, by clipping node: one walk up the tree per node.
-    let mut rounded_clips: HashMap<crate::Node, [f32; 4]> = HashMap::new();
+    // The clips' shapes, by clipping node: one walk up the tree per node.
+    let mut shapes: HashMap<crate::Node, Rc<[ClipShape]>> = HashMap::new();
 
     for (cmd_index, cmd) in commands {
         let clipped = cmd.has_clip() && (unclip.is_none() || cmd.clip_node() != unclip);
-        let Some(clip) = painter.command_clip(&cmd, clipped, &mut rounded_clips) else {
+        let Some(clip) = painter.command_clip(&cmd, clipped, &mut shapes) else {
             continue;
         };
         let first_quad = painter.quads.len();
@@ -143,11 +146,10 @@ pub(super) fn prepare_commands<'a, I>(
             RenderCommandKind::ScrollbarV => painter.draw_scrollbar(&cmd, &clip, true),
             RenderCommandKind::ScrollbarH => painter.draw_scrollbar(&cmd, &clip, false),
         }
-        if clip.radii.iter().any(|r| *r > 0.0) {
-            let packed = pack_clip_radii(clip.radii);
-            for q in &mut painter.quads[first_quad..] {
-                q.effects[1] = packed[0];
-                q.effects[2] = packed[1];
+        if !clip.shapes.is_empty() {
+            for i in first_quad..painter.quads.len() {
+                let bounds = quad_screen_bounds(&painter.quads[i]);
+                painter.quads[i].effects[1] = painter.clip_link(&clip, bounds);
             }
         }
     }
@@ -157,8 +159,8 @@ pub(super) fn prepare_commands<'a, I>(
 struct CommandClip {
     /// The clip's box, or -1s without a clip.
     rect: [f32; 4],
-    /// Its corner radii (tl, tr, br, bl): zero when it is square.
-    radii: [f32; 4],
+    /// What it cuts within that box.
+    shapes: Rc<[ClipShape]>,
     /// The clip's box, for the batches that are clipped by a scissor.
     scissor: Option<Rect>,
 }
@@ -179,7 +181,7 @@ struct Painter<'a> {
     screen: [f32; 2],
     /// Physical pixels per logical one.
     scale: f32,
-    gradients: &'a mut GradientStops,
+    scene_data: &'a mut SceneData,
     quads: &'a mut Vec<QuadInstance>,
     batches: &'a mut Vec<DrawBatch>,
 }
@@ -214,17 +216,27 @@ impl Painter<'_> {
         self.push(quad.with_transform(&place.world));
     }
 
+    /// What leads the shaders to the shapes of `clip`, for something drawn
+    /// within `bounds` (`[x0, y0, x1, y1]`): 0 when they do not cut it.
+    fn clip_link(&mut self, clip: &CommandClip, bounds: [f32; 4]) -> f32 {
+        if hold(&clip.shapes, bounds) {
+            0.0
+        } else {
+            self.scene_data.push_clip(&clip.shapes)
+        }
+    }
+
     /// The clip of `cmd`, if `clipped`, or `None` when it hides all of it.
     fn command_clip(
         &self,
         cmd: &RenderCommand<'_>,
         clipped: bool,
-        rounded: &mut HashMap<crate::Node, [f32; 4]>,
+        shapes: &mut HashMap<crate::Node, Rc<[ClipShape]>>,
     ) -> Option<CommandClip> {
         if !clipped {
             return Some(CommandClip {
                 rect: [-1.0; 4],
-                radii: [0.0; 4],
+                shapes: Rc::default(),
                 scissor: None,
             });
         }
@@ -239,16 +251,16 @@ impl Painter<'_> {
         {
             return None;
         }
-        let radii = match cmd.clip_node() {
-            Some(node) => rounded
+        let shapes = match cmd.clip_node() {
+            Some(node) => shapes
                 .entry(node)
-                .or_insert_with(|| rounded_clip_radii(self.context, node, c))
-                .map(|r| r * self.scale),
-            None => [0.0; 4],
+                .or_insert_with(|| clip_shapes(self.context, node, c).into())
+                .clone(),
+            None => Rc::default(),
         };
         Some(CommandClip {
             rect: [x, y, w, h],
-            radii,
+            shapes,
             scissor: Some(Rect { x, y, w, h }),
         })
     }
@@ -396,11 +408,11 @@ impl Painter<'_> {
                 Background::Color(c) => quad.color = (*c).into(),
                 Background::Linear(g) => {
                     quad.gradient_params = [1.0, g.angle, 0.0, 0.0];
-                    quad.gradient_range = self.gradients.push(&g.stops);
+                    quad.gradient_range = self.scene_data.push_gradient(&g.stops);
                 }
                 Background::Radial(g) => {
                     quad.gradient_params = [2.0, g.center.0, g.center.1, g.radius];
-                    quad.gradient_range = self.gradients.push(&g.stops);
+                    quad.gradient_range = self.scene_data.push_gradient(&g.stops);
                 }
             }
         }
@@ -439,8 +451,7 @@ impl Painter<'_> {
             image_rect: [0.0; 4],
             transform: [1.0, 0.0, 0.0, 1.0],
             translate: [0.0; 2],
-            clip_rect: clip.rect,
-            clip_radii: clip.radii,
+            clip_shapes: 0.0,
         };
         let mut world = place.world;
         let kind = if self.textures.canvases.contains_key(&node) {
@@ -462,7 +473,9 @@ impl Painter<'_> {
         } else {
             return false;
         };
-        let immediate = immediate.with_transform(&world);
+        let mut immediate = immediate.with_transform(&world);
+        let bounds = immediate_screen_bounds(&immediate, clip.scissor);
+        immediate.clip_shapes = self.clip_link(clip, bounds);
         let clip = clip.scissor;
         self.batches.push(match kind {
             Kind::Canvas => DrawBatch::CanvasTexture {
@@ -504,7 +517,7 @@ impl Painter<'_> {
         for rect in &text.selections {
             line(self, *rect, text.selection_bg);
         }
-        self.push_glyphs(text, clip.scissor);
+        self.push_glyphs(text, clip);
         if let Some(rect) = text.caret {
             line(self, rect, text.caret_color);
         }
@@ -514,17 +527,25 @@ impl Painter<'_> {
     }
 
     /// Draws the glyphs of `text`, in the last batch when it can take them.
-    fn push_glyphs(&mut self, text: &RenderTextData, clip: Option<Rect>) {
+    fn push_glyphs(&mut self, text: &RenderTextData, command_clip: &CommandClip) {
         let start = text.glyphs.start as u32;
         let count = (text.glyphs.end as u32).saturating_sub(start);
         if count == 0 {
             return;
         }
-        let mut clip = clip;
+        let mut clip = command_clip.scissor;
+        let mut clip_shapes = 0.0;
         if let (Some(c), Some([gx0, gy0, gx1, gy1])) = (clip, text.glyph_bounds) {
             if gx1 <= c.x || gy1 <= c.y || gx0 >= c.x + c.w || gy0 >= c.y + c.h {
                 return;
             }
+            let shown = [
+                gx0.max(c.x),
+                gy0.max(c.y),
+                gx1.min(c.x + c.w),
+                gy1.min(c.y + c.h),
+            ];
+            clip_shapes = self.clip_link(command_clip, shown);
             // Text that the clip does not cut needs no scissor, and can share
             // its batch with other text.
             let [cx0, cy0, cx1, cy1] = clip_pixels(c);
@@ -544,14 +565,20 @@ impl Painter<'_> {
             start: last_start,
             count: last_count,
             clip: last_clip,
+            clip_shapes: last_shapes,
         }) = self.batches.last_mut()
             && *last_clip == clip
+            && *last_shapes == clip_shapes
             && *last_start + *last_count == start
         {
             *last_count += count;
         } else {
-            self.batches
-                .push(DrawBatch::TextGlyphs { start, count, clip });
+            self.batches.push(DrawBatch::TextGlyphs {
+                start,
+                count,
+                clip,
+                clip_shapes,
+            });
         }
     }
 
@@ -677,7 +704,7 @@ pub(super) fn prepare_items(
     text_ranges: &HashMap<usize, RenderTextData>,
     textures: &Textures,
     context: &crate::Context,
-    gradients: &mut GradientStops,
+    scene_data: &mut SceneData,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
 ) {
@@ -693,7 +720,7 @@ pub(super) fn prepare_items(
         text_ranges,
         textures,
         context,
-        gradients,
+        scene_data,
         quad_instances,
         draw_batches,
         None,

@@ -1,6 +1,6 @@
 //! Hashes of what is drawn, which tell whether a cached texture is still good.
 
-use super::clip::rounded_clip_radii;
+use super::clip::clip_shapes;
 use super::commands::DrawBatch;
 use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
@@ -49,7 +49,13 @@ pub(super) fn batches_signature(
                 let e = s + *count as usize;
                 h.write(bytemuck::cast_slice(&quad_instances[s..e]));
             }
-            DrawBatch::TextGlyphs { start, count, clip } => {
+            DrawBatch::TextGlyphs {
+                start,
+                count,
+                clip,
+                clip_shapes,
+            } => {
+                clip_shapes.to_bits().hash(&mut h);
                 1u8.hash(&mut h);
                 atlas_generation.hash(&mut h);
                 hash_clip(&mut h, clip);
@@ -235,6 +241,27 @@ pub(super) fn group_local_signature(
         ts.underline.hash(h);
     }
 
+    /// The shapes of a clip, from the group's origin.
+    fn hash_clip_shapes(
+        h: &mut impl Hasher,
+        context: &crate::Context,
+        node: crate::Node,
+        [x, y, w, bh]: [f32; 4],
+        [ox, oy]: [f32; 2],
+    ) {
+        let clip = crate::style::Rect { x, y, w, h: bh };
+        for shape in clip_shapes(context, node, clip) {
+            let m = shape.to_local;
+            let (x, y) = m.apply(ox, oy);
+            (q64(x), q64(y)).hash(h);
+            let [w, bh] = shape.half;
+            let [tl, tr, br, bl] = shape.radii;
+            for v in [m.a, m.b, m.c, m.d, w, bh, tl, tr, br, bl] {
+                v.to_bits().hash(h);
+            }
+        }
+    }
+
     let group = &plan.groups[g];
     let scale = context.scale_factor.max(0.1);
     let units = context.units();
@@ -277,8 +304,9 @@ pub(super) fn group_local_signature(
                     q64(cl.y - oy).hash(&mut h);
                     q64(cl.w).hash(&mut h);
                     q64(cl.h).hash(&mut h);
-                    for r in child.clip_radii {
-                        r.to_bits().hash(&mut h);
+                    if let Some(node) = child.unclip {
+                        let logical = [cl.x, cl.y, cl.w, cl.h].map(|v| v / scale);
+                        hash_clip_shapes(&mut h, context, node, logical, [ox, oy]);
                     }
                 } else {
                     0u8.hash(&mut h);
@@ -320,9 +348,7 @@ pub(super) fn group_local_signature(
                     q64(cl.w * scale).hash(&mut h);
                     q64(cl.h * scale).hash(&mut h);
                     if let Some(cn) = cmd.clip_node() {
-                        for r in rounded_clip_radii(context, cn, cl) {
-                            r.to_bits().hash(&mut h);
-                        }
+                        hash_clip_shapes(&mut h, context, cn, [cl.x, cl.y, cl.w, cl.h], [ox, oy]);
                     }
                 } else {
                     0u8.hash(&mut h);

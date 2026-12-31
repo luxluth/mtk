@@ -1,10 +1,11 @@
 //! The scene kept from one frame to the next, patched in place when little changed.
 
+use super::clip;
 use super::commands::{DrawBatch, prepare_commands};
 use super::content_blur;
 use super::content_blur::{BlurPlan, ContentBlur, Item};
-use super::gradients::GradientStops;
 use super::quad_batch::{QuadBatch, QuadInstance};
+use super::scene_data::SceneData;
 use super::text_batch::RenderTextData;
 use super::textures::Textures;
 use super::visibility::compute_effective_opacity;
@@ -35,6 +36,8 @@ pub(super) struct RetainedScene {
     node_opacity: HashMap<crate::Node, f32>,
     /// Cached `BackgroundClip::Text` flag per node.
     node_clip_text: HashMap<crate::Node, bool>,
+    /// The corner radii of the nodes that clip.
+    clip_radii: HashMap<crate::Node, crate::Radius>,
     /// Nodes with `blur > 0.0` at the time `blur_plan` was built.
     blur_roots: std::collections::HashSet<crate::Node>,
     /// Nodes inside any `ContentBlur` group.
@@ -57,7 +60,7 @@ pub(super) fn prepare_items_retained(
     text_ranges: &HashMap<usize, RenderTextData>,
     textures: &Textures,
     context: &crate::Context,
-    gradients: &mut GradientStops,
+    scene_data: &mut SceneData,
     quad_instances: &mut Vec<QuadInstance>,
     draw_batches: &mut Vec<DrawBatch>,
     mut retained: Option<&mut RetainedScene>,
@@ -67,6 +70,7 @@ pub(super) fn prepare_items_retained(
         ret.tex_slots.clear();
         ret.node_opacity.clear();
         ret.node_clip_text.clear();
+        ret.clip_radii.clear();
         ret.blur_roots.clear();
         ret.blurred_members.clear();
         ret.scrollbar_nodes.clear();
@@ -91,6 +95,9 @@ pub(super) fn prepare_items_retained(
                         .get(&node)
                         .is_some_and(|e| e.background_clip == crate::effects::BackgroundClip::Text);
                     ret.node_clip_text.insert(node, is_clip_text);
+                    if clip::clips(context, node) {
+                        ret.clip_radii.insert(node, radius_of(context, node));
+                    }
 
                     let q_start = quad_instances.len();
                     let b_start = draw_batches.len();
@@ -101,7 +108,7 @@ pub(super) fn prepare_items_retained(
                         text_ranges,
                         textures,
                         context,
-                        gradients,
+                        scene_data,
                         quad_instances,
                         draw_batches,
                     );
@@ -143,7 +150,7 @@ pub(super) fn prepare_items_retained(
                     text_ranges,
                     textures,
                     context,
-                    gradients,
+                    scene_data,
                     quad_instances,
                     draw_batches,
                 );
@@ -154,6 +161,19 @@ pub(super) fn prepare_items_retained(
                 && group.is_visible()
                 && let Some((slot_idx, slot)) = content_blur.group_slot(g)
             {
+                let clip_shapes = match (group.clip, group.unclip) {
+                    (Some(c), Some(node)) => {
+                        let scale = context.scale_factor.max(0.1);
+                        let logical = crate::style::Rect {
+                            x: c.x / scale,
+                            y: c.y / scale,
+                            w: c.w / scale,
+                            h: c.h / scale,
+                        };
+                        scene_data.push_clip(&clip::clip_shapes(context, node, logical))
+                    }
+                    _ => 0.0,
+                };
                 draw_batches.push(DrawBatch::BlurredGroup {
                     slot: slot_idx,
                     immediate: content_blur::composite_immediate(
@@ -161,6 +181,7 @@ pub(super) fn prepare_items_retained(
                         slot,
                         screen.width,
                         screen.height,
+                        clip_shapes,
                     ),
                     clip: group.clip,
                 });
@@ -229,7 +250,7 @@ pub(super) fn upload_quads_diff(
     prev: &mut Vec<QuadInstance>,
     no_cache: bool,
 ) -> usize {
-    quad_batch.upload_gradients(queue);
+    quad_batch.upload_scene_data(queue);
     if quads.len() > quad_batch.capacity {
         quad_batch.ensure_capacity(device, quads.len());
         prev.clear();
@@ -259,8 +280,23 @@ pub(super) fn upload_quads_diff(
     }
 }
 
-/// Whether a change of `node`'s effects shows on its descendants: its opacity or
-/// its `BackgroundClip::Text` changed since the retained scene. A node that draws
+fn radius_of(context: &crate::Context, node: crate::Node) -> crate::Radius {
+    let effects = context.effects.get(&node);
+    effects.map(|e| e.border.radius.clone()).unwrap_or_default()
+}
+
+/// Whether `node` clips to other corners than in the retained scene.
+fn clip_looks_changed(
+    retained: &RetainedScene,
+    context: &crate::Context,
+    node: crate::Node,
+) -> bool {
+    clip::clips(context, node) && retained.clip_radii.get(&node) != Some(&radius_of(context, node))
+}
+
+/// Whether a change of `node`'s effects shows on its descendants: its opacity,
+/// its `BackgroundClip::Text` or the corners it clips to changed since the
+/// retained scene. A node that draws
 /// nothing itself is not in that scene, so its old opacity is unknown: it counts
 /// as changed.
 pub(super) fn subtree_looks_changed(
@@ -274,7 +310,8 @@ pub(super) fn subtree_looks_changed(
     ) else {
         return true;
     };
-    (opacity - compute_effective_opacity(context, node)).abs() > 1e-6
+    clip_looks_changed(retained, context, node)
+        || (opacity - compute_effective_opacity(context, node)).abs() > 1e-6
         || clip_text
             != context
                 .effects
@@ -315,7 +352,7 @@ pub(super) fn try_retain_and_patch_scene(
         || retained.resource_topology_rev != resource_topology_rev
         || text_out.decorations_changed
         || text_out.full_rebuild
-        || quad_batch.gradients.is_full()
+        || quad_batch.scene_data.is_full()
     {
         return None;
     }
@@ -330,7 +367,12 @@ pub(super) fn try_retain_and_patch_scene(
                 vibrancy > 0.0
             })
         });
-        if has_blur || has_vibrancy || retained.blur_roots.contains(&n) {
+        // The clip of a text is in its batch, which is not patched.
+        if has_blur
+            || has_vibrancy
+            || retained.blur_roots.contains(&n)
+            || clip_looks_changed(retained, context, n)
+        {
             return None;
         }
     }
@@ -377,7 +419,7 @@ pub(super) fn try_retain_and_patch_scene(
                 text_ranges,
                 textures,
                 context,
-                &mut quad_batch.gradients,
+                &mut quad_batch.scene_data,
                 &mut patch_quads,
                 &mut patch_batches,
             );
@@ -409,7 +451,7 @@ pub(super) fn try_retain_and_patch_scene(
                 text_ranges,
                 textures,
                 context,
-                &mut quad_batch.gradients,
+                &mut quad_batch.scene_data,
                 &mut patch_quads,
                 &mut patch_batches,
             );
@@ -423,7 +465,7 @@ pub(super) fn try_retain_and_patch_scene(
         }
     }
 
-    quad_batch.upload_gradients(queue);
+    quad_batch.upload_scene_data(queue);
     if !dirty_quad_ranges.is_empty() {
         let can_diff = last_uploaded_quads.len() == quad_instances.len();
         let mut upload_spans: Vec<(usize, usize)> = Vec::with_capacity(dirty_quad_ranges.len());

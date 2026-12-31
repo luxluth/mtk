@@ -62,7 +62,10 @@ pub(super) fn quad_screen_bounds(q: &QuadInstance) -> [f32; 4] {
 }
 
 #[inline]
-fn immediate_screen_bounds(imm: &ImmediateData, clip: Option<crate::style::Rect>) -> [f32; 4] {
+pub(super) fn immediate_screen_bounds(
+    imm: &ImmediateData,
+    clip: Option<crate::style::Rect>,
+) -> [f32; 4] {
     let lin = mtk_layout::Affine {
         a: imm.transform[0],
         b: imm.transform[1],
@@ -146,7 +149,9 @@ pub(super) fn compute_batch_bounds(
                 }
                 r
             }
-            DrawBatch::TextGlyphs { start, count, clip } => {
+            DrawBatch::TextGlyphs {
+                start, count, clip, ..
+            } => {
                 let s = *start as usize;
                 let e = (s + *count as usize).min(text_instances.len());
                 let mut r = [

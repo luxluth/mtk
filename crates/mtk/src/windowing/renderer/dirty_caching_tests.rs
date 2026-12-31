@@ -169,7 +169,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
         &atlas.view,
         &atlas.sampler,
     );
-    let mut quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
+    let mut quad_batch = QuadBatch::new(&device, &pipelines.scene_data_layout);
     let mut content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
 
     let mut ctx = Context::new();
@@ -264,7 +264,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
                     &texts,
                     &textures,
                     ctx,
-                    &mut quad_batch.gradients,
+                    &mut quad_batch.scene_data,
                     &mut quads,
                     &mut batches,
                 );
@@ -282,7 +282,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
             &texts,
             &textures,
             ctx,
-            &mut quad_batch.gradients,
+            &mut quad_batch.scene_data,
             &mut quads,
             &mut batches,
         );
@@ -552,7 +552,7 @@ impl OffscreenReferencePipe {
         text_batch.zooms.settle_delay = std::time::Duration::ZERO;
         let mut svg_rasters = super::svg_textures::SvgRasters::new(no_cache);
         svg_rasters.zooms.settle_delay = std::time::Duration::ZERO;
-        let quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
+        let quad_batch = QuadBatch::new(&device, &pipelines.scene_data_layout);
         let content_blur = ContentBlur::new(&device, &pipelines.texture_bind_group_layout, format);
         let scene = SceneTarget::new(
             &device,
@@ -788,7 +788,7 @@ impl OffscreenReferencePipe {
             });
 
             quads.clear();
-            if self.quad_batch.gradients.begin_build() {
+            if self.quad_batch.scene_data.begin_build() {
                 self.scene_signature = None;
             }
             let mut group_batches = Vec::new();
@@ -824,7 +824,7 @@ impl OffscreenReferencePipe {
                             &self.text_batch.retained_ranges,
                             &self.textures,
                             ctx,
-                            &mut self.quad_batch.gradients,
+                            &mut self.quad_batch.scene_data,
                             &mut quads,
                             &mut b,
                         );
@@ -852,7 +852,7 @@ impl OffscreenReferencePipe {
                         &self.text_batch.retained_ranges,
                         &self.textures,
                         ctx,
-                        &mut self.quad_batch.gradients,
+                        &mut self.quad_batch.scene_data,
                         &mut quads,
                         b,
                     );
@@ -972,7 +972,7 @@ impl OffscreenReferencePipe {
                     &self.text_batch.retained_ranges,
                     &self.textures,
                     ctx,
-                    &mut self.quad_batch.gradients,
+                    &mut self.quad_batch.scene_data,
                     &mut quads,
                     &mut batches,
                     (!self.no_cache).then_some(&mut self.retained),
@@ -2895,11 +2895,11 @@ fn test_animated_gradients_match_uncached_when_old_stops_go() {
         let mut thrown_away = false;
         for frame in 1..40 {
             moving.update_effects(&mut ctx, |e| e.background = stripes(frame).into());
-            let before = cached.quad_batch.gradients.len();
+            let before = cached.quad_batch.scene_data.len();
             // Both draw the same change: rendering clears what is dirty.
             let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
             let a = cached.render(&mut ctx).0;
-            thrown_away |= cached.quad_batch.gradients.len() < before;
+            thrown_away |= cached.quad_batch.scene_data.len() < before;
             ctx.dirty_effects = effects;
             ctx.dirty_text = texts;
             let b = uncached.render(&mut ctx).0;
@@ -3367,4 +3367,198 @@ fn test_a_late_svg_does_not_replace_a_newer_one() {
     pipe.late_svgs = late;
     assert_eq!(largest_difference(&pipe.render(&mut ctx).0, &before), 0);
     assert_eq!(pipe.textures.svgs[&node].raster.size, [20, 20]);
+}
+
+/// Whether the point (`x`, `y`) of the screen is in the rounded box `node`
+/// clips to, by more than `by` pixels (or out of it, when negative).
+fn in_clip(ctx: &Context, node: Node, x: f32, y: f32, radius: f32, by: f32) -> bool {
+    let c = node.get_computed(ctx).unwrap();
+    let world = ctx.layout.world_transform(node.0);
+    let (x, y) = world.inverse().unwrap().apply(x, y);
+    let (hw, hh) = (c.w * 0.5, c.h * 0.5);
+    let dx = (x - c.x - hw).abs() - hw + radius;
+    let dy = (y - c.y - hh).abs() - hh + radius;
+    let d = dx.max(dy).min(0.0) + dx.max(0.0).hypot(dy.max(0.0)) - radius;
+    d < -by
+}
+
+/// Whatever a turned clip holds stops at its edges and its round corners:
+/// boxes, text, SVGs and groups, through several clips.
+#[test]
+fn test_turned_clips_cut_what_they_hold() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (160u32, 160u32);
+    let spin = |c: &mut Context, n: Node, degrees: f32, skew: f32, scale: f32| {
+        n.update_effects(c, |e| {
+            e.transform.rotate = degrees;
+            e.transform.skew = [skew, 0.0];
+            e.transform.scale = [scale, scale];
+        })
+    };
+    for (degrees, skew, scale) in [
+        (0.0, 0.0, 1.0),
+        (30.0, 0.0, 1.0),
+        (45.0, 0.0, 1.3),
+        (-20.0, 25.0, 1.0),
+    ] {
+        for held in ["box", "text", "svg", "faded", "blurred"] {
+            let mut ctx = Context::new();
+            let root = white_page(&mut ctx, w, h);
+            let clip = |radius: f32| {
+                Style::new()
+                    .overflow(crate::style::Overflow::Hidden)
+                    .corner_radius(radius)
+            };
+            let outer = put_box(&mut ctx, root, [40.0, 40.0, 80.0, 80.0], clip(20.0));
+            spin(&mut ctx, outer, degrees, skew, scale);
+            let inner = put_box(&mut ctx, outer, [20.0, -10.0, 80.0, 80.0], clip(12.0));
+            spin(&mut ctx, inner, 15.0, 0.0, 1.0);
+            // Far past both on every side.
+            let all = [-60.0, -60.0, 220.0, 220.0];
+            let dark = Style::new().bg_color(Color::from_rgb8(20, 20, 90));
+            match held {
+                "text" => {
+                    label(&mut ctx, inner, [-60.0, -160.0], 300.0, "\u{2588}\u{2588}");
+                }
+                "svg" => {
+                    let svg = crate::image::SvgData::from_str(
+                        r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#14145a"/></svg>"##,
+                    )
+                    .unwrap();
+                    icon(&mut ctx, inner, all, &svg, crate::image::ObjectFit::Fill);
+                }
+                "faded" => {
+                    let group = put_box(&mut ctx, inner, all, dark.opacity(0.9));
+                    put_box(
+                        &mut ctx,
+                        group,
+                        [10.0, 10.0, 200.0, 200.0],
+                        Style::new().bg_color(Color::from_rgb8(90, 20, 20)),
+                    );
+                }
+                "blurred" => {
+                    put_box(&mut ctx, inner, all, dark.blur(2.0));
+                }
+                _ => {
+                    put_box(&mut ctx, inner, all, dark);
+                }
+            }
+            let mut pipe = OffscreenReferencePipe::new(device.clone(), queue.clone(), w, h, false);
+            let px = pipe.render(&mut ctx).0;
+            let (mut shown, mut soft) = (0, 0);
+            // The page itself is soft at the window's edge.
+            for y in 3..h - 3 {
+                for x in 3..w - 3 {
+                    let at = (x as f32 + 0.5, y as f32 + 0.5);
+                    let within = |by: f32| {
+                        in_clip(&ctx, outer, at.0, at.1, 20.0, by)
+                            && in_clip(&ctx, inner, at.0, at.1, 12.0, by)
+                    };
+                    let p = px[(y * w + x) as usize];
+                    let case = format!("{held}, {degrees}°, at {x}, {y}: {p:?}");
+                    soft += (60..230).contains(&p[1]) as u32;
+                    if within(1.5) {
+                        shown += 1;
+                        assert!(p[1] < 60, "cut: {case}");
+                    } else if !within(-1.5) {
+                        assert_eq!(p, [255; 4], "past the clip: {case}");
+                    }
+                }
+            }
+            assert!(shown > 1500, "{held}, {degrees}°: {shown}");
+            assert!(soft > 60, "jagged edges: {held}, {degrees}°: {soft}");
+        }
+    }
+}
+
+/// What is drawn through clips follows them from frame to frame.
+#[test]
+fn test_clips_match_uncached_across_mutations() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (200u32, 200u32);
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    // Draws nothing itself.
+    let clip = put_box(
+        &mut ctx,
+        root,
+        [30.0, 30.0, 100.0, 60.0],
+        Style::new()
+            .overflow(crate::style::Overflow::Hidden)
+            .corner_radius(10.0),
+    );
+    let fill = put_box(
+        &mut ctx,
+        clip,
+        [-5.0, -5.0, 120.0, 80.0],
+        Style::new().bg_color(Color::from_rgb8(200, 60, 40)),
+    );
+    label(&mut ctx, clip, [0.0, 40.0], 20.0, "Clipped text");
+    let group = put_box(
+        &mut ctx,
+        clip,
+        [60.0, -10.0, 60.0, 40.0],
+        Style::new()
+            .bg_color(Color::from_rgb8(20, 90, 220))
+            .opacity(0.5),
+    );
+    put_box(
+        &mut ctx,
+        group,
+        [10.0, 5.0, 60.0, 20.0],
+        Style::new().bg_color(Color::from_rgb8(20, 200, 90)),
+    );
+    let radius = |r: f32| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| clip.update_effects(c, |e| e.border.radius = crate::Radius::all(r)))
+    };
+    let turned = |d: f32| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| clip.update_effects(c, |e| e.transform.rotate = d))
+    };
+    type Step = (&'static str, Box<dyn Fn(&mut Context)>);
+    let steps: Vec<Step> = vec![
+        ("at rest", Box::new(|_| {})),
+        ("rounder", radius(25.0)),
+        ("square", radius(0.0)),
+        ("round again", radius(14.0)),
+        ("turned", turned(20.0)),
+        ("turned more", turned(65.0)),
+        ("rounder, turned", radius(28.0)),
+        (
+            "another colour",
+            Box::new(move |c| fill.update_effects(c, |e| e.background = Color::green.into())),
+        ),
+        ("quarter turn", turned(90.0)),
+        (
+            "moved",
+            Box::new(move |c| {
+                clip.update_effects(c, |e| {
+                    e.transform.translate = [crate::Length::Px(7.0), crate::Length::Px(9.0)]
+                })
+            }),
+        ),
+        ("square, turned", radius(0.0)),
+        ("upright", turned(0.0)),
+        (
+            "no fade",
+            Box::new(move |c| group.update_effects(c, |e| e.opacity = 1.0)),
+        ),
+        ("scale factor", Box::new(|c| c.scale_factor = 1.25)),
+        ("round at it", radius(9.0)),
+    ];
+    for (name, change) in &steps {
+        change(&mut ctx);
+        let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+        let a = cached.render(&mut ctx).0;
+        ctx.dirty_effects = effects;
+        ctx.dirty_text = texts;
+        let b = uncached.render(&mut ctx).0;
+        let worst = largest_difference(&a, &b);
+        assert!(worst <= 1, "{name}: {worst}");
+    }
 }

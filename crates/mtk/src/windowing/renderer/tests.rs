@@ -24,10 +24,16 @@ fn collect_quads(ctx: &mut Context, w: u32, h: u32) -> Vec<QuadInstance> {
     quads
 }
 
-/// Unpacks `effects.yz` the way solid.wgsl's `clipRadii` does.
-fn unpack_clip_radii(q: &QuadInstance) -> [f32; 4] {
-    let (a, b) = (q.effects[1] as u32, q.effects[2] as u32);
-    [a & 4095, a >> 12, b & 4095, b >> 12].map(|v| v as f32 / 4.0)
+/// The corner radii of the shapes that the white fill is clipped to, the
+/// innermost first.
+fn fill_clip_radii(ctx: &Context) -> Vec<[f32; 4]> {
+    let white = crate::colors::Background::Color(crate::Color::from_rgba8(255, 255, 255, 255));
+    let is_fill = |n: crate::Node| ctx.effects.get(&n).is_some_and(|e| e.background == white);
+    let fill = ctx.render_list().find(|c| is_fill(c.node())).expect("fill");
+    super::clip::clip_shapes(ctx, fill.clip_node().unwrap(), fill.clip())
+        .iter()
+        .map(|shape| shape.radii)
+        .collect()
 }
 
 /// A capsule track (`overflow: hidden`, 7 px radius) holding a square
@@ -69,13 +75,14 @@ fn test_overflow_hidden_clips_to_rounded_corners() {
 
     let fill = fill_quad(&quads);
     assert_eq!(fill.clip_rect, [0.0, 0.0, 300.0, 14.0]);
-    assert_eq!(unpack_clip_radii(&fill), [7.0; 4]);
+    assert!(fill.effects[1] > 0.0);
+    assert_eq!(fill_clip_radii(&ctx), [[7.0; 4]]);
     // The track itself is not clipped by its own corners.
     let track_quad = quads
         .iter()
         .find(|q| q.color != [1.0, 1.0, 1.0, 1.0])
         .expect("track quad");
-    assert_eq!(unpack_clip_radii(track_quad), [0.0; 4]);
+    assert_eq!(track_quad.effects[1], 0.0);
 }
 
 /// The clip follows the padding box: radii shrink by the border width.
@@ -89,7 +96,7 @@ fn test_rounded_clip_insets_radii_by_border() {
     ctx.root_attach(track);
     let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
     assert_eq!(fill.clip_rect, [2.0, 2.0, 296.0, 10.0]);
-    assert_eq!(unpack_clip_radii(&fill), [5.0; 4]);
+    assert_eq!(fill_clip_radii(&ctx), [[5.0; 4]]);
 }
 
 /// `overflow_clip_margin` grows the clip past the padding box on every
@@ -106,7 +113,7 @@ fn test_overflow_clip_margin_grows_clip_and_radii() {
     ctx.root_attach(outer);
     let fill = fill_quad(&collect_quads(&mut ctx, 400, 100));
     assert_eq!(fill.clip_rect, [16.0, 16.0, 308.0, 22.0]);
-    assert_eq!(unpack_clip_radii(&fill), [11.0; 4]);
+    assert_eq!(fill_clip_radii(&ctx), [[11.0; 4]]);
 }
 
 /// A scroll container ignores `overflow_clip_margin`: its content must
@@ -127,8 +134,7 @@ fn test_overflow_clip_margin_ignored_by_scroll() {
     assert_eq!(fill.clip_rect, [20.0, 20.0, 300.0, 14.0]);
 }
 
-/// Corners an outer square clip cuts off stay square; the others keep
-/// the rounded clip's radii. Scale factor 2: radii are physical.
+/// An outer square clip cuts a rounded one through its box. Scale factor 2: radii are physical.
 #[test]
 fn test_rounded_clip_cut_by_outer_clip() {
     use crate::style::Overflow;
@@ -145,7 +151,9 @@ fn test_rounded_clip_cut_by_outer_clip() {
     ctx.root_attach(outer);
     let fill = fill_quad(&collect_quads(&mut ctx, 800, 200));
     assert_eq!(fill.clip_rect, [0.0, 0.0, 600.0, 20.0]);
-    assert_eq!(unpack_clip_radii(&fill), [14.0, 14.0, 0.0, 0.0]);
+    assert!(fill.effects[1] > 0.0);
+    // The shape itself is whole: the box cuts its lower corners off.
+    assert_eq!(fill_clip_radii(&ctx), [[14.0; 4]]);
 }
 
 #[test]
@@ -204,7 +212,10 @@ fn test_nested_square_clip_inherits_outer_rounded_clip_across_scales() {
             &mut batches,
         );
 
-        let radii = unpack_clip_radii(&fill_quad(&quads));
+        assert!(fill_quad(&quads).effects[1] > 0.0);
+        let [radii] = fill_clip_radii(&ctx)[..] else {
+            panic!("one round clip");
+        };
         if (scale - 1.0).abs() < f32::EPSILON {
             assert_eq!(radii, [11.0; 4]);
         }
@@ -218,7 +229,7 @@ fn test_nested_square_clip_inherits_outer_rounded_clip_across_scales() {
 }
 
 #[test]
-fn test_nested_rounded_clips_keep_tightest_corner_radius() {
+fn test_nested_rounded_clips_all_cut() {
     use crate::style::Overflow;
     let mut ctx = Context::new();
 
@@ -250,7 +261,8 @@ fn test_nested_rounded_clips_keep_tightest_corner_radius() {
     ctx.root_attach(outer);
 
     let quads = collect_quads(&mut ctx, 400, 200);
-    assert_eq!(unpack_clip_radii(&fill_quad(&quads)), [16.0; 4]);
+    assert!(fill_quad(&quads).effects[1] > 0.0);
+    assert_eq!(fill_clip_radii(&ctx), [[6.0; 4], [16.0; 4]]);
 }
 
 #[test]

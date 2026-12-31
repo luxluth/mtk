@@ -1,11 +1,14 @@
-//! Clips: the pixels they let through, scissor rectangles, and rounded corners.
+//! Clips: the pixels they let through, scissor rectangles, and the shapes of
+//! those with round corners or that are turned.
 
+use crate::style::{Overflow, Rect};
+use mtk_layout::Affine;
 use winit::dpi::PhysicalSize;
 
 /// The pixels a clip lets through, as `[x0, y0, x1, y1]`: those whose centre is
 /// in it, as the box shader decides. Text and textures, clipped by a scissor,
 /// then end on the same pixel as the boxes under and over them.
-pub(super) fn clip_pixels(clip: crate::style::Rect) -> [f32; 4] {
+pub(super) fn clip_pixels(clip: Rect) -> [f32; 4] {
     [
         (clip.x - 0.5).ceil(),
         (clip.y - 0.5).ceil(),
@@ -15,7 +18,7 @@ pub(super) fn clip_pixels(clip: crate::style::Rect) -> [f32; 4] {
 }
 
 pub(super) fn compute_scissor_rect(
-    clip: crate::style::Rect,
+    clip: Rect,
     screen: PhysicalSize<u32>,
 ) -> Option<(u32, u32, u32, u32)> {
     let max_w = screen.width as f32;
@@ -37,7 +40,6 @@ pub(super) fn compute_scissor_rect(
     }
 }
 
-#[inline]
 /// Where `node` draws the layout-space point `pt` (logical pixels), from the
 /// render list's world transform.
 #[cfg(test)]
@@ -46,7 +48,7 @@ pub(crate) fn transform_node_point(
     node: crate::Node,
     pt: (f32, f32),
 ) -> (f32, f32) {
-    context.build_render_list(crate::style::Rect {
+    context.build_render_list(Rect {
         x: 0.0,
         y: 0.0,
         w: 10_000.0,
@@ -55,111 +57,161 @@ pub(crate) fn transform_node_point(
     context.layout.world_transform(node.0).apply(pt.0, pt.1)
 }
 
-/// The corner radii (tl, tr, br, bl, logical pixels) of the rounded clip a
-/// command is drawn through: `clip` (logical, screen space) rounded at each
-/// corner it shares with the padding box of a rounded `overflow: hidden`
-/// ancestor of `clip_node`. Every clipping ancestor up to an unclipped one
-/// counts, and a corner keeps the largest radius among them, since the clips
-/// intersect. Corners match within half a device pixel, as pixel snapping
-/// moves box edges but not borders; the radius shrinks by the offset. A
-/// corner an outer clip cuts off stays square, as does one under a rotated
-/// or skewed clip.
-pub(super) fn rounded_clip_radii(
+/// A clip that is more than a box along the pixels: one with round corners, or
+/// turned. In physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ClipShape {
+    /// From the screen to the box's own space, around its centre.
+    pub to_local: Affine,
+    pub half: [f32; 2],
+    /// tl, tr, br, bl.
+    pub radii: [f32; 4],
+    /// A pixel's length in the box's own space, or 0 when it depends on the
+    /// direction.
+    pub pixel: f32,
+}
+
+impl ClipShape {
+    /// Whether the shape lets all of `[x0, y0, x1, y1]` through whole. It is
+    /// convex: it does when it holds the four corners.
+    fn holds(&self, [x0, y0, x1, y1]: [f32; 4]) -> bool {
+        let m = &self.to_local;
+        // The most half a pixel can be, for edges to stay whole.
+        let soft = 0.5 * (m.a * m.a + m.b * m.b + m.c * m.c + m.d * m.d).sqrt();
+        let [tl, tr, br, bl] = self.radii;
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            .into_iter()
+            .all(|(x, y)| {
+                let (x, y) = m.apply(x, y);
+                let r = match (x > 0.0, y > 0.0) {
+                    (false, false) => tl,
+                    (true, false) => tr,
+                    (true, true) => br,
+                    (false, true) => bl,
+                };
+                let (dx, dy) = (x.abs() - self.half[0] + r, y.abs() - self.half[1] + r);
+                let distance = dx.max(dy).min(0.0) + dx.max(0.0).hypot(dy.max(0.0)) - r;
+                distance <= -soft
+            })
+    }
+}
+
+/// Whether `shapes` all let `bounds` (`[x0, y0, x1, y1]`) through whole.
+pub(super) fn hold(shapes: &[ClipShape], bounds: [f32; 4]) -> bool {
+    shapes.iter().all(|shape| shape.holds(bounds))
+}
+
+/// Whether `node` clips what it holds.
+pub(super) fn clips(context: &crate::Context, node: crate::Node) -> bool {
+    context
+        .layout
+        .get_constraints(node.0)
+        .is_some_and(|c| matches!(c.overflow, Overflow::Hidden | Overflow::Scroll))
+}
+
+/// What cuts the things drawn in `clip_node` besides `clip`, the box on the
+/// screen (logical pixels) that it and the clips around it leave: each of these
+/// clips up to an unclipped node that is turned, or that has a round corner
+/// within `clip`. The innermost is first.
+pub(super) fn clip_shapes(
     context: &crate::Context,
     clip_node: crate::Node,
-    clip: crate::style::Rect,
-) -> [f32; 4] {
-    let eps = 0.5 / context.scale_factor.max(0.1) + 0.01;
-    let corners = [
-        (clip.x, clip.y),
-        (clip.x + clip.w, clip.y),
-        (clip.x + clip.w, clip.y + clip.h),
-        (clip.x, clip.y + clip.h),
-    ];
-    let mut radii = [0.0f32; 4];
+    clip: Rect,
+) -> Vec<ClipShape> {
+    let mut shapes = Vec::new();
     let mut current = Some(clip_node);
     while let Some(node) = current {
         // Borrowed, not cloned: this runs for every clipped command.
         let cons = context.layout.get_constraints(node.0);
-        if cons.is_some_and(|c| {
-            matches!(
-                c.overflow,
-                crate::style::Overflow::Hidden | crate::style::Overflow::Scroll
-            )
-        }) && let Some(comp) = node.get_computed(context)
-            && let Some(eff) = context.effects.get(&node)
+        if clips(context, node)
+            && let Some(comp) = node.get_computed(context)
         {
-            let r = eff.border.radius.resolve(comp.w, comp.h, &context.units());
-            if r.tl > 0.0 || r.tr > 0.0 || r.br > 0.0 || r.bl > 0.0 {
-                let world = context.layout.world_transform(node.0);
-                // Only axis-aligned clips under a uniform scale keep round corners.
-                let scale = world.a;
-                let uniform = world.b == 0.0 && world.c == 0.0 && (world.a - world.d).abs() < 1e-4;
-                if uniform && scale > 0.0 {
-                    let outer = css_corner_radii([r.tl, r.tr, r.br, r.bl], comp.w, comp.h);
-                    let bd = comp.border;
-                    // `overflow-clip-margin` grows the clip, and a round corner
-                    // with it, the way a shadow's spread does.
-                    let m = cons
-                        .filter(|c| c.overflow == crate::style::Overflow::Hidden)
-                        .map_or(0.0, |c| c.overflow_clip_margin.max(0.0));
-                    let grow = |v: f32| if v > 0.0 { v + m } else { 0.0 };
-                    let inner_radii = [
-                        grow((outer[0] - bd.top.max(bd.left)).max(0.0)),
-                        grow((outer[1] - bd.top.max(bd.right)).max(0.0)),
-                        grow((outer[2] - bd.bottom.max(bd.right)).max(0.0)),
-                        grow((outer[3] - bd.bottom.max(bd.left)).max(0.0)),
-                    ];
-                    let inner = world.bounds(crate::style::Rect {
-                        x: comp.x + bd.left - m,
-                        y: comp.y + bd.top - m,
-                        w: comp.w - bd.left - bd.right + 2.0 * m,
-                        h: comp.h - bd.top - bd.bottom + 2.0 * m,
-                    });
-                    let inner_corners = [
-                        (inner.x, inner.y),
-                        (inner.x + inner.w, inner.y),
-                        (inner.x + inner.w, inner.y + inner.h),
-                        (inner.x, inner.y + inner.h),
-                    ];
-                    for k in 0..4 {
-                        if inner_radii[k] <= 0.0
-                            || (inner_corners[k].0 - corners[k].0).abs() > eps
-                            || (inner_corners[k].1 - corners[k].1).abs() > eps
-                        {
-                            continue;
-                        }
-                        let (dx, dy) = match k {
-                            0 => (
-                                corners[0].0 - inner_corners[0].0,
-                                corners[0].1 - inner_corners[0].1,
-                            ),
-                            1 => (
-                                inner_corners[1].0 - corners[1].0,
-                                corners[1].1 - inner_corners[1].1,
-                            ),
-                            2 => (
-                                inner_corners[2].0 - corners[2].0,
-                                inner_corners[2].1 - corners[2].1,
-                            ),
-                            _ => (
-                                corners[3].0 - inner_corners[3].0,
-                                inner_corners[3].1 - corners[3].1,
-                            ),
-                        };
-                        let inset = dx.max(0.0).max(dy.max(0.0));
-                        let rad = (inner_radii[k] * scale - inset).max(0.0);
-                        radii[k] = radii[k].max(rad);
-                    }
-                }
-            }
+            shapes.extend(clip_shape(context, node, &comp, clip));
         }
         if cons.is_some_and(|c| c.unclipped) {
             break;
         }
         current = node.parent(context);
     }
-    radii
+    shapes
+}
+
+/// The shape `node` clips to, if `clip` alone does not tell it.
+fn clip_shape(
+    context: &crate::Context,
+    node: crate::Node,
+    comp: &crate::style::Computed,
+    clip: Rect,
+) -> Option<ClipShape> {
+    let radii = context.effects.get(&node).map_or([0.0; 4], |e| {
+        let r = e.border.radius.resolve(comp.w, comp.h, &context.units());
+        [r.tl, r.tr, r.br, r.bl]
+    });
+    let world = context.layout.world_transform(node.0);
+    let turned = world.b != 0.0 || world.c != 0.0;
+    if !turned && radii.iter().all(|r| *r <= 0.0) {
+        return None;
+    }
+
+    let outer = css_corner_radii(radii, comp.w, comp.h);
+    let bd = comp.border;
+    // `overflow-clip-margin` grows the clip, and a round corner with it, the
+    // way a shadow's spread does.
+    let m = context
+        .layout
+        .get_constraints(node.0)
+        .filter(|c| c.overflow == Overflow::Hidden)
+        .map_or(0.0, |c| c.overflow_clip_margin.max(0.0));
+    let inner = |r: f32, side: f32, other: f32| {
+        let r = r - side.max(other);
+        if r > 0.0 { r + m } else { 0.0 }
+    };
+    let radii = [
+        inner(outer[0], bd.top, bd.left),
+        inner(outer[1], bd.top, bd.right),
+        inner(outer[2], bd.bottom, bd.right),
+        inner(outer[3], bd.bottom, bd.left),
+    ];
+    let (x, y) = (comp.x + bd.left - m, comp.y + bd.top - m);
+    let w = comp.w - bd.left - bd.right + 2.0 * m;
+    let h = comp.h - bd.top - bd.bottom + 2.0 * m;
+
+    // Upright, it cuts nothing more than `clip` but at its corners.
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+    let cuts = |k: usize| {
+        let (r, (right, bottom)) = (radii[k], corners[k]);
+        let corner = world.bounds(Rect {
+            x: x + right * (w - r),
+            y: y + bottom * (h - r),
+            w: r,
+            h: r,
+        });
+        let shared = super::content_blur::intersect(corner, clip);
+        shared.w > 0.01 && shared.h > 0.01
+    };
+    if !turned && !(0..4).any(cuts) {
+        return None;
+    }
+
+    let scale = context.scale_factor.max(0.1);
+    // Collapsed by its transform, it shows nothing to cut.
+    let inverse = world.scaled_space(scale).inverse()?;
+    let to_local = Affine {
+        e: inverse.e - (x + w * 0.5) * scale,
+        f: inverse.f - (y + h * 0.5) * scale,
+        ..inverse
+    };
+    let (a, b, c, d) = (inverse.a, inverse.b, inverse.c, inverse.d);
+    // The same in every direction: turned, scaled or mirrored, not skewed.
+    let (across, down) = (a.hypot(b), c.hypot(d));
+    let even =
+        (across - down).abs() < 1e-4 * across && (a * c + b * d).abs() < 1e-4 * across * down;
+    Some(ClipShape {
+        to_local,
+        half: [w * 0.5 * scale, h * 0.5 * scale],
+        radii: radii.map(|r| r * scale),
+        pixel: if even { across } else { 0.0 },
+    })
 }
 
 /// Scales corner radii (tl, tr, br, bl) the CSS way: when two adjacent radii
@@ -173,17 +225,6 @@ pub(super) fn css_corner_radii(r: [f32; 4], w: f32, h: f32) -> [f32; 4] {
         .min(ratio(h, r[1], r[2]))
         .max(0.0);
     r.map(|v| v.max(0.0) * f)
-}
-
-/// Packs clip radii (tl, tr, br, bl, physical pixels) two per float, in
-/// quarter pixels up to 1023.75: integers below 2^24, so floats carry them
-/// exactly. The solid shader unpacks them from `effects.yz`.
-pub(super) fn pack_clip_radii(r: [f32; 4]) -> [f32; 2] {
-    let q = |v: f32| (v * 4.0).round().clamp(0.0, 4095.0) as u32;
-    [
-        (q(r[0]) + q(r[1]) * 4096) as f32,
-        (q(r[2]) + q(r[3]) * 4096) as f32,
-    ]
 }
 
 #[inline]

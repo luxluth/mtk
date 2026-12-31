@@ -1,4 +1,4 @@
-use super::gradients::{GradientBuffer, GradientStops};
+use super::scene_data::{SceneData, SceneDataBuffer};
 use bytemuck::{Pod, Zeroable};
 
 /// GPU vertex attribute layout and per-instance data for solid quads.
@@ -14,14 +14,14 @@ pub struct QuadInstance {
     pub shadow_color: [f32; 4],
     pub shadow_offset: [f32; 4], // offset_x, offset_y, blur_radius, spread_radius
     pub shadow_params: [f32; 4], // inset (1.0 or 0.0), translate_x, translate_y, alpha
-    pub effects: [f32; 4], // vibrancy, clip radii tl/tr and br/bl (packed, see pack_clip_radii), background clip
+    pub effects: [f32; 4], // vibrancy, clip shapes (see SceneData::push_clip), unused, background clip
     pub clip_rect: [f32; 4], // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
     pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial), angle/center_x, center_y, radius
     pub padding_widths: [f32; 4],  // top, right, bottom, left
     /// Linear part (a, b, c, d) of the transform from the box's physical
     /// layout coordinates to the screen; its translation is in `shadow_params`.
     pub transform: [f32; 4],
-    /// Where the gradient's stops start in the [`GradientStops`], and how many.
+    /// Where the gradient's stops start in the [`SceneData`], and how many.
     pub gradient_range: [u32; 2],
 }
 
@@ -171,17 +171,27 @@ pub struct SolidPushConstants {
     pub screen_size: [f32; 2],
 }
 
+/// Push constants for `text.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TextPushConstants {
+    pub screen_size: [f32; 2],
+    /// See `SceneData::push_clip`.
+    pub clip_shapes: f32,
+    pub _pad: f32,
+}
+
 /// Manages dynamic GPU vertex buffer allocation for batched quads.
 pub struct QuadBatch {
     pub buffer: wgpu::Buffer,
     pub capacity: usize,
-    /// The stops of the gradients that the quads are filled with.
-    pub gradients: GradientStops,
-    pub gradient_buffer: GradientBuffer,
+    /// The gradients and clip shapes that what is drawn refers to.
+    pub scene_data: SceneData,
+    pub scene_data_buffer: SceneDataBuffer,
 }
 
 impl QuadBatch {
-    pub fn new(device: &wgpu::Device, gradient_layout: &wgpu::BindGroupLayout) -> Self {
+    pub fn new(device: &wgpu::Device, scene_data_layout: &wgpu::BindGroupLayout) -> Self {
         let capacity = 1024;
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Quad Instance Vertex Buffer"),
@@ -193,8 +203,8 @@ impl QuadBatch {
         Self {
             buffer,
             capacity,
-            gradients: GradientStops::default(),
-            gradient_buffer: GradientBuffer::new(device, gradient_layout),
+            scene_data: SceneData::default(),
+            scene_data_buffer: SceneDataBuffer::new(device, scene_data_layout),
         }
     }
 
@@ -210,9 +220,9 @@ impl QuadBatch {
         }
     }
 
-    /// Sends the stops added since the last call, before any quad is drawn.
-    pub fn upload_gradients(&mut self, queue: &wgpu::Queue) {
-        self.gradient_buffer.upload(&mut self.gradients, queue);
+    /// Sends the scene data added since the last call, before anything is drawn.
+    pub fn upload_scene_data(&mut self, queue: &wgpu::Queue) {
+        self.scene_data_buffer.upload(&mut self.scene_data, queue);
     }
 
     pub fn upload(&self, queue: &wgpu::Queue, instances: &[QuadInstance]) {

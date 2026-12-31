@@ -7,13 +7,13 @@ pub(crate) mod content_blur;
 pub(crate) mod damage;
 mod damage_pass;
 mod execute;
-pub(crate) mod gradients;
 pub(crate) mod opacity_groups;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
 mod raster_zoom;
 mod retained;
 pub(crate) mod scene;
+pub(crate) mod scene_data;
 mod signature;
 pub(crate) mod svg_cache;
 mod svg_textures;
@@ -304,7 +304,7 @@ impl Renderer {
             &atlas.view,
             &atlas.sampler,
         );
-        let quad_batch = QuadBatch::new(&device, &pipelines.gradient_bind_group_layout);
+        let quad_batch = QuadBatch::new(&device, &pipelines.scene_data_layout);
 
         let svg_pool = SvgRasterPool::new(Arc::clone(&window));
 
@@ -599,7 +599,7 @@ impl Renderer {
         // drawn into its own texture.
         let plan = content_blur::plan(frame.context, frame.cmds, self.size.width, self.size.height);
         scratch.quads.clear();
-        if self.quad_batch.gradients.begin_build() {
+        if self.quad_batch.scene_data.begin_build() {
             self.scene_signature = None;
         }
         scratch.items.clear();
@@ -663,7 +663,7 @@ impl Renderer {
                     &self.text_batch.retained_ranges,
                     &self.textures,
                     frame.context,
-                    &mut self.quad_batch.gradients,
+                    &mut self.quad_batch.scene_data,
                     &mut scratch.quads,
                     &mut scratch.group_batches[g],
                 );
@@ -691,7 +691,7 @@ impl Renderer {
             &self.text_batch.retained_ranges,
             &self.textures,
             frame.context,
-            &mut self.quad_batch.gradients,
+            &mut self.quad_batch.scene_data,
             &mut scratch.quads,
             &mut scratch.batches,
             (!self.no_cache).then_some(&mut self.retained),
@@ -743,7 +743,7 @@ impl Renderer {
                 &self.text_batch.retained_ranges,
                 &self.textures,
                 frame.context,
-                &mut self.quad_batch.gradients,
+                &mut self.quad_batch.scene_data,
                 &mut scratch.quads,
                 batches,
             );

@@ -20,6 +20,8 @@ struct TextInstances {
 
 struct PushConstants {
     screen_size: vec2<f32>,
+    // The clip's shapes (see clipCoverage): the scissor clips to its box.
+    clip_shapes: f32,
 }
 var<immediate> pc: PushConstants;
 
@@ -57,5 +59,6 @@ fn vs_main(
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sample = textureSample(t_atlas, s_atlas, in.uv);
-    return vec4<f32>(sample.rgb * in.color.rgb, sample.a * in.color.a);
+    let clip_alpha = clipCoverage(pc.clip_shapes, in.clip_position.xy);
+    return vec4<f32>(sample.rgb * in.color.rgb, sample.a * in.color.a * clip_alpha);
 }

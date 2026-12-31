@@ -1,6 +1,6 @@
 use super::clip::css_corner_radii;
-use super::gradients::GradientBuffer;
-use super::quad_batch::{QuadInstance, SolidPushConstants};
+use super::quad_batch::{QuadInstance, SolidPushConstants, TextPushConstants};
+use super::scene_data::SceneDataBuffer;
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 
@@ -35,12 +35,9 @@ pub struct ImmediateData {
     /// coordinates to the screen.
     pub transform: [f32; 4],
     pub translate: [f32; 2],
-    /// The clip rectangle (x, y, w, h, physical screen pixels) when it has
-    /// round corners; the scissor already clips to its box.
-    pub clip_rect: [f32; 4],
-    /// The clip's corner radii (tl, tr, br, bl, physical pixels); all zero
-    /// for a square clip.
-    pub clip_radii: [f32; 4],
+    /// The shapes of its clip (see `SceneData::push_clip`); the scissor clips to
+    /// the clip's box.
+    pub clip_shapes: f32,
 }
 
 impl ImmediateData {
@@ -60,9 +57,7 @@ impl ImmediateData {
 pub struct TextureConstants {
     transform: [f32; 4],
     image_rect: [f32; 4],
-    clip_rect: [f32; 4],
     border_radii: [u32; 2],
-    clip_radii: [u32; 2],
     border_color: [u32; 2],
     shadow_color: [u32; 2],
     pos: [f32; 2],
@@ -77,9 +72,11 @@ pub struct TextureConstants {
     /// Bits 0 and 1: `premultiplied`; bit 2: an inset shadow; the upper
     /// half: `alpha`.
     params: u32,
+    clip_shapes: f32,
+    _pad: [f32; 3],
 }
 
-const _: () = assert!(std::mem::size_of::<TextureConstants>() == 128);
+const _: () = assert!(std::mem::size_of::<TextureConstants>() <= 128);
 
 impl From<&ImmediateData> for TextureConstants {
     fn from(d: &ImmediateData) -> Self {
@@ -92,10 +89,8 @@ impl From<&ImmediateData> for TextureConstants {
         Self {
             transform: d.transform,
             image_rect: d.image_rect,
-            clip_rect: d.clip_rect,
             // A radius may be huge, to mean "round": it is cut to the box here.
             border_radii: four(css_corner_radii(d.border_radii, w, h).map(length)),
-            clip_radii: four(d.clip_radii.map(length)),
             border_color: four(d.border_color.map(unit)),
             shadow_color: four(d.shadow_color.map(unit)),
             pos: d.pos,
@@ -109,6 +104,8 @@ impl From<&ImmediateData> for TextureConstants {
                 d.premultiplied as u16 | (u16::from(d.shadow_inset > 0.5) << 2),
                 unit(d.alpha),
             ),
+            clip_shapes: d.clip_shapes,
+            _pad: [0.0; 3],
         }
     }
 }
@@ -123,7 +120,7 @@ pub struct Pipelines {
 
     pub solid_bind_group_layout: wgpu::BindGroupLayout,
     pub dummy_solid_bind_group: wgpu::BindGroup,
-    pub gradient_bind_group_layout: wgpu::BindGroupLayout,
+    pub scene_data_layout: wgpu::BindGroupLayout,
     pub text_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_sampler: wgpu::Sampler,
@@ -134,17 +131,26 @@ impl Pipelines {
         // 1. Shaders
         let solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Solid Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/solid.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
+                include_str!("shaders/solid.wgsl"),
+                include_str!("shaders/shared.wgsl")
+            ))),
         });
 
         let text_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Text Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/text.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
+                include_str!("shaders/text.wgsl"),
+                include_str!("shaders/shared.wgsl")
+            ))),
         });
 
         let texture_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Texture Shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(include_str!("shaders/texture.wgsl"))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
+                include_str!("shaders/texture.wgsl"),
+                include_str!("shaders/shared.wgsl")
+            ))),
         });
 
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -183,7 +189,7 @@ impl Pipelines {
                 ],
             });
 
-        let gradient_bind_group_layout = GradientBuffer::bind_group_layout(device);
+        let scene_data_layout = SceneDataBuffer::bind_group_layout(device);
 
         let text_bind_group_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -288,23 +294,20 @@ impl Pipelines {
         let solid_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Solid Pipeline Layout"),
-                bind_group_layouts: &[
-                    Some(&solid_bind_group_layout),
-                    Some(&gradient_bind_group_layout),
-                ],
+                bind_group_layouts: &[Some(&solid_bind_group_layout), Some(&scene_data_layout)],
                 immediate_size: std::mem::size_of::<SolidPushConstants>() as u32,
             });
 
         let text_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Text Pipeline Layout"),
-            bind_group_layouts: &[Some(&text_bind_group_layout)],
-            immediate_size: 8, // pc.screen_size: vec2<f32>
+            bind_group_layouts: &[Some(&text_bind_group_layout), Some(&scene_data_layout)],
+            immediate_size: std::mem::size_of::<TextPushConstants>() as u32,
         });
 
         let texture_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Texture Pipeline Layout"),
-                bind_group_layouts: &[Some(&texture_bind_group_layout)],
+                bind_group_layouts: &[Some(&texture_bind_group_layout), Some(&scene_data_layout)],
                 immediate_size: std::mem::size_of::<TextureConstants>() as u32,
             });
 
@@ -484,7 +487,7 @@ impl Pipelines {
             clear_rect,
             solid_bind_group_layout,
             dummy_solid_bind_group,
-            gradient_bind_group_layout,
+            scene_data_layout,
             text_bind_group_layout,
             texture_bind_group_layout,
             texture_sampler,
