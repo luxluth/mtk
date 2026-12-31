@@ -202,6 +202,7 @@ A few of the others, all in [`crates/mtk/examples`](https://github.com/luxluth/m
 | `multi_page_app` | pages and the transitions between them |
 | `motion_demo`, `morph_demo` | animation |
 | `virtual_list_demo` | long lists |
+| `text_editor` | a small editor, to try with a lot of text |
 | `canvas_wgpu_demo` | your own shader in a view |
 | `csd_demo` | your own window frame |
 
