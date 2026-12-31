@@ -1622,3 +1622,93 @@ fn test_picking_for_the_debugger_hides_the_click_from_the_views() {
     assert_eq!(picked, [Some(node)]);
     assert_eq!(window.context.highlight_node, Some(node));
 }
+
+/// A swipe along a text input scrolls through its text; one up or down over it
+/// scrolls the page, and so does a wheel.
+#[test]
+fn test_swipe_scrolls_a_text_input() {
+    use crate::style::{Overflow, Size, Style};
+    use crate::ui::ViewStyleExt;
+    use crate::ui::widgets::{column, input_text, text};
+    use winit::event::TouchPhase::{self, Ended, Moved, Started};
+
+    let mut window = Window::with(
+        "a text that is far too long for the input it is in ".repeat(4),
+        |state: &mut String, text: String| *state = text,
+        |_: &String| {
+            column((
+                input_text().style(Style::new().width(Size::px(120.0)).height(Size::px(30.0))),
+                text("tall").style(Style::new().height(Size::px(900.0))),
+            ))
+            .style(
+                Style::new()
+                    .width(Size::px(300.0))
+                    .height(Size::px(200.0))
+                    .overflow(Overflow::Scroll),
+            )
+        },
+    );
+    let layout = |window: &mut Window<_, _>| {
+        window.context.compute_layout(300.0, 200.0);
+        window.context.build_render_list(crate::style::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 300.0,
+            h: 200.0,
+        });
+    };
+    window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+    layout(&mut window);
+    let hit_nodes = window.context.pick(50.0, 15.0);
+    let find = |window: &Window<_, _>, overflow| {
+        let of = |n: &&crate::Node| n.get_constraints(&window.context).unwrap().overflow;
+        *hit_nodes.iter().find(|n| of(n) == overflow).unwrap()
+    };
+    let input = find(&window, Overflow::Hidden);
+    let page = find(&window, Overflow::Scroll);
+    let scrolled = |window: &Window<_, _>| {
+        let of = |n: crate::Node| n.get_constraints(&window.context).unwrap().scroll;
+        (of(input).x, of(page).y)
+    };
+    let step = |window: &mut Window<_, _>, delta: [f32; 2], is_touchpad, phase: TouchPhase| {
+        window.dispatch_and_rebuild(Event::MouseWheel {
+            delta_x: delta[0],
+            delta_y: delta[1],
+            is_touchpad,
+            phase,
+            hit_nodes: hit_nodes.clone(),
+        });
+        layout(window);
+    };
+
+    step(&mut window, [0.0, 0.0], true, Started);
+    for _ in 0..3 {
+        step(&mut window, [-10.0, -2.0], true, Moved);
+    }
+    let (along, down) = scrolled(&window);
+    assert!(along > 25.0, "{along}");
+    assert_eq!(down, 0.0);
+    // It stays where it was scrolled to: only the caret takes it back.
+    step(&mut window, [0.0, 0.0], true, TouchPhase::Cancelled);
+    window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+    layout(&mut window);
+    assert_eq!(scrolled(&window).0, along);
+
+    step(&mut window, [0.0, 0.0], true, Started);
+    for _ in 0..3 {
+        step(&mut window, [-2.0, -10.0], true, Moved);
+    }
+    step(&mut window, [0.0, 0.0], true, Ended);
+    let (still, down) = scrolled(&window);
+    assert_eq!(still, along);
+    assert!(down > 25.0, "{down}");
+
+    step(&mut window, [0.0, -20.0], false, Moved);
+    for _ in 0..10 {
+        window.dispatch_and_rebuild(Event::Tick { dt: 0.016 });
+        layout(&mut window);
+    }
+    let (still, further) = scrolled(&window);
+    assert_eq!(still, along);
+    assert!(further > down, "{further} {down}");
+}

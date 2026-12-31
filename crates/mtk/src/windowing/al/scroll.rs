@@ -118,13 +118,18 @@ struct Container {
     max: [f32; 2],
     /// How far it is scrolled.
     offset: [f32; 2],
+    /// A text input: it only scrolls sideways, along its line, and leaves
+    /// what goes up or down to the page.
+    is_input: bool,
 }
 
 impl Container {
     /// `None` when `node` does not scroll, or has no layout yet.
     fn new(node: Node, ctx: &Context) -> Option<Self> {
         let constraints = node.get_constraints(ctx)?;
-        if !matches!(constraints.overflow, Overflow::Scroll | Overflow::Auto) {
+        // Its `overflow` hides what does not fit, but it does scroll.
+        let is_input = ctx.layout.text_width(node.0).is_some();
+        if !is_input && !matches!(constraints.overflow, Overflow::Scroll | Overflow::Auto) {
             return None;
         }
         let computed = node.get_computed(ctx)?;
@@ -134,7 +139,11 @@ impl Container {
         ];
         let max = [
             (content[0] - computed.w).max(0.0),
-            (content[1] - computed.h).max(0.0),
+            if is_input {
+                0.0
+            } else {
+                (content[1] - computed.h).max(0.0)
+            },
         ];
         let offset = [
             constraints.resolved_scroll_x(max[0]),
@@ -146,6 +155,7 @@ impl Container {
             content,
             max,
             offset,
+            is_input,
         })
     }
 
@@ -480,6 +490,10 @@ impl ScrollState {
             let Some(container) = Container::new(node, ctx) else {
                 continue;
             };
+            let upright = delta[1] != 0.0 && delta[0].abs() <= delta[1].abs();
+            if container.is_input && upright && latched.is_none() {
+                continue;
+            }
             let scrolled = if is_touchpad {
                 self.swipe(&container, delta, phase, ctx, scrolls)
             } else {
