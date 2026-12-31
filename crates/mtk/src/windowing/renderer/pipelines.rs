@@ -1,4 +1,5 @@
 use super::clip::css_corner_radii;
+use super::glass::Backdrop;
 use super::quad_batch::{QuadInstance, SolidPushConstants, TextPushConstants};
 use super::scene_data::SceneDataBuffer;
 use bytemuck::{Pod, Zeroable};
@@ -118,8 +119,7 @@ pub struct Pipelines {
     pub blit: wgpu::RenderPipeline,
     pub clear_rect: wgpu::RenderPipeline,
 
-    pub solid_bind_group_layout: wgpu::BindGroupLayout,
-    pub dummy_solid_bind_group: wgpu::BindGroup,
+    dummy_solid_bind_group: wgpu::BindGroup,
     pub scene_data_layout: wgpu::BindGroupLayout,
     pub text_bind_group_layout: wgpu::BindGroupLayout,
     pub texture_bind_group_layout: wgpu::BindGroupLayout,
@@ -127,6 +127,14 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
+    /// For boxes drawn where frosted glass has nothing to show.
+    pub(super) fn no_backdrop(&self) -> Backdrop<'_> {
+        Backdrop {
+            bind_group: &self.dummy_solid_bind_group,
+            place: [0.0; 4],
+        }
+    }
+
     pub fn new(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> Self {
         // 1. Shaders
         let solid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -166,29 +174,6 @@ impl Pipelines {
         });
 
         // 2. Bind Group Layouts
-        let solid_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Solid Pipeline Bind Group Layout (Frosted Texture & Sampler)"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                        count: None,
-                    },
-                ],
-            });
-
         let scene_data_layout = SceneDataBuffer::bind_group_layout(device);
 
         let text_bind_group_layout =
@@ -277,7 +262,7 @@ impl Pipelines {
         let dummy_view = dummy_texture.create_view(&wgpu::TextureViewDescriptor::default());
         let dummy_solid_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Dummy Solid Bind Group"),
-            layout: &solid_bind_group_layout,
+            layout: &texture_bind_group_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -294,7 +279,7 @@ impl Pipelines {
         let solid_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Solid Pipeline Layout"),
-                bind_group_layouts: &[Some(&solid_bind_group_layout), Some(&scene_data_layout)],
+                bind_group_layouts: &[Some(&texture_bind_group_layout), Some(&scene_data_layout)],
                 immediate_size: std::mem::size_of::<SolidPushConstants>() as u32,
             });
 
@@ -485,7 +470,6 @@ impl Pipelines {
             texture,
             blit,
             clear_rect,
-            solid_bind_group_layout,
             dummy_solid_bind_group,
             scene_data_layout,
             text_bind_group_layout,

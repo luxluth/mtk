@@ -337,7 +337,7 @@ fn test_content_blur_reuses_clean_group_slots_and_invalidates_changed_group() {
                 PhysicalSize::new(w, h),
                 None,
                 &pipelines,
-                &pipelines.dummy_solid_bind_group,
+                pipelines.no_backdrop(),
                 &text_batch.bind_group,
                 &quad_batch,
                 &textures,
@@ -430,68 +430,6 @@ fn content_blur_tests_fresh_render(ctx: &mut Context, w: u32, h: u32) -> Vec<[u8
     super::content_blur_tests::render_page(ctx, w, h).expect("GPU available")
 }
 
-#[test]
-fn test_backdrop_blur_pipeline_reuses_cached_bind_groups_across_frames() {
-    let Some((device, queue)) = test_gpu() else {
-        return;
-    };
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let format = wgpu::TextureFormat::Rgba8Unorm;
-    let config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        width: 128,
-        height: 128,
-        present_mode: wgpu::PresentMode::Fifo,
-        desired_maximum_frame_latency: 2,
-        alpha_mode: wgpu::CompositeAlphaMode::Opaque,
-        view_formats: vec![],
-        color_space: Default::default(),
-    };
-    let pipelines = Pipelines::new(&device, &config);
-    let mut scene = SceneTarget::new(
-        &device,
-        &pipelines.texture_bind_group_layout,
-        &pipelines.texture_sampler,
-        format,
-        128,
-        128,
-    );
-    let mut blur = BlurPipeline::new(
-        &device,
-        &pipelines.solid_bind_group_layout,
-        &pipelines.texture_sampler,
-        128,
-        128,
-    );
-    blur.ensure_pass0_bind_group(&device, &scene.view, true);
-    assert!(blur.solid_bind_group().is_some());
-
-    for (w, h) in [(128, 128), (128, 128), (200, 160), (200, 160)] {
-        let sr = scene.resize(
-            &device,
-            &pipelines.texture_bind_group_layout,
-            &pipelines.texture_sampler,
-            w,
-            h,
-        );
-        let br = blur.resize(
-            &device,
-            &pipelines.solid_bind_group_layout,
-            &pipelines.texture_sampler,
-            w,
-            h,
-        );
-        blur.ensure_pass0_bind_group(&device, &scene.view, sr || br);
-        let mut encoder = device.create_command_encoder(&Default::default());
-        blur.execute(&mut encoder, w, h);
-        queue.submit([encoder.finish()]);
-    }
-
-    let error = pollster::block_on(scope.pop());
-    assert!(error.is_none(), "{error:?}");
-}
-
 struct OffscreenReferencePipe {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -503,8 +441,9 @@ struct OffscreenReferencePipe {
     quad_batch: QuadBatch,
     content_blur: ContentBlur,
     scene: SceneTarget,
-    blur: BlurPipeline,
-    scene_signature: Option<u64>,
+    glass: super::glass::Glass,
+    /// How many backdrops the last frame had.
+    last_layers: usize,
     textures: Textures,
     svg_rasters: super::svg_textures::SvgRasters,
     /// Whether SVGs made in the background take until the next frame.
@@ -562,14 +501,6 @@ impl OffscreenReferencePipe {
             w,
             h,
         );
-        let mut blur = BlurPipeline::new(
-            &device,
-            &pipelines.solid_bind_group_layout,
-            &pipelines.texture_sampler,
-            w,
-            h,
-        );
-        blur.ensure_pass0_bind_group(&device, &scene.view, true);
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Reference Target"),
             size: wgpu::Extent3d {
@@ -596,8 +527,8 @@ impl OffscreenReferencePipe {
             quad_batch,
             content_blur,
             scene,
-            blur,
-            scene_signature: None,
+            glass: Default::default(),
+            last_layers: 0,
             textures: Textures::default(),
             svg_rasters,
             svgs_come_late: false,
@@ -782,14 +713,12 @@ impl OffscreenReferencePipe {
                     &all_items
                 }
             };
-            let first_vibrancy = top.iter().position(|item| match *item {
-                Item::Cmd(i) => has_backdrop_blur(ctx, &cmds[i]),
-                Item::Group(_) => false,
-            });
+            let layers =
+                super::glass::layers(ctx, &cmds, plan.as_ref(), top, PhysicalSize::new(w, h));
 
             quads.clear();
             if self.quad_batch.scene_data.begin_build() {
-                self.scene_signature = None;
+                self.glass.invalidate();
             }
             let mut group_batches = Vec::new();
             if let Some(plan) = &plan {
@@ -833,17 +762,16 @@ impl OffscreenReferencePipe {
                 }
             }
 
-            if let Some(split_idx) = first_vibrancy {
+            if !layers.is_empty() {
                 self.retained.valid = false;
                 self.damage.invalidate();
-                let mut pass1 = Vec::new();
-                let mut pass3 = Vec::new();
-                for (items, b) in [
-                    (&top[..split_idx], &mut pass1),
-                    (&top[split_idx..], &mut pass3),
-                ] {
+                let mut layer_batches = Vec::new();
+                for i in 0..=layers.len() {
+                    let start = i.checked_sub(1).map_or(0, |i| layers[i].first);
+                    let end = layers.get(i).map_or(top.len(), |next| next.first);
+                    let mut b = Vec::new();
                     prepare_items(
-                        items,
+                        &top[start..end],
                         None,
                         &cmds,
                         plan.as_ref(),
@@ -854,8 +782,9 @@ impl OffscreenReferencePipe {
                         ctx,
                         &mut self.quad_batch.scene_data,
                         &mut quads,
-                        b,
+                        &mut b,
                     );
+                    layer_batches.push(b);
                 }
                 self.last_quad_uploaded_bytes = upload_quads_diff(
                     &mut self.quad_batch,
@@ -880,87 +809,34 @@ impl OffscreenReferencePipe {
                     );
                 }
 
-                let bg_sig = batches_signature(
-                    (w as u64) << 32 | h as u64,
-                    &pass1,
-                    &quads,
-                    &self.text_batch.scratch_instances,
-                    self.atlas.generation,
-                    &self.textures,
-                    &self.content_blur.slots,
-                );
-                if !self.no_cache && self.scene_signature == Some(bg_sig) {
-                    backdrop_cached = true;
-                } else {
-                    {
-                        let mut sp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                view: &self.scene.view,
-                                depth_slice: None,
-                                resolve_target: None,
-                                ops: wgpu::Operations {
-                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                    store: wgpu::StoreOp::Store,
-                                },
-                            })],
-                            ..Default::default()
-                        });
-                        execute_draw_batches(
-                            &mut sp,
-                            &pass1,
-                            PhysicalSize::new(w, h),
-                            None,
-                            &self.pipelines,
-                            &self.pipelines.dummy_solid_bind_group,
-                            &self.text_batch.bind_group,
-                            &self.quad_batch,
-                            &self.textures,
-                            &self.content_blur.slots,
-                            None,
-                        );
-                    }
-                    self.blur.execute(&mut encoder, w, h);
-                    self.scene_signature = Some(bg_sig);
-                }
-
-                let blurred_bg = self
-                    .blur
-                    .solid_bind_group()
-                    .unwrap_or(&self.pipelines.dummy_solid_bind_group);
-                let mut fp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::DontCare(unsafe {
-                                wgpu::LoadOpDontCare::enabled()
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                });
-                fp.set_scissor_rect(0, 0, w, h);
-                fp.set_pipeline(&self.pipelines.blit);
-                fp.set_bind_group(0, &self.scene.blit_bind_group, &[]);
-                fp.draw(0..3, 0..1);
-                execute_draw_batches(
-                    &mut fp,
-                    &pass3,
-                    PhysicalSize::new(w, h),
-                    None,
-                    &self.pipelines,
-                    blurred_bg,
-                    &self.text_batch.bind_group,
-                    &self.quad_batch,
-                    &self.textures,
-                    &self.content_blur.slots,
+                let sources = super::glass::Sources {
+                    device: &self.device,
+                    pipelines: &self.pipelines,
+                    content_blur: &self.content_blur,
+                    text_bind_group: &self.text_batch.bind_group,
+                    text_instances: &self.text_batch.scratch_instances,
+                    atlas_generation: self.atlas.generation,
+                    quad_batch: &self.quad_batch,
+                    quads: &quads,
+                    textures: &self.textures,
+                    screen: PhysicalSize::new(w, h),
+                    no_cache: self.no_cache,
+                };
+                backdrop_cached = self.glass.draw(
+                    &mut encoder,
+                    &sources,
+                    &mut self.scene,
+                    &view,
+                    &layers,
+                    &layer_batches,
                     None,
                 );
+                self.last_layers = layers.len();
                 self.last_damage_pct = 100.0;
-                self.last_batches = pass1.len() + pass3.len();
+                self.last_batches = layer_batches.iter().map(Vec::len).sum();
             } else {
+                self.last_layers = 0;
+                self.glass.release();
                 batches.clear();
                 prepare_items_retained(
                     top,
@@ -1040,7 +916,6 @@ impl OffscreenReferencePipe {
                     &self.content_blur.slots,
                     None,
                 );
-                self.scene_signature = None;
                 self.last_damage_pct = dmg_pct;
                 self.last_batches = batches.len();
             }
@@ -1336,7 +1211,7 @@ fn test_reference_scene_cached_matches_uncached_across_mutations() {
             .width(Size::px(220.0))
             .height(Size::px(68.0))
             .bg_color(Color::from_rgba8(255, 255, 255, 35))
-            .backdrop_blur(0.8)
+            .backdrop_blur(28.0)
             .apply_to_node(&mut ctx, glass);
         root.append(&mut ctx, glass);
 
@@ -3638,4 +3513,239 @@ fn test_pick_follows_the_shapes_of_clips() {
             assert_eq!(ctx.pick(x, y)[0], free, "{degrees}°");
         }
     }
+}
+
+fn glass(radius: f32) -> Style {
+    Style::new().backdrop_blur(radius)
+}
+
+/// A page of stripes in three colors.
+fn striped_page(ctx: &mut Context, w: u32, h: u32) -> Node {
+    let root = white_page(ctx, w, h);
+    let colors = [(200, 40, 40), (40, 160, 60), (30, 60, 200)];
+    for i in 0..w / 20 {
+        let (r, g, b) = colors[i as usize % 3];
+        let place = [i as f32 * 20.0, 0.0, 14.0, h as f32 - i as f32 * 6.0];
+        put_box(
+            ctx,
+            root,
+            place,
+            Style::new().bg_color(Color::from_rgb8(r, g, b)),
+        );
+    }
+    root
+}
+
+/// The pixel at (`x`, `y`) of `px` once blurred by `sigma`, from the pixels of
+/// the window only.
+fn blurred_at(px: &[[u8; 4]], w: u32, h: u32, x: u32, y: u32, sigma: f32) -> [f32; 3] {
+    let reach = (3.0 * sigma).ceil() as i32;
+    let weight = |d: i32| (-(d * d) as f32 / (2.0 * sigma * sigma)).exp();
+    let (mut sum, mut weights) = ([0.0; 3], 0.0);
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            let (sx, sy) = (x as i32 + dx, y as i32 + dy);
+            if sx < 0 || sy < 0 || sx >= w as i32 || sy >= h as i32 {
+                continue;
+            }
+            let k = weight(dx) * weight(dy);
+            weights += k;
+            for (sum, v) in sum.iter_mut().zip(px[(sy as u32 * w + sx as u32) as usize]) {
+                *sum += k * v as f32;
+            }
+        }
+    }
+    sum.map(|v| v / weights)
+}
+
+/// Each glass box shows everything drawn before it, blurred by its radius as a
+/// Gaussian: another glass box, what lies between the two, and the window's
+/// edges.
+#[test]
+fn test_glass_blurs_all_that_is_behind_it() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (200u32, 160u32);
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    for (radius, scale) in [(1.0, 1.0), (4.0, 1.0), (11.0, 1.0), (30.0, 1.0), (5.0, 2.0)] {
+        let page = |with_menu: bool| {
+            let mut ctx = Context::new();
+            ctx.scale_factor = scale;
+            let root = striped_page(&mut ctx, w, h);
+            let bar = glass(6.0).bg_color(Color::from_rgba8(255, 220, 0, 120));
+            put_box(&mut ctx, root, [0.0, 0.0, 200.0, 40.0], bar);
+            // Drawn after the first glass.
+            let between = Style::new().bg_color(Color::from_rgb8(0, 0, 0));
+            put_box(&mut ctx, root, [20.0, 60.0, 40.0, 30.0], between);
+            if with_menu {
+                put_box(&mut ctx, root, [0.0, 20.0, 90.0, 100.0], glass(radius));
+            }
+            let (dw, dh) = (device.clone(), queue.clone());
+            let mut pipe = OffscreenReferencePipe::new(dw, dh, w, h, false);
+            let px = pipe.render(&mut ctx).0;
+            (px, pipe.last_layers)
+        };
+        let (behind, one) = page(false);
+        let (shown, two) = page(true);
+        assert_eq!((one, two), (1, 2));
+        let edge = |v: f32| (v * scale) as u32;
+        let (right, bottom) = (edge(90.0).min(w), edge(120.0).min(h));
+        for y in (edge(20.0) + 2..bottom - 2).step_by(9) {
+            for x in (2..right - 2).step_by(7) {
+                let want = blurred_at(&behind, w, h, x, y, radius * scale);
+                let got = shown[(y * w + x) as usize];
+                for (want, got) in want.into_iter().zip(got) {
+                    assert!(
+                        (want - got as f32).abs() <= 4.0,
+                        "radius {radius} at {x}, {y}: {got} instead of {want}"
+                    );
+                }
+            }
+        }
+    }
+    let error = pollster::block_on(scope.pop());
+    assert!(error.is_none(), "{error:?}");
+}
+
+/// Glass boxes blur the page once together, unless one covers something drawn
+/// since, or has another radius.
+#[test]
+fn test_glass_boxes_share_a_backdrop_when_they_can() {
+    let Some((device, queue)) = test_gpu() else {
+        return;
+    };
+    let (w, h) = (400u32, 200u32);
+    let mut pipe = OffscreenReferencePipe::new(device, queue, w, h, false);
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_layers, 0);
+    let mut last = root;
+    for i in 0..10 {
+        last = put_box(
+            &mut ctx,
+            root,
+            [i as f32 * 40.0, 10.0, 36.0, 50.0],
+            glass(8.0),
+        );
+        label(&mut ctx, last, [2.0, 2.0], 12.0, "Card");
+    }
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_layers, 1);
+    let menu = put_box(&mut ctx, root, [100.0, 100.0, 80.0, 60.0], glass(8.0));
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_layers, 1, "still apart");
+    menu.update_effects(&mut ctx, |e| {
+        e.transform.translate = [crate::Length::Px(0.0), crate::Length::Px(-60.0)]
+    });
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_layers, 2, "over the cards");
+    // Hidden, or another radius.
+    menu.update_effects(&mut ctx, |e| e.opacity = 0.0);
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_layers, 1);
+    last.update_effects(&mut ctx, |e| *e.backdrop_mut().0 = 3.0);
+    pipe.render(&mut ctx);
+    assert_eq!(pipe.last_layers, 2);
+}
+
+/// Kept backdrops show what new ones would, whatever changes: behind them,
+/// between them, above them, or the glass itself.
+#[test]
+fn test_glass_matches_uncached_across_mutations() {
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (220u32, 180u32);
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+    let mut ctx = Context::new();
+    let root = striped_page(&mut ctx, w, h);
+    let red = || Style::new().bg_color(Color::from_rgb8(220, 30, 30));
+    let below = put_box(&mut ctx, root, [10.0, 100.0, 40.0, 40.0], red());
+    let bar = put_box(&mut ctx, root, [0.0, 0.0, 220.0, 50.0], glass(7.0));
+    label(&mut ctx, bar, [5.0, 5.0], 16.0, "Toolbar");
+    let between = put_box(&mut ctx, root, [60.0, 70.0, 40.0, 40.0], red());
+    let menu = put_box(
+        &mut ctx,
+        root,
+        [30.0, 30.0, 120.0, 110.0],
+        glass(12.0)
+            .corner_radius(10.0)
+            .bg_color(Color::from_rgba8(255, 255, 255, 60)),
+    );
+    let item = put_box(&mut ctx, menu, [10.0, 10.0, 60.0, 20.0], red());
+    type Step = (&'static str, bool, Box<dyn Fn(&mut Context)>);
+    let paint = |n: Node, color: Color| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| n.update_effects(c, |e| e.background = color.into()))
+    };
+    let radius = |n: Node, r: f32| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| n.update_effects(c, |e| *e.backdrop_mut().0 = r))
+    };
+    let shift = |n: Node, x: f32| -> Box<dyn Fn(&mut Context)> {
+        Box::new(move |c| {
+            n.update_effects(c, |e| {
+                e.transform.translate = [crate::Length::Px(x), crate::Length::Px(0.0)]
+            })
+        })
+    };
+    // Whether every backdrop is kept.
+    let steps: Vec<Step> = vec![
+        ("first", false, Box::new(|_| {})),
+        ("same", true, Box::new(|_| {})),
+        ("in the menu", true, paint(item, Color::blue)),
+        ("between", false, paint(between, Color::green)),
+        ("behind both", false, paint(below, Color::blue)),
+        ("same again", true, Box::new(|_| {})),
+        ("menu blurs more", false, radius(menu, 25.0)),
+        ("bar blurs less", false, radius(bar, 2.0)),
+        ("menu moves", false, shift(menu, 13.5)),
+        ("menu half out", false, shift(menu, 120.0)),
+        ("menu gone", false, shift(menu, 400.0)),
+        ("menu back", false, shift(menu, 0.0)),
+        (
+            "vibrant",
+            true,
+            Box::new(move |c| menu.update_effects(c, |e| *e.backdrop_mut().1 = 0.8)),
+        ),
+        ("one is plain", false, radius(bar, 0.0)),
+        (
+            "none",
+            false,
+            Box::new(move |c| menu.update_effects(c, |e| e.filters.clear())),
+        ),
+        ("glass again", false, radius(menu, 9.0)),
+        (
+            "fades",
+            true,
+            Box::new(move |c| menu.update_effects(c, |e| e.opacity = 0.5)),
+        ),
+    ];
+    for (name, kept, change) in &steps {
+        change(&mut ctx);
+        let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+        let (a, (.., was_kept)) = cached.render(&mut ctx);
+        ctx.dirty_effects = effects;
+        ctx.dirty_text = texts;
+        let b = uncached.render(&mut ctx).0;
+        let worst = largest_difference(&a, &b);
+        assert!(worst <= 1, "{name}: {worst}");
+        assert_eq!(was_kept, *kept, "{name}");
+    }
+}
+
+/// Glass comes and goes by its radius, in a transition.
+#[test]
+fn test_glass_radius_is_animated() {
+    use crate::animation::Animatable;
+    let plain = crate::Effects::default();
+    let mut frosted = plain.clone();
+    (*frosted.backdrop_mut().0, *frosted.backdrop_mut().1) = (20.0, 0.4);
+    assert_eq!(
+        crate::Effects::interpolate(&plain, &frosted, 0.25).backdrop(),
+        (5.0, 0.1)
+    );
+    assert!(!crate::Effects::interpolate(&frosted, &plain, 1.0).is_glass());
+    assert!(!plain.is_finished(&frosted));
 }

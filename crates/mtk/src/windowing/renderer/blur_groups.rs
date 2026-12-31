@@ -140,7 +140,7 @@ pub(super) fn encode_blur_groups(
                 screen,
                 Some((bx, by, bw, bh)),
                 pipelines,
-                &pipelines.dummy_solid_bind_group,
+                pipelines.no_backdrop(),
                 text_bind_group,
                 quad_batch,
                 textures,

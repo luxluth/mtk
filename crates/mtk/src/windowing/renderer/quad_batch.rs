@@ -14,7 +14,7 @@ pub struct QuadInstance {
     pub shadow_color: [f32; 4],
     pub shadow_offset: [f32; 4], // offset_x, offset_y, blur_radius, spread_radius
     pub shadow_params: [f32; 4], // inset (1.0 or 0.0), translate_x, translate_y, alpha
-    pub effects: [f32; 4], // vibrancy, clip shapes (see SceneData::push_clip), unused, background clip
+    pub effects: [f32; 4], // vibrancy, clip shapes (see SceneData::push_clip), frosted glass, background clip
     pub clip_rect: [f32; 4], // clip_x, clip_y, clip_w, clip_h (w<=0 or h<=0 disables clipping)
     pub gradient_params: [f32; 4], // type (0=solid, 1=linear, 2=radial), angle/center_x, center_y, radius
     pub padding_widths: [f32; 4],  // top, right, bottom, left
@@ -169,6 +169,9 @@ impl QuadInstance {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct SolidPushConstants {
     pub screen_size: [f32; 2],
+    pub _pad: [f32; 2],
+    /// See `glass::Backdrop::place`.
+    pub backdrop: [f32; 4],
 }
 
 /// Push constants for `text.wgsl`.
@@ -247,7 +250,7 @@ mod tests {
     fn test_quad_instance_layout() {
         assert_eq!(std::mem::size_of::<QuadInstance>(), 216);
         assert_eq!(std::mem::align_of::<QuadInstance>(), 4);
-        assert_eq!(std::mem::size_of::<SolidPushConstants>(), 8);
+        assert_eq!(std::mem::size_of::<SolidPushConstants>(), 32);
 
         let desc = QuadInstance::desc();
         assert_eq!(desc.array_stride, 216);

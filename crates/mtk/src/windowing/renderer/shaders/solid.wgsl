@@ -1,5 +1,8 @@
 struct PushConstants {
     screen_size: vec2<f32>,
+    // Where the blurred texture lies on the screen: its top-left corner, then
+    // what turns pixels from there into UVs. All zero when there is none.
+    backdrop: vec4<f32>,
 }
 var<immediate> pc: PushConstants;
 
@@ -53,7 +56,8 @@ struct VertexOutput {
     @location(7) @interpolate(flat) fragShadowOffset: vec4<f32>,
     // x: inset, y: one screen pixel in local units (anti-aliasing width), w: alpha.
     @location(8) @interpolate(flat) fragShadowParams: vec4<f32>,
-    // x: vibrancy; y: the clip's shapes (see clipCoverage); w: background clip.
+    // x: vibrancy; y: the clip's shapes (see clipCoverage); z: 1 for frosted
+    // glass; w: background clip.
     @location(9) @interpolate(flat) fragEffects: vec4<f32>,
     @location(10) @interpolate(flat) fragClipRect: vec4<f32>,
     @location(11) @interpolate(flat) fragGradientParams: vec4<f32>,
@@ -205,7 +209,8 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     let r = in.fragBorderRadii;
     let bw = in.fragBorderWidths;
     let edge = max(max(max(r.x, r.y), max(r.z, r.w)), max(max(bw.x, bw.y), max(bw.z, bw.w))) + 2.0 * aa;
-    if in.fragEffects.x <= 0.0 && in.fragShadowParams.x < 0.5 && in.fragEffects.w < 1.5
+    let glass = in.fragEffects.z > 0.5 && pc.backdrop.z > 0.0;
+    if !glass && in.fragShadowParams.x < 0.5 && in.fragEffects.w < 1.5
         && all(abs(p) < b - vec2<f32>(edge)) {
         let a = base_color.a * in.fragShadowParams.w;
         if a <= 0.001 {
@@ -219,12 +224,11 @@ fn shade(in: VertexOutput) -> vec4<f32> {
     // Outer edge alpha (smooth anti-aliasing)
     let outer_alpha = clamp(1.0 - smoothstep(-aa, aa, dist), 0.0, 1.0);
 
-    let vibrancy = in.fragEffects.x;
-
-    // Frosted Glass Vibrancy sampling
-    if vibrancy > 0.0 {
-        let screen_uv = in.clip_position.xy / pc.screen_size;
-        let bg_sample = textureSample(blurred_texture, blurred_sampler, screen_uv);
+    // Frosted glass: the background goes over the blurred backdrop.
+    if glass {
+        let vibrancy = in.fragEffects.x;
+        let screen_uv = (in.clip_position.xy - pc.backdrop.xy) * pc.backdrop.zw;
+        let bg_sample = textureSampleLevel(blurred_texture, blurred_sampler, screen_uv, 0.0);
 
         let luma = dot(bg_sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         let vibrant_rgb = mix(vec3<f32>(luma), bg_sample.rgb, 1.0 + vibrancy * 0.75);

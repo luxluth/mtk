@@ -11,7 +11,7 @@ use super::text_batch::RenderTextData;
 use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
 use crate::colors::Background;
-use crate::effects::{BackgroundClip, BoxShadow, Effects, Filter};
+use crate::effects::{BackgroundClip, BoxShadow, Effects};
 use crate::render::{RenderCommand, RenderCommandKind};
 use crate::style::{Computed, Rect, ScrollbarVisibility};
 use bytemuck::Zeroable;
@@ -329,13 +329,7 @@ impl Painter<'_> {
         }
         let (shadow_offset, shadow_params, shadow_color) = shadow_data(&effects.box_shadow);
 
-        let mut vibrancy = 0.0;
-        for f in &effects.filters {
-            match *f {
-                Filter::Blur { vibrancy: v, .. } => vibrancy = v,
-            }
-        }
-
+        let glass = f32::from(effects.is_glass());
         let b = computed.border;
         let quad = QuadInstance {
             pos: place.pos,
@@ -346,7 +340,7 @@ impl Painter<'_> {
             shadow_color,
             shadow_offset,
             shadow_params,
-            effects: [vibrancy, 0.0, 0.0, 0.0],
+            effects: [effects.backdrop().1, 0.0, glass, 0.0],
             clip_rect: clip.rect,
             transform: [1.0, 0.0, 0.0, 1.0],
             ..QuadInstance::zeroed()
@@ -390,8 +384,8 @@ impl Painter<'_> {
         let draws_border =
             quad.border_color[3] > 0.0 && quad.border_widths.iter().any(|w| *w > 0.0);
         let draws_shadow = quad.shadow_color[3] > 0.0;
-        let vibrancy = quad.effects[0];
-        if !(draws_background || draws_border || draws_shadow || vibrancy > 0.0) {
+        let glass = quad.effects[2] > 0.0;
+        if !(draws_background || draws_border || draws_shadow || glass) {
             return;
         }
         quad.effects[3] = match effects.background_clip {

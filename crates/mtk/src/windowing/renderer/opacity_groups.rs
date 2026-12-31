@@ -103,7 +103,7 @@ fn place_of(
 }
 
 /// Whether `cmd` draws something, and whether what it draws covers itself.
-fn paints(context: &Context, cmd: &RenderCommand<'_>) -> (bool, bool) {
+pub(super) fn paints(context: &Context, cmd: &RenderCommand<'_>) -> (bool, bool) {
     let node = cmd.node();
     match cmd.kind() {
         RenderCommandKind::DrawQuad => {

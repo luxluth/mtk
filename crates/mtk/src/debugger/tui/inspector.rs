@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 
 use crate::Background;
 use crate::debugger::NodeDetails;
-use crate::effects::{BackgroundClip, Filter};
+use crate::effects::BackgroundClip;
 use crate::style::{
     AlignItems, AlignSelf, Computed, Constraints, Edges, FlexDirection, FlexWrap, GridAutoFlow,
     GridPlacement, GridTrack, GridTrackMax, JustifyContent, LayoutMode, Length, LengthEdges,
@@ -361,12 +361,10 @@ fn look_rows(node: &NodeDetails, rows: &mut Vec<Row>) {
     if effects.blur > 0.0 {
         rows.push(Row::Value("Blur", format!("{}px", num(effects.blur))));
     }
-    if effects
-        .filters
-        .iter()
-        .any(|Filter::Blur { vibrancy, .. }| *vibrancy > 0.0)
-    {
-        rows.push(Row::Value("Backdrop", "Blurred".into()));
+    if effects.is_glass() {
+        let (radius, vibrancy) = effects.backdrop();
+        let value = format!("{}px, vibrancy {}", num(radius), num(vibrancy));
+        rows.push(Row::Value("Backdrop blur", value));
     }
     let t = &effects.transform;
     if !t.is_identity() {

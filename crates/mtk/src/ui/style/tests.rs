@@ -121,7 +121,7 @@ fn test_frosted_glass_layout() {
         Style::new()
             .width(Size::px(720.0))
             .padding(Edges::all(22.0))
-            .backdrop_blur(0.65),
+            .backdrop_blur(28.0),
     ),));
 
     let element = View::<()>::build(&view, &mut ctx);

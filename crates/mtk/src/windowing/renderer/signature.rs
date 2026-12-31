@@ -7,7 +7,6 @@ use super::content_blur::{BlurPlan, ContentBlur, Item};
 use super::quad_batch::QuadInstance;
 use super::textures::{Textures, canvas_premultiplied_mode};
 use super::visibility::{compute_draw_opacity, focus_ring_visible};
-use crate::effects::Filter;
 use crate::render::RenderCommandKind;
 
 /// Deterministic content hash over a prepared `DrawBatch` list and all GPU
@@ -366,20 +365,8 @@ pub(super) fn group_local_signature(
                             hash_effects(&mut h, effects, c.w, c.h, &units);
                         }
                         if let Some(e) = effects {
-                            e.filters.len().hash(&mut h);
-                            for f in &e.filters {
-                                match *f {
-                                    Filter::Blur {
-                                        vibrancy,
-                                        vibrancy_darkness,
-                                        passes,
-                                    } => {
-                                        vibrancy.to_bits().hash(&mut h);
-                                        vibrancy_darkness.to_bits().hash(&mut h);
-                                        passes.to_bits().hash(&mut h);
-                                    }
-                                }
-                            }
+                            let (radius, vibrancy) = e.backdrop();
+                            (radius.to_bits(), vibrancy.to_bits()).hash(&mut h);
                         }
                         let ring = effects.map(|e| e.focus_ring).unwrap_or_default();
                         if ring.width > 0.0 && focus_ring_visible(context, node) {

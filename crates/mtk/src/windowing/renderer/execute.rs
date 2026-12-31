@@ -4,6 +4,7 @@ use super::clip::{compute_scissor_rect, intersect_scissor};
 use super::commands::DrawBatch;
 use super::content_blur;
 use super::damage::DamageRect;
+use super::glass::Backdrop;
 use super::pipelines::{Pipelines, TextureConstants};
 use super::quad_batch::{QuadBatch, SolidPushConstants, TextPushConstants};
 use super::textures::Textures;
@@ -16,17 +17,17 @@ enum ActivePipeline {
     Texture,
 }
 
-pub(super) fn execute_draw_batches<'a>(
-    render_pass: &mut wgpu::RenderPass<'a>,
+pub(super) fn execute_draw_batches(
+    render_pass: &mut wgpu::RenderPass<'_>,
     batches: &[DrawBatch],
     screen: PhysicalSize<u32>,
     damage_scissor: Option<(u32, u32, u32, u32)>,
-    pipelines: &'a Pipelines,
-    solid_bind_group: &'a wgpu::BindGroup,
-    text_bind_group: &'a wgpu::BindGroup,
-    quad_batch: &'a QuadBatch,
-    textures: &'a Textures,
-    blur_slots: &'a [content_blur::Slot],
+    pipelines: &Pipelines,
+    backdrop: Backdrop<'_>,
+    text_bind_group: &wgpu::BindGroup,
+    quad_batch: &QuadBatch,
+    textures: &Textures,
+    blur_slots: &[content_blur::Slot],
     timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
     execute_draw_batches_inner(
@@ -36,7 +37,7 @@ pub(super) fn execute_draw_batches<'a>(
         screen,
         damage_scissor,
         pipelines,
-        solid_bind_group,
+        backdrop,
         text_bind_group,
         quad_batch,
         textures,
@@ -45,18 +46,18 @@ pub(super) fn execute_draw_batches<'a>(
     );
 }
 
-pub(super) fn execute_draw_batches_inner<'a>(
-    render_pass: &mut wgpu::RenderPass<'a>,
+pub(super) fn execute_draw_batches_inner(
+    render_pass: &mut wgpu::RenderPass<'_>,
     batches: &[DrawBatch],
     cull_bounds: Option<&[[f32; 4]]>,
     screen: PhysicalSize<u32>,
     damage_scissor: Option<(u32, u32, u32, u32)>,
-    pipelines: &'a Pipelines,
-    solid_bind_group: &'a wgpu::BindGroup,
-    text_bind_group: &'a wgpu::BindGroup,
-    quad_batch: &'a QuadBatch,
-    textures: &'a Textures,
-    blur_slots: &'a [content_blur::Slot],
+    pipelines: &Pipelines,
+    backdrop: Backdrop<'_>,
+    text_bind_group: &wgpu::BindGroup,
+    quad_batch: &QuadBatch,
+    textures: &Textures,
+    blur_slots: &[content_blur::Slot],
     mut timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
 ) {
     let default_rect = damage_scissor.unwrap_or((0, 0, screen.width.max(1), screen.height.max(1)));
@@ -124,11 +125,13 @@ pub(super) fn execute_draw_batches_inner<'a>(
             DrawBatch::SolidQuads { start, count } => {
                 if active_pipeline != Some(ActivePipeline::Solid) {
                     render_pass.set_pipeline(&pipelines.solid);
-                    render_pass.set_bind_group(0, solid_bind_group, &[]);
+                    render_pass.set_bind_group(0, backdrop.bind_group, &[]);
                     render_pass.set_bind_group(1, scene_data, &[]);
                     render_pass.set_vertex_buffer(0, quad_batch.buffer.slice(..));
                     let push_constants = SolidPushConstants {
                         screen_size: [screen.width as f32, screen.height as f32],
+                        _pad: [0.0; 2],
+                        backdrop: backdrop.place,
                     };
                     render_pass.set_immediates(0, bytemuck::bytes_of(&push_constants));
                     active_pipeline = Some(ActivePipeline::Solid);

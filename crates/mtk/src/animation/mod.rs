@@ -531,10 +531,14 @@ impl Animatable for Effects {
             } else {
                 start.additional_shadows.clone()
             },
-            filters: if t >= 0.5 {
+            filters: if start.filters == end.filters {
                 end.filters.clone()
             } else {
-                start.filters.clone()
+                let ((r0, v0), (r1, v1)) = (start.backdrop(), end.backdrop());
+                vec![crate::effects::Filter::Blur {
+                    radius: (r0 + (r1 - r0) * t_f).max(0.0),
+                    vibrancy: (v0 + (v1 - v0) * t_f).max(0.0),
+                }]
             },
             blur: (start.blur + (end.blur - start.blur) * t_f).max(0.0),
             opacity: start.opacity + (end.opacity - start.opacity) * t_f,
@@ -555,6 +559,8 @@ impl Animatable for Effects {
             && self.additional_shadows == target.additional_shadows
             && (self.opacity - target.opacity).abs() < 1e-4
             && (self.blur - target.blur).abs() < 1e-3
+            && (self.backdrop().0 - target.backdrop().0).abs() < 1e-3
+            && (self.backdrop().1 - target.backdrop().1).abs() < 1e-3
             && transform_close(&self.transform, &target.transform)
     }
 }

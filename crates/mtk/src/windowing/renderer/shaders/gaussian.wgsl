@@ -1,5 +1,5 @@
 // One direction of a separable Gaussian blur, for content blurs
-// (`Style::blur`). Run twice, along x then along y. The source holds
+// (`Style::blur`) and frosted glass (`Style::backdrop_blur`). Run twice, along x then along y. The source holds
 // premultiplied colors, which blur without dark fringes.
 //
 // The target may be smaller than the source along the blur's direction
@@ -20,7 +20,9 @@ struct Params {
     src_valid: vec4<f32>,
     // The Gaussian's standard deviation, in source texels.
     sigma: f32,
-    _pad0: f32,
+    // 1 when texels past the valid part do not count, 0 when they are
+    // transparent.
+    within: f32,
     _pad1: f32,
     _pad2: f32,
 }
@@ -76,9 +78,10 @@ fn fs_main(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let b = a + 1.0;
         let wa = weight(a - c, sigma) * stride;
         let wb = weight(b - c, sigma) * stride;
-        weights += wa + wb;
         let va = valid(a);
         let vb = valid(b);
+        let counted = select(0.0, wa, va) + select(0.0, wb, vb);
+        weights += mix(wa + wb, counted, p.within);
         // Both texels: one sample between them, weighted so the filter
         // gives each its own weight. One only: that texel alone.
         var t = a + wb / max(wa + wb, 1e-12);

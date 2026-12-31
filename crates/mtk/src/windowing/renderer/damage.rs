@@ -588,11 +588,7 @@ pub(super) fn quad_draws_anything(
             || computed.border.left > 0.0);
     let draws_shadow =
         eff.box_shadow.color.a > 0.0 || eff.additional_shadows.iter().any(|s| s.color.a > 0.0);
-    let draws_vibrancy = eff.filters.iter().any(|f| {
-        let crate::effects::Filter::Blur { vibrancy, .. } = *f;
-        vibrancy > 0.0
-    });
-    draws_background || draws_border || draws_shadow || draws_vibrancy
+    draws_background || draws_border || draws_shadow || eff.is_glass()
 }
 
 #[cfg(test)]

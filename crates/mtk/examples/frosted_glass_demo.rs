@@ -1,5 +1,7 @@
 use mtk::animation::{Curve, Spring};
-use mtk::style::{AlignItems, Edges, JustifyContent, Size, Style, TextStyle, VerticalAlignment};
+use mtk::style::{
+    AlignItems, Edges, JustifyContent, PositionStrategy, Size, Style, TextStyle, VerticalAlignment,
+};
 use mtk::text_property::{Alignment, FontWeight};
 use mtk::ui::{
     EventKind, ViewEventExt, ViewStyleExt,
@@ -10,6 +12,7 @@ use mtk::{BoxShadow, clr, rgb, rgba};
 
 #[derive(Clone)]
 struct State {
+    blur: f32,
     vibrancy: f32,
     glass_theme: GlassTheme,
     panel_offset_x: f32,
@@ -24,7 +27,7 @@ enum GlassTheme {
 
 #[derive(Clone, Debug)]
 enum Message {
-    SetVibrancy(f32),
+    SetBlur(f32),
     SetTheme(GlassTheme),
     MoveLeft,
     MoveRight,
@@ -62,6 +65,7 @@ fn active_button_style(s: Style) -> Style {
 
 fn main() {
     let initial_state = State {
+        blur: 30.0,
         vibrancy: 0.65,
         glass_theme: GlassTheme::LightGlass,
         panel_offset_x: 0.0,
@@ -70,7 +74,7 @@ fn main() {
     let window = Window::with(
         initial_state,
         |state, msg: Message| match msg {
-            Message::SetVibrancy(v) => state.vibrancy = v.clamp(0.0, 1.0),
+            Message::SetBlur(r) => state.blur = r.clamp(0.0, 80.0),
             Message::SetTheme(t) => {
                 state.glass_theme = t;
                 match t {
@@ -122,7 +126,7 @@ fn main() {
                                 ..Default::default()
                             }),
                         ),
-                        text("High-performance compute texture pyramid downsampling & screen-space vibrancy").style(
+                        text("What lies behind the glass, blurred by any radius and made more vibrant").style(
                             Style::new().set_text_style(TextStyle {
                                 font_size: mtk::style::Length::Px(13.0),
                                 color: rgb!(100, 116, 139),
@@ -248,7 +252,7 @@ fn main() {
                                     ..Default::default()
                                 }),
                         ),
-                        text("Dual Kawase 5-pass compute downsample and tent upsample executing in single frame encoder.").style(
+                        text("A Gaussian blur at a fraction of the resolution, kept while nothing behind the glass changes.").style(
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
@@ -294,7 +298,7 @@ fn main() {
                                     ..Default::default()
                                 }),
                         ),
-                        text("Texture pyramid storage binding blurs across 1/2, 1/4, 1/8 resolutions smoothly.").style(
+                        text("Glass over other glass blurs that one too, and what was drawn between them.").style(
                             Style::new()
                                 .width(Size::percent(1.0))
                                 .set_text_style(TextStyle {
@@ -355,15 +359,15 @@ fn main() {
                             .style(Style::new().gap(8.0).align_items(AlignItems::Center)),
 
                             // Live status badge
-                            text(if state.vibrancy > 0.0 { "Blur Active" } else { "Blur Bypassed" }).style(
+                            text(if state.blur > 0.0 { "Blur Active" } else { "Blur Bypassed" }).style(
                                 Style::new()
                                     .padding(Edges::symmetric(10.0, 4.0))
                                     .corner_radius(6.0)
-                                    .bg_color(if state.vibrancy > 0.0 { rgba!(16, 185, 129, 40) } else { rgba!(100, 116, 139, 30) })
-                                    .border(1.0, if state.vibrancy > 0.0 { rgba!(16, 185, 129, 80) } else { rgba!(100, 116, 139, 60) })
+                                    .bg_color(if state.blur > 0.0 { rgba!(16, 185, 129, 40) } else { rgba!(100, 116, 139, 30) })
+                                    .border(1.0, if state.blur > 0.0 { rgba!(16, 185, 129, 80) } else { rgba!(100, 116, 139, 60) })
                                     .set_text_style(TextStyle {
                                         font_size: mtk::style::Length::Px(11.5),
-                                        color: if state.vibrancy > 0.0 { rgb!(5, 150, 105) } else { rgb!(100, 116, 139) },
+                                        color: if state.blur > 0.0 { rgb!(5, 150, 105) } else { rgb!(100, 116, 139) },
                                         font_weight: FontWeight::SEMI_BOLD,
                                         ..Default::default()
                                     }),
@@ -379,7 +383,7 @@ fn main() {
                         // Explanation text
                         text(
                             "Move this frosted window left or right to inspect the real-time background blurring \
-                             over the colorful cards behind it. Adjust the vibrancy stepper to increase or decrease blur intensity."
+                             over the colorful cards behind it. Use the stepper to blur more or less."
                         )
                         .style(
                             Style::new()
@@ -394,9 +398,9 @@ fn main() {
 
                         // Bottom Control Bar
                         row((
-                            // Vibrancy Stepper
+                            // Blur stepper
                             row((
-                                text("Blur Vibrancy:").style(Style::new().set_text_style(TextStyle {
+                                text("Blur radius:").style(Style::new().set_text_style(TextStyle {
                                     font_size: mtk::style::Length::Px(13.0),
                                     color: title_text_color,
                                     font_weight: FontWeight::SEMI_BOLD,
@@ -409,8 +413,8 @@ fn main() {
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
                                 }))
-                                .on_event(EventKind::Click, |s: &State| Some(Message::SetVibrancy(s.vibrancy - 0.15))),
-                                text(format!("{:.0}%", state.vibrancy * 100.0)).style(
+                                .on_event(EventKind::Click, |s: &State| Some(Message::SetBlur(s.blur - 5.0))),
+                                text(format!("{:.0} px", state.blur)).style(
                                     Style::new()
                                         .width(Size::px(52.0))
                                         .padding(Edges::symmetric(6.0, 4.0))
@@ -448,7 +452,7 @@ fn main() {
                                     font_weight: FontWeight::BOLD,
                                     ..Default::default()
                                 }))
-                                .on_event(EventKind::Click, |s: &State| Some(Message::SetVibrancy(s.vibrancy + 0.15))),
+                                .on_event(EventKind::Click, |s: &State| Some(Message::SetBlur(s.blur + 5.0))),
                             ))
                             .style(Style::new().gap(6.0).align_items(AlignItems::Center)),
 
@@ -484,6 +488,22 @@ fn main() {
                                 .align_items(AlignItems::Center)
                                 .justify_content(JustifyContent::SpaceBetween),
                         ),
+                        // Glass over glass: it blurs the panel's edge and the cards.
+                        text("Glass over glass").style(
+                            Style::new()
+                                .position(PositionStrategy::absolute().top(-60.0).left(230.0))
+                                .padding(Edges::all(28.0))
+                                .corner_radius(16.0)
+                                .bg_color(rgba!(255, 255, 255, 50))
+                                .border(1.0, rgba!(255, 255, 255, 160))
+                                .backdrop_blur(8.0)
+                                .set_text_style(TextStyle {
+                                    font_size: mtk::style::Length::Px(16.0),
+                                    color: rgb!(15, 23, 42),
+                                    font_weight: FontWeight::BOLD,
+                                    ..Default::default()
+                                }),
+                        ),
                     ))
                     .style(
                         Style::new()
@@ -494,7 +514,8 @@ fn main() {
                             .bg_color(glass_tint)
                             .border(1.5, glass_border)
                             .box_shadow(BoxShadow::new(rgba!(15, 23, 42, 40)).blur(28.0).offset(0.0, 8.0))
-                            .backdrop_blur(state.vibrancy),
+                            .backdrop_blur(state.blur)
+                            .backdrop_vibrancy(state.vibrancy),
                     ),
                 ))
                 .style(
@@ -507,6 +528,8 @@ fn main() {
                             bottom: 0.0,
                         })
                         .justify_content(JustifyContent::Center)
+                        // Up over the cards.
+                        .translate(0.0, -230.0)
                         .transition_all(200.0, Curve::spring(Spring::bouncy())),
                 ),
             ))
@@ -524,7 +547,7 @@ fn main() {
     );
 
     let attrs = WindowAttributes::new()
-        .with_title("MTK Frosted Glass (Dual Kawase Compute Blur)")
+        .with_title("MTK Frosted Glass")
         .with_size((900, 720).into());
 
     window.present_with(attrs);

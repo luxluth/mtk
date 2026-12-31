@@ -9,7 +9,6 @@ use super::scene_data::SceneData;
 use super::text_batch::RenderTextData;
 use super::textures::Textures;
 use super::visibility::compute_effective_opacity;
-use crate::effects::Filter;
 use crate::render::RenderCommandKind;
 use std::collections::HashMap;
 use winit::dpi::PhysicalSize;
@@ -357,19 +356,13 @@ pub(super) fn try_retain_and_patch_scene(
         return None;
     }
 
-    // If any node in dirty_effects has blur or backdrop_blur (vibrancy), fall back to full rebuild.
+    // If any node in dirty_effects has blur or backdrop_blur, fall back to full rebuild.
     for &n in &context.dirty_effects {
         let eff = context.effects.get(&n);
         let has_blur = eff.is_some_and(|e| e.blur > 0.0);
-        let has_vibrancy = eff.is_some_and(|e| {
-            e.filters.iter().any(|f| {
-                let Filter::Blur { vibrancy, .. } = *f;
-                vibrancy > 0.0
-            })
-        });
         // The clip of a text is in its batch, which is not patched.
         if has_blur
-            || has_vibrancy
+            || eff.is_some_and(|e| e.is_glass())
             || retained.blur_roots.contains(&n)
             || clip_looks_changed(retained, context, n)
         {

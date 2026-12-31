@@ -1,6 +1,5 @@
 //! What a node shows: its opacity, whether it is drawn at all, and its focus ring.
 
-use crate::effects::Filter;
 use crate::render::RenderCommandKind;
 
 #[inline]
@@ -98,10 +97,8 @@ pub(super) fn has_backdrop_blur(
     cmd: &crate::render::RenderCommand<'_>,
 ) -> bool {
     cmd.kind() == RenderCommandKind::DrawQuad
-        && context.effects.get(&cmd.node()).is_some_and(|e| {
-            e.filters.iter().any(|f| {
-                let Filter::Blur { vibrancy, .. } = *f;
-                vibrancy > 0.0
-            })
-        })
+        && context
+            .effects
+            .get(&cmd.node())
+            .is_some_and(|e| e.is_glass())
 }

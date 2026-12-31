@@ -1183,15 +1183,20 @@ impl Style {
     }
 
     /// Blurs what is drawn behind the box, through its background, as
-    /// frosted glass (CSS's `backdrop-filter: blur()`): `vibrancy` is how
-    /// strongly, 0 for none. The box itself and what it holds stay sharp;
-    /// to blur those, see [`Style::blur`].
-    pub fn backdrop_blur(mut self, vibrancy: f32) -> Self {
-        self.base_effects.filters.push(Filter::Blur {
-            vibrancy,
-            vibrancy_darkness: 0.2,
-            passes: 4.0,
-        });
+    /// frosted glass (CSS's `backdrop-filter: blur()`), by `radius` logical
+    /// pixels; 0 for none. The box itself and what it holds stay sharp; to
+    /// blur those, see [`Style::blur`].
+    pub fn backdrop_blur(mut self, radius: f32) -> Self {
+        *self.base_effects.backdrop_mut().0 = radius.max(0.0);
+        self.flags.insert(StyleFlags::FILTERS);
+        self
+    }
+
+    /// Makes the colors behind the box stronger, as a vibrant glass does: 0
+    /// for as they are, 1 for much stronger. Goes with
+    /// [`Style::backdrop_blur`].
+    pub fn backdrop_vibrancy(mut self, vibrancy: f32) -> Self {
+        *self.base_effects.backdrop_mut().1 = vibrancy.max(0.0);
         self.flags.insert(StyleFlags::FILTERS);
         self
     }

@@ -50,12 +50,14 @@ fn render_solid_rgba(quads: &[QuadInstance], w: u32, h: u32) -> Option<Vec<[u8; 
             usage: wgpu::BufferUsages::VERTEX,
         });
         pass.set_pipeline(&pipelines.solid);
-        pass.set_bind_group(0, &pipelines.dummy_solid_bind_group, &[]);
+        pass.set_bind_group(0, pipelines.no_backdrop().bind_group, &[]);
         set_test_clip(device, queue, pipelines, pass);
         pass.set_immediates(
             0,
             bytemuck::bytes_of(&SolidPushConstants {
                 screen_size: [w as f32, h as f32],
+                _pad: [0.0; 2],
+                backdrop: [0.0; 4],
             }),
         );
         pass.set_vertex_buffer(0, vertices.slice(..));

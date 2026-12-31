@@ -1,5 +1,4 @@
 pub(crate) mod atlas;
-pub(crate) mod blur;
 mod blur_groups;
 pub(crate) mod clip;
 mod commands;
@@ -7,6 +6,7 @@ pub(crate) mod content_blur;
 pub(crate) mod damage;
 mod damage_pass;
 mod execute;
+mod glass;
 pub(crate) mod opacity_groups;
 pub(crate) mod pipelines;
 pub(crate) mod quad_batch;
@@ -22,7 +22,6 @@ mod textures;
 mod visibility;
 
 use self::atlas::Atlas;
-use self::blur::BlurPipeline;
 use self::blur_groups::evaluate_blur_group_caches;
 use self::commands::{DrawBatch, prepare_debug_highlight, prepare_items};
 use self::content_blur::{BlurPlan, ContentBlur, Item};
@@ -31,19 +30,18 @@ use self::damage_pass::{
     collect_dirty_damage_nodes, collect_group_rects, compute_batch_bounds,
     execute_single_pass_with_damage,
 };
-use self::execute::execute_draw_batches;
+use self::glass::Glass;
 use self::pipelines::Pipelines;
 use self::quad_batch::{QuadBatch, QuadInstance};
 use self::retained::{
     RetainedScene, prepare_items_retained, try_retain_and_patch_scene, upload_quads_diff,
 };
 use self::scene::SceneTarget;
-use self::signature::batches_signature;
 use self::svg_cache::SvgRasterPool;
 use self::svg_textures::SvgRasters;
 use self::text_batch::TextBatch;
 use self::textures::{ImageSharedTexture, Textures};
-use self::visibility::{has_backdrop_blur, is_node_invisible};
+use self::visibility::is_node_invisible;
 use std::collections::HashMap;
 use std::sync::Arc;
 use winit::event_loop::OwnedDisplayHandle;
@@ -55,6 +53,8 @@ use self::blur_groups::encode_blur_groups;
 use self::clip::{css_corner_radii, transform_node_point};
 #[cfg(test)]
 use self::commands::prepare_command_slice;
+#[cfg(test)]
+use self::execute::execute_draw_batches;
 #[cfg(test)]
 use self::text_batch::RenderTextData;
 #[cfg(test)]
@@ -80,10 +80,9 @@ pub struct Renderer {
     pub surface_format: wgpu::TextureFormat,
     pub pipelines: Pipelines,
     pub atlas: Atlas,
-    pub blur: BlurPipeline,
     pub(crate) content_blur: ContentBlur,
     pub scene: SceneTarget,
-    scene_signature: Option<u64>,
+    glass: Glass,
     pub text_batch: TextBatch,
     pub quad_batch: QuadBatch,
     textures: Textures,
@@ -112,12 +111,11 @@ struct Scratch {
     items: Vec<Item>,
     /// The batches of each blurred group.
     group_batches: Vec<Vec<DrawBatch>>,
-    /// The batches drawn straight to the window, or, under frosted glass,
-    /// those from the first glass box on.
+    /// The batches drawn straight to the window.
     batches: Vec<DrawBatch>,
     batch_bounds: Vec<[f32; 4]>,
-    /// The batches behind the first frosted glass box.
-    backdrop_batches: Vec<DrawBatch>,
+    /// Those of each layer of a page with frosted glass.
+    layer_batches: Vec<Vec<DrawBatch>>,
 }
 
 /// What every way of drawing a frame needs to know about it.
@@ -277,13 +275,6 @@ impl Renderer {
             },
         );
         let atlas = Atlas::new(&device);
-        let mut blur = BlurPipeline::new(
-            &device,
-            &pipelines.solid_bind_group_layout,
-            &pipelines.texture_sampler,
-            size.width,
-            size.height,
-        );
         let content_blur = ContentBlur::new(
             &device,
             &pipelines.texture_bind_group_layout,
@@ -297,7 +288,6 @@ impl Renderer {
             size.width,
             size.height,
         );
-        blur.ensure_pass0_bind_group(&device, &scene.view, true);
         let text_batch = TextBatch::new(
             &device,
             &pipelines.text_bind_group_layout,
@@ -319,10 +309,9 @@ impl Renderer {
             surface_format,
             pipelines,
             atlas,
-            blur,
             content_blur,
             scene,
-            scene_signature: None,
+            glass: Glass::default(),
             text_batch,
             quad_batch,
             textures: Textures::default(),
@@ -581,10 +570,6 @@ impl Renderer {
         self.count_quads(&scratch.quads);
         let group_rects = collect_group_rects(self.retained.blur_plan.as_ref(), None);
         self.draw_damaged(frame, scratch, &group_rects, encoder);
-        // The damage pass drew the frame over the frosted glass backdrop.
-        if self.scene.width == self.size.width && self.scene.height == self.size.height {
-            self.scene_signature = None;
-        }
         true
     }
 
@@ -600,7 +585,7 @@ impl Renderer {
         let plan = content_blur::plan(frame.context, frame.cmds, self.size.width, self.size.height);
         scratch.quads.clear();
         if self.quad_batch.scene_data.begin_build() {
-            self.scene_signature = None;
+            self.glass.invalidate();
         }
         scratch.items.clear();
         for batches in &mut scratch.group_batches {
@@ -614,15 +599,13 @@ impl Renderer {
             }
         }
 
-        let first_glass = top_items(plan.as_ref(), &scratch.items)
-            .iter()
-            .position(|item| match *item {
-                Item::Cmd(i) => has_backdrop_blur(frame.context, &frame.cmds[i]),
-                Item::Group(_) => false,
-            });
-        match first_glass {
-            Some(first) => self.draw_frosted_glass(frame, plan.as_ref(), first, scratch, encoder),
-            None => self.draw_single_pass(frame, plan, scratch, encoder),
+        let items = top_items(plan.as_ref(), &scratch.items);
+        let layers = glass::layers(frame.context, frame.cmds, plan.as_ref(), items, self.size);
+        if layers.is_empty() {
+            self.glass.release();
+            self.draw_single_pass(frame, plan, scratch, encoder);
+        } else {
+            self.draw_frosted_glass(frame, plan.as_ref(), &layers, scratch, encoder);
         }
     }
 
@@ -708,33 +691,35 @@ impl Renderer {
                 .finish_build(frame.context, plan, self.size, self.resource_topology_rev);
         }
         self.draw_damaged(frame, scratch, &group_rects, encoder);
-        self.scene_signature = None;
     }
 
-    /// Draws a scene with frosted glass: what is behind the first glass box
-    /// (the draw list's item `first_glass`) goes to a texture, which is
-    /// blurred, then the window gets that texture and the rest over it. The
-    /// texture is kept while nothing behind the glass changes.
+    /// Draws a scene with frosted glass (see [`glass`]).
     fn draw_frosted_glass(
         &mut self,
         frame: &Frame<'_>,
         plan: Option<&BlurPlan>,
-        first_glass: usize,
+        layers: &[glass::Layer],
         scratch: &mut Scratch,
         encoder: &mut wgpu::CommandEncoder,
     ) {
         self.retained.valid = false;
         self.damage.invalidate();
 
-        scratch.backdrop_batches.clear();
-        scratch.batches.clear();
-        let (behind, front) = top_items(plan, &scratch.items).split_at(first_glass);
-        for (items, batches) in [
-            (behind, &mut scratch.backdrop_batches),
-            (front, &mut scratch.batches),
-        ] {
+        let Scratch {
+            quads,
+            items,
+            group_batches,
+            layer_batches,
+            ..
+        } = scratch;
+        let items = top_items(plan, items);
+        layer_batches.resize_with(layers.len() + 1, Vec::new);
+        for (i, batches) in layer_batches.iter_mut().enumerate() {
+            let start = i.checked_sub(1).map_or(0, |i| layers[i].first);
+            let end = layers.get(i).map_or(items.len(), |next| next.first);
+            batches.clear();
             prepare_items(
-                items,
+                &items[start..end],
                 None,
                 frame.cmds,
                 plan,
@@ -744,142 +729,34 @@ impl Renderer {
                 &self.textures,
                 frame.context,
                 &mut self.quad_batch.scene_data,
-                &mut scratch.quads,
+                quads,
                 batches,
             );
         }
-        prepare_debug_highlight(frame.context, &mut scratch.quads, &mut scratch.batches);
-        self.upload_quads(&scratch.quads);
-        self.draw_blur_groups(encoder, plan, &scratch.group_batches);
+        prepare_debug_highlight(frame.context, quads, &mut layer_batches[layers.len()]);
+        self.upload_quads(quads);
+        self.draw_blur_groups(encoder, plan, group_batches);
 
-        self.resize_backdrop();
-        let signature = batches_signature(
-            (self.size.width as u64) << 32 | self.size.height as u64,
-            &scratch.backdrop_batches,
-            &scratch.quads,
-            &self.text_batch.scratch_instances,
-            self.atlas.generation,
-            &self.textures,
-            &self.content_blur.slots,
-        );
-        if !self.no_cache && self.scene_signature == Some(signature) {
-            self.timings.backdrop_cached = true;
-        } else {
-            self.draw_backdrop(&scratch.backdrop_batches, encoder);
-            self.scene_signature = Some(signature);
-        }
-        self.draw_over_backdrop(frame.view, &scratch.batches, encoder);
-    }
-
-    /// Makes the backdrop's texture and its blurred copies as large as the
-    /// window.
-    fn resize_backdrop(&mut self) {
-        let scene_resized = self.scene.resize(
-            &self.device,
-            &self.pipelines.texture_bind_group_layout,
-            &self.pipelines.texture_sampler,
-            self.size.width,
-            self.size.height,
-        );
-        let blur_resized = self.blur.resize(
-            &self.device,
-            &self.pipelines.solid_bind_group_layout,
-            &self.pipelines.texture_sampler,
-            self.size.width,
-            self.size.height,
-        );
-        let resized = scene_resized || blur_resized;
-        if resized {
-            self.scene_signature = None;
-        }
-        self.blur
-            .ensure_pass0_bind_group(&self.device, &self.scene.view, resized);
-    }
-
-    /// Draws `batches` into the backdrop's texture, then blurs it.
-    fn draw_backdrop(&mut self, batches: &[DrawBatch], encoder: &mut wgpu::CommandEncoder) {
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Scene Background Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("scene pass")),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            execute_draw_batches(
-                &mut pass,
-                batches,
-                self.size,
-                None,
-                &self.pipelines,
-                &self.pipelines.dummy_solid_bind_group,
-                &self.text_batch.bind_group,
-                &self.quad_batch,
-                &self.textures,
-                &self.content_blur.slots,
-                self.gpu_timer.as_mut(),
-            );
-        }
-        // 5-pass dual Kawase blur, in compute.
-        self.blur
-            .execute(encoder, self.size.width, self.size.height);
-    }
-
-    /// Draws the sharp backdrop to the window, then `batches` over it.
-    fn draw_over_backdrop(
-        &mut self,
-        view: &wgpu::TextureView,
-        batches: &[DrawBatch],
-        encoder: &mut wgpu::CommandEncoder,
-    ) {
-        let blurred_backdrop = self
-            .blur
-            .solid_bind_group()
-            .unwrap_or(&self.pipelines.dummy_solid_bind_group);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Surface Foreground Pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    // The backdrop covers the whole window.
-                    load: wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() }),
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: self.gpu_timer.as_mut().map(|t| t.pass("foreground pass")),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_scissor_rect(0, 0, self.size.width.max(1), self.size.height.max(1));
-        pass.set_pipeline(&self.pipelines.blit);
-        pass.set_bind_group(0, &self.scene.blit_bind_group, &[]);
-        pass.draw(0..3, 0..1);
-        if let Some(timer) = self.gpu_timer.as_mut() {
-            timer.mark(&mut pass, "scene blit");
-        }
-        execute_draw_batches(
-            &mut pass,
-            batches,
-            self.size,
-            None,
-            &self.pipelines,
-            blurred_backdrop,
-            &self.text_batch.bind_group,
-            &self.quad_batch,
-            &self.textures,
-            &self.content_blur.slots,
+        let sources = glass::Sources {
+            device: &self.device,
+            pipelines: &self.pipelines,
+            content_blur: &self.content_blur,
+            text_bind_group: &self.text_batch.bind_group,
+            text_instances: &self.text_batch.scratch_instances,
+            atlas_generation: self.atlas.generation,
+            quad_batch: &self.quad_batch,
+            quads,
+            textures: &self.textures,
+            screen: self.size,
+            no_cache: self.no_cache,
+        };
+        self.timings.backdrop_cached = self.glass.draw(
+            encoder,
+            &sources,
+            &mut self.scene,
+            frame.view,
+            layers,
+            layer_batches,
             self.gpu_timer.as_mut(),
         );
     }

@@ -274,19 +274,17 @@ impl BoxShadow {
 
 #[derive(Clone, Debug, PartialEq, Copy)]
 pub enum Filter {
-    Blur {
-        vibrancy: f32,
-        vibrancy_darkness: f32,
-        passes: f32,
-    },
+    /// Frosted glass: blurs what is drawn behind the box, by `radius` logical
+    /// pixels (the Gaussian's standard deviation, as in CSS), and makes its
+    /// colors stronger by `vibrancy`, 0 for as they are.
+    Blur { radius: f32, vibrancy: f32 },
 }
 
 impl Filter {
     pub fn classic_blur() -> Self {
         Filter::Blur {
+            radius: 30.0,
             vibrancy: 0.4,
-            vibrancy_darkness: 0.2,
-            passes: 4.0,
         }
     }
 }
@@ -525,6 +523,34 @@ impl Default for Effects {
 }
 
 impl Effects {
+    /// The radius and the vibrancy of the frosted glass, both 0 for none.
+    pub(crate) fn backdrop(&self) -> (f32, f32) {
+        let Some(Filter::Blur { radius, vibrancy }) = self.filters.last() else {
+            return (0.0, 0.0);
+        };
+        (radius.max(0.0), vibrancy.max(0.0))
+    }
+
+    /// Whether the box shows what is behind it as frosted glass.
+    pub(crate) fn is_glass(&self) -> bool {
+        let (radius, vibrancy) = self.backdrop();
+        radius > 0.0 || vibrancy > 0.0
+    }
+
+    /// The frosted glass, to change it.
+    pub(crate) fn backdrop_mut(&mut self) -> (&mut f32, &mut f32) {
+        if self.filters.is_empty() {
+            self.filters.push(Filter::Blur {
+                radius: 0.0,
+                vibrancy: 0.0,
+            });
+        }
+        let Some(Filter::Blur { radius, vibrancy }) = self.filters.last_mut() else {
+            unreachable!("one was just added");
+        };
+        (radius, vibrancy)
+    }
+
     /// Returns whether two `Effects` produce identical rendering, ignoring
     /// style-merge metadata (`explicit_opacity`, `transform_parts`).
     pub fn visually_eq(&self, other: &Self) -> bool {

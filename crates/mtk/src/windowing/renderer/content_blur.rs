@@ -454,14 +454,17 @@ pub(crate) fn composite_immediate(
 /// The parameters of one blur pass (see `shaders/gaussian.wgsl`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
-struct BlurParams {
-    src_origin: [f32; 2],
-    src_scale: [f32; 2],
-    src_size: [f32; 2],
-    dir: [f32; 2],
-    src_valid: [f32; 4],
-    sigma: f32,
-    _pad: [f32; 3],
+pub(super) struct BlurParams {
+    pub src_origin: [f32; 2],
+    pub src_scale: [f32; 2],
+    pub src_size: [f32; 2],
+    pub dir: [f32; 2],
+    pub src_valid: [f32; 4],
+    pub sigma: f32,
+    /// 1 when what lies past `src_valid` does not count, 0 when it is
+    /// transparent.
+    pub within: f32,
+    pub _pad: [f32; 2],
 }
 
 const _: () = assert!(std::mem::size_of::<BlurParams>() == 64);
@@ -542,7 +545,7 @@ impl Target {
     /// A target of at least `w` × `h`, this one if it is large enough.
     /// Returns `true` when the texture had to be allocated or grown.
     #[allow(clippy::too_many_arguments)]
-    fn ensure(
+    pub(super) fn ensure(
         current: &mut Option<Self>,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
@@ -857,7 +860,6 @@ impl ContentBlur {
         let out = slot.out();
         let [x, y, w, h] = group.bounds;
         let k = group.downscale as f32;
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
         // Along x, from the group's place in the scratch texture (all of it
         // this group's), reduced along x. A sigma of 0 copies.
         let from_scratch = BlurParams {
@@ -867,14 +869,14 @@ impl ContentBlur {
             dir: [1.0, 0.0],
             src_valid: [x as f32, y as f32, (x + w) as f32, (y + h) as f32],
             sigma: group.sigma,
-            _pad: [0.0; 3],
+            within: 0.0,
+            _pad: [0.0; 2],
         };
         let mut passes = Vec::with_capacity(2);
         if group.sigma > 0.0 {
             let tmp = slot.tmp();
             let (tmp_w, tmp_h) = group.tmp_size();
-            let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
-            passes.push((scratch, tmp, (tmp_w, tmp_h), load, from_scratch, "blur x"));
+            passes.push((scratch, tmp, (tmp_w, tmp_h), from_scratch, "blur x"));
             // Along y, from the used part of `tmp`, reduced along y.
             let from_tmp = BlurParams {
                 src_origin: [0.0, 0.0],
@@ -884,33 +886,58 @@ impl ContentBlur {
                 src_valid: [0.0, 0.0, tmp_w as f32, tmp_h as f32],
                 ..from_scratch
             };
-            passes.push((tmp, out, group.out_size(), clear, from_tmp, "blur y"));
+            passes.push((tmp, out, group.out_size(), from_tmp, "blur y"));
         } else {
-            passes.push((scratch, out, (w, h), clear, from_scratch, "group copy"));
+            passes.push((scratch, out, (w, h), from_scratch, "group copy"));
         }
-        for (src, dst, (w, h), load, params, label) in passes {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Content Blur Pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &dst.view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: timer.as_deref_mut().map(|t| t.pass(label)),
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_scissor_rect(0, 0, w.min(dst.width), h.min(dst.height));
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &src.bind_group, &[]);
-            pass.set_immediates(0, bytemuck::bytes_of(&params));
-            pass.draw(0..3, 0..1);
+        for (src, dst, size, params, label) in passes {
+            let src = &src.bind_group;
+            self.pass(
+                encoder,
+                src,
+                dst,
+                size,
+                &params,
+                label,
+                timer.as_deref_mut(),
+            );
         }
+    }
+
+    /// Blurs `src` in one direction into the `w` × `h` top-left corner of
+    /// `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::BindGroup,
+        dst: &Target,
+        (w, h): (u32, u32),
+        params: &BlurParams,
+        label: &'static str,
+        timer: Option<&mut crate::windowing::frame_stats::GpuTimer>,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Content Blur Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &dst.view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: timer.map(|t| t.pass(label)),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_scissor_rect(0, 0, w.min(dst.width), h.min(dst.height));
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, src, &[]);
+        pass.set_immediates(0, bytemuck::bytes_of(params));
+        pass.draw(0..3, 0..1);
     }
 }
 
