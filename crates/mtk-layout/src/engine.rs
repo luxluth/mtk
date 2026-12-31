@@ -750,16 +750,19 @@ impl LayoutEngine {
         }
     }
 
+    /// Lays the tree out again if anything calls for it, and returns whether it
+    /// did.
     pub fn compute_layout<F>(
         &mut self,
         viewport_width: f32,
         viewport_height: f32,
         mut measure_text: F,
-    ) where
+    ) -> bool
+    where
         F: FnMut(NodeId, &str, Option<&dyn std::any::Any>, f32, f32) -> TextMetrics,
     {
         if self.root.is_none() {
-            return;
+            return false;
         }
 
         // Viewport and `rem` lengths change with the units, dirty or not.
@@ -772,7 +775,7 @@ impl LayoutEngine {
         }
 
         if self.dirties.is_empty() {
-            return;
+            return false;
         }
 
         // Nodes marked dirty since the last layout come first in `dirties`: pass 1
@@ -781,7 +784,7 @@ impl LayoutEngine {
         let tree_changed = self.layout_order_dirty || self.layout_order.is_empty();
         self.ensure_layout_order();
         if self.layout_order.is_empty() {
-            return;
+            return false;
         }
 
         // PASS 1: Dirty Propagation
@@ -843,6 +846,7 @@ impl LayoutEngine {
         // PASS 6: Clear dirties
         self.dirties.clear();
         self.render_list_dirty = true;
+        true
     }
 
     /// Pass 5.75: puts the edges of every box laid out on the device-pixel

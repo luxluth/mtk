@@ -1307,11 +1307,18 @@ impl Context {
         // Text shapes its font size against the same units as the layout.
         self.text_context.lock().unwrap().units =
             self.layout.units(viewport_width, viewport_height);
+        if self.run_layout(viewport_width, viewport_height) && self.clamp_scroll_offsets() {
+            self.run_layout(viewport_width, viewport_height);
+        }
+    }
+
+    /// Lays the tree out if anything calls for it. Returns whether it did.
+    fn run_layout(&mut self, viewport_width: f32, viewport_height: f32) -> bool {
         let mut layout = std::mem::take(&mut self.layout);
         let mut sizing_func = self.text_sizing_func.take();
         let text_context = self.text_context.clone();
 
-        layout.compute_layout(
+        let laid_out = layout.compute_layout(
             viewport_width,
             viewport_height,
             |node_id, text, userdata, avail_w, avail_h| {
@@ -1353,114 +1360,46 @@ impl Context {
 
         self.layout = layout;
         self.text_sizing_func = sizing_func;
-
-        self.clamp_scroll_offsets(viewport_width, viewport_height);
+        laid_out
     }
 
-    fn clamp_scroll_offsets(&mut self, viewport_width: f32, viewport_height: f32) {
-        if self.layout.layout_order.is_empty() {
-            return;
-        }
-
-        let nodes: Vec<Node> = self.layout.layout_order.iter().map(|&n| Node(n)).collect();
-
+    /// Brings back the scroll offsets that go past their content. Returns
+    /// whether there were any.
+    fn clamp_scroll_offsets(&mut self) -> bool {
         let mut any_clamped = false;
-        for node in nodes {
-            if !node.is_valid() {
-                continue;
-            }
-
+        for i in 0..self.layout.layout_order.len() {
+            let id = self.layout.layout_order[i];
             // Borrowed, not cloned: this runs for every node after each layout.
-            if let Some((overflow, scroll)) = self
-                .layout
-                .get_constraints(node.0)
-                .map(|c| (c.overflow, c.scroll))
-            {
-                let is_scrollable_y =
-                    overflow == crate::Overflow::Scroll || overflow == crate::Overflow::Auto;
-                let is_scrollable_x = overflow == crate::Overflow::Scroll
-                    || overflow == crate::Overflow::Auto
-                    || overflow == crate::Overflow::Hidden;
-
-                if (is_scrollable_y || is_scrollable_x)
-                    && let Some(computed) = node.get_computed(self)
-                {
-                    let content_h = node.compute_content_height(self);
-                    let max_scroll_y = (content_h - computed.h).max(0.0);
-
-                    let content_w = computed.content_w.max(computed.w);
-                    let max_scroll_x = (content_w - computed.w).max(0.0);
-
-                    let mut new_y = scroll.y;
-                    let mut new_x = scroll.x;
-
-                    if is_scrollable_y && new_y > max_scroll_y {
-                        new_y = max_scroll_y;
-                    }
-                    if is_scrollable_x && new_x > max_scroll_x {
-                        new_x = max_scroll_x;
-                    }
-
-                    if (new_y - scroll.y).abs() > 0.001 || (new_x - scroll.x).abs() > 0.001 {
-                        node.update_constraints(self, |c| {
-                            c.scroll.y = new_y;
-                            c.scroll.x = new_x;
-                        });
-                        any_clamped = true;
-                    }
+            let Some(constraints) = self.layout.get_constraints(id) else {
+                continue;
+            };
+            let (scrolls_x, scrolls_y) = match constraints.overflow {
+                crate::Overflow::Scroll | crate::Overflow::Auto => (true, true),
+                crate::Overflow::Hidden => (true, false),
+                crate::Overflow::Visible => continue,
+            };
+            let scroll = constraints.scroll;
+            let Some(computed) = self.layout.get_computed(id) else {
+                continue;
+            };
+            let clamp = |scrolls: bool, offset: f32, content: f32, size: f32| {
+                if scrolls {
+                    offset.min((content - size).max(0.0))
+                } else {
+                    offset
                 }
+            };
+            let x = clamp(scrolls_x, scroll.x, computed.content_w, computed.w);
+            let y = clamp(scrolls_y, scroll.y, computed.content_h, computed.h);
+            if (y - scroll.y).abs() > 0.001 || (x - scroll.x).abs() > 0.001 {
+                Node(id).update_constraints(self, |c| {
+                    c.scroll.x = x;
+                    c.scroll.y = y;
+                });
+                any_clamped = true;
             }
         }
-
-        if any_clamped {
-            let mut layout = std::mem::take(&mut self.layout);
-            let mut sizing_func = self.text_sizing_func.take();
-            let text_context = self.text_context.clone();
-
-            layout.compute_layout(
-                viewport_width,
-                viewport_height,
-                |node_id, text, userdata, avail_w, avail_h| {
-                    if let Some(func) = sizing_func.as_mut() {
-                        let out = func(self, Node(node_id), text, userdata, avail_w, avail_h);
-                        crate::layout::TextMetrics {
-                            width: out.computed_width,
-                            height: out.computed_height,
-                            baseline_offset: out.baseline_offset,
-                        }
-                    } else {
-                        let default_style = TextStyle::default();
-                        let (style, spans) = if let Some(info) =
-                            userdata.and_then(|u| u.downcast_ref::<crate::TextRenderInfo>())
-                        {
-                            (&info.style, &info.spans[..])
-                        } else if let Some(style) =
-                            userdata.and_then(|u| u.downcast_ref::<TextStyle>())
-                        {
-                            (style, &[][..])
-                        } else {
-                            (&default_style, &[][..])
-                        };
-                        let out = crate::text::measure_text(
-                            text,
-                            style,
-                            avail_w,
-                            avail_h,
-                            &text_context,
-                            spans,
-                        );
-                        crate::layout::TextMetrics {
-                            width: out.computed_width,
-                            height: out.computed_height,
-                            baseline_offset: out.baseline_offset,
-                        }
-                    }
-                },
-            );
-
-            self.layout = layout;
-            self.text_sizing_func = sizing_func;
-        }
+        any_clamped
     }
 
     /// Flattens the layout hierarchy into a Z-sorted render command queue clipped to `viewport`.
