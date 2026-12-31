@@ -409,7 +409,7 @@ where
     fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
         let messages_start = Instant::now();
         self.process_pending_messages();
-        self.frame_stats.add_event(messages_start.elapsed());
+        self.add_event_time(messages_start.elapsed());
         #[cfg(feature = "accessibility")]
         self.process_a11y_events();
         self.process_clipboard_requests(event_loop);
@@ -739,7 +739,7 @@ where
         }
 
         if let Some(start) = event_start {
-            self.frame_stats.add_event(start.elapsed());
+            self.add_event_time(start.elapsed());
         }
 
         self.process_clipboard_requests(event_loop);

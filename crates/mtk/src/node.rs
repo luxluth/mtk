@@ -359,6 +359,28 @@ impl Node {
         ctxt.dirty_text.insert(*self);
     }
 
+    /// Shows `text` with `info`, and does no more than what changed calls for:
+    /// a caret that moves does not lay the page out again.
+    pub(crate) fn sync_text_info(
+        &self,
+        ctxt: &mut Context,
+        text: &str,
+        info: crate::TextRenderInfo,
+    ) {
+        if ctxt.layout.get_text(self.0) != Some(text) {
+            self.set_text_with_userdata(ctxt, text, info);
+            return;
+        }
+        let old = self.get_text_userdata::<crate::TextRenderInfo>(ctxt);
+        if old == Some(&info) {
+            return;
+        }
+        let relayout =
+            old.is_none_or(|old| old.style.layout_differs(&info.style) || old.spans != info.spans);
+        ctxt.layout.set_text_userdata_only(self.0, info, relayout);
+        ctxt.dirty_text.insert(*self);
+    }
+
     /// Synchronizes `target` onto a plain text node (one without [`crate::TextRenderInfo`])
     /// without reallocating its text string, marking layout dirty only when
     /// geometry-affecting fields actually changed.

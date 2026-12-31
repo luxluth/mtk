@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EditSnapshot {
     text: String,
@@ -141,15 +143,15 @@ impl Editor {
 
     /// Returns the text to be displayed on screen, which includes any active IME preedit text
     /// temporarily inserted at the cursor position.
-    pub fn display_text(&self) -> String {
+    pub fn display_text(&self) -> Cow<'_, str> {
         if let Some((preedit_text, _)) = &self.ime_preedit {
             let mut display = String::with_capacity(self.text.len() + preedit_text.len());
             display.push_str(&self.text[..self.cursor]);
             display.push_str(preedit_text);
             display.push_str(&self.text[self.cursor..]);
-            display
+            display.into()
         } else {
-            self.text.clone()
+            self.text.as_str().into()
         }
     }
 

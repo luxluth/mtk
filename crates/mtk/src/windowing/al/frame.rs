@@ -18,6 +18,12 @@ where
     V: View<S>,
     V::Message: 'static + Send,
 {
+    /// Counts time spent between two frames as the next one's.
+    pub(super) fn add_event_time(&mut self, took: Duration) {
+        self.frame_stats.add_event(took);
+        self.context.time_between_frames += took;
+    }
+
     /// Answers a redraw request. Returns `false` when nothing changed on
     /// screen, and the last frame stays.
     pub(super) fn draw_frame(&mut self, window: &dyn WinitWindow) -> bool {
@@ -96,6 +102,7 @@ where
                     &stages,
                     None,
                 );
+                self.context.time_between_frames = Duration::ZERO;
                 return false;
             }
             self.force_redraw = false;
@@ -114,6 +121,10 @@ where
 
         #[cfg(feature = "accessibility")]
         self.update_accessibility();
+
+        let between = std::mem::take(&mut self.context.time_between_frames);
+        self.context.last_frame_time =
+            (between + frame_start.elapsed()).saturating_sub(debug_time + render_timings.acquire);
 
         if self.frame_stats.enabled() {
             let work = frame_start.elapsed() - debug_time;

@@ -138,7 +138,7 @@ impl InputText {
                 ph_style.color.a
             };
             ph_style.color.a = base_alpha * 0.45;
-            (ph.clone(), ph_style)
+            (ph.as_str().into(), ph_style)
         } else {
             (display_text, base_text_style)
         };
@@ -169,17 +169,9 @@ impl InputText {
             spans: Vec::new(),
         };
 
-        let current_text = element.node.get_text(ctx);
-        let current_info = element.node.get_text_userdata::<TextRenderInfo>(ctx);
-
-        let needs_update =
-            current_text != Some(&text_to_render) || current_info != Some(&render_info);
-
-        if needs_update {
-            element
-                .node
-                .set_text_with_userdata(ctx, &text_to_render, render_info);
-        }
+        element
+            .node
+            .sync_text_info(ctx, &text_to_render, render_info);
 
         let mut a11y_info = AccessibleInfo::new(accesskit::Role::TextInput)
             .with_value(element.editor.text())

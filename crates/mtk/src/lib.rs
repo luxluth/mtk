@@ -172,6 +172,9 @@ pub struct Context {
     pub images: RefCell<HashMap<Node, (ImageData, ObjectFit)>>,
     pub svgs: RefCell<HashMap<Node, (SvgData, ObjectFit)>>,
     pub dt: f32,
+    pub(crate) last_frame_time: std::time::Duration,
+    /// Spent on events and messages since the last frame.
+    pub(crate) time_between_frames: std::time::Duration,
     pub node_sources: HashMap<Node, SourceLocation>,
     pub(crate) style_edits: debugger::edit::StyleEdits,
     pub highlight_node: Option<Node>,
@@ -297,6 +300,8 @@ impl Context {
             images: RefCell::new(HashMap::new()),
             svgs: RefCell::new(HashMap::new()),
             dt: 0.016,
+            last_frame_time: Default::default(),
+            time_between_frames: Default::default(),
             node_sources: HashMap::new(),
             style_edits: Default::default(),
             highlight_node: None,
@@ -548,6 +553,13 @@ impl Context {
     /// Returns the elapsed delta time in seconds from the most recent frame tick.
     pub fn dt(&self) -> f32 {
         self.dt
+    }
+
+    /// How long the last frame drawn took on the main thread, with the events
+    /// and messages handled since the one before. Waiting for the screen does
+    /// not count.
+    pub fn last_frame_time(&self) -> std::time::Duration {
+        self.last_frame_time
     }
 
     /// Sets the focused node to `node` and requests a window redraw.

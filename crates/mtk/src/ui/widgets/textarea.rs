@@ -116,15 +116,19 @@ impl TextArea {
         };
         element
             .node
-            .set_text_with_userdata(ctx, &element.editor.display_text(), render_info);
+            .sync_text_info(ctx, &element.editor.display_text(), render_info);
 
+        // Its text is all that changes: it is copied only then.
+        if let Some(told) = ctx.get_accessible(element.node)
+            && told.value.as_deref() == Some(element.editor.text())
+        {
+            return;
+        }
         let a11y_info = AccessibleInfo::new(accesskit::Role::MultilineTextInput)
             .with_value(element.editor.text())
             .with_action(accesskit::Action::Focus)
             .with_action(accesskit::Action::SetValue);
-        if ctx.get_accessible(element.node) != Some(&a11y_info) {
-            ctx.set_accessible(element.node, a11y_info);
-        }
+        ctx.set_accessible(element.node, a11y_info);
     }
 }
 
@@ -948,5 +952,41 @@ mod tests {
                 assert!((h - needed).abs() < 2.0, "{width} {padding}: {h} {needed}");
             }
         }
+    }
+
+    /// A frame, a caret that moves and a selection do not lay the page out
+    /// again; a letter does.
+    #[test]
+    fn test_only_edits_lay_out() {
+        let mut ctx = Context::new();
+        let view = text_area();
+        let mut element = view.build(&mut ctx);
+        let node = element.node;
+        ctx.root_attach(node);
+        ctx.request_focus(node);
+        let state = "some words\nand more".to_string();
+        let mut send = |event, ctx: &mut Context| {
+            let edited = view.handle_event(&mut element, &state, event, ctx).1;
+            let lays_out = ctx.has_dirties();
+            let draws = ctx.dirty_text.contains(&node);
+            ctx.compute_layout(300.0, 200.0);
+            ctx.dirty_text.clear();
+            (edited.is_some(), lays_out, draws)
+        };
+        let key = |key| Event::KeyboardInput {
+            event: crate::ui::KeyEvent::new(key, winit::event::ElementState::Pressed),
+            is_synthetic: false,
+        };
+        let tick = || Event::Tick { dt: 0.016 };
+        send(tick(), &mut ctx);
+        assert_eq!(send(tick(), &mut ctx), (false, false, false));
+        let left = key(Key::Named(NamedKey::ArrowLeft));
+        assert_eq!(send(left, &mut ctx), (false, false, true));
+        ctx.modifiers = winit::keyboard::ModifiersState::CONTROL;
+        let all = key(Key::Character("a".into()));
+        assert_eq!(send(all, &mut ctx), (false, false, true));
+        ctx.modifiers = Default::default();
+        let typed = Event::Ime(Ime::Commit("x".into()));
+        assert_eq!(send(typed, &mut ctx), (true, true, true));
     }
 }
