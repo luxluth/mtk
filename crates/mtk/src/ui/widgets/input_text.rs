@@ -8,11 +8,17 @@ use crate::ui::{Event, View};
 use crate::{Context, Node, TextRenderInfo, TextStyle, rgb};
 use winit::keyboard::{Key, NamedKey};
 
+/// How wide an input is, without its padding, when nothing else says so.
+const DEFAULT_WIDTH: f32 = 150.0;
+
 /// A single-line text input widget with built-in cursor, selection, and auto-scroll support.
 ///
 /// [InputText] maps to a [String] state and emits [String] messages whenever the user types
 /// or modifies the text. It should typically be wrapped in an `adapt` call to map its local
 /// string state to your global application state.
+///
+/// Its text does not size it: without a width, an input is 150 pixels wide and
+/// its padding, and scrolls to the caret.
 pub struct InputText {
     pub(crate) captures_tab: bool,
     pub(crate) placeholder: Option<String>,
@@ -251,6 +257,7 @@ impl View<String> for InputText {
         node.update_constraints(ctx, |c| {
             c.overflow = crate::style::Overflow::Hidden;
         });
+        ctx.layout.set_text_width(node.0, Some(DEFAULT_WIDTH));
 
         self.apply_custom_style(ctx, node);
 
@@ -861,5 +868,57 @@ mod tests {
             .unwrap();
         assert_eq!(info.style.color, white);
         widget.teardown(&mut ctx, &mut element);
+    }
+
+    /// However an input is sized, a long text scrolls in it and leaves its
+    /// width alone.
+    #[test]
+    fn test_input_scrolls_instead_of_growing() {
+        use crate::style::FlexDirection::{self, Column, Row};
+        let base = || Style::new().padding(Edges::symmetric(6.0, 0.0));
+        let setups: [(&str, FlexDirection, Style, f32); 8] = [
+            ("unset", Row, base(), 162.0),
+            ("unset", Column, base(), 162.0),
+            ("grow", Row, base().flex_grow(1.0), 200.0),
+            ("shrink", Column, base().flex_shrink(1.0), 162.0),
+            ("fill", Row, base().width(Size::Fill), 200.0),
+            ("percent", Column, base().width(Size::percent(1.0)), 200.0),
+            ("max", Row, base().max_width(100.0), 100.0),
+            ("fixed", Row, base().width(Size::px(80.0)), 80.0),
+        ];
+        for (name, direction, style, width) in setups {
+            let mut ctx = Context::new();
+            let root = ctx.create_node();
+            Style::new()
+                .width(Size::px(200.0))
+                .height(Size::px(60.0))
+                .flex_direction(direction)
+                .apply_to_node(&mut ctx, root);
+            ctx.root_attach(root);
+            let view = input_text().style(style);
+            let mut element = view.build(&mut ctx);
+            let node = element.node;
+            root.append(&mut ctx, node);
+            ctx.request_focus(node);
+            ctx.compute_layout(400.0, 200.0);
+            let mut state = String::new();
+            for _ in 0..8 {
+                let typed = Event::Ime(winit::event::Ime::Commit("wide words ".to_string()));
+                let (_, text) = view.handle_event(&mut element, &state, typed, &mut ctx);
+                state = text.unwrap();
+                ctx.compute_layout(400.0, 200.0);
+            }
+            let computed = node.get_computed(&ctx).unwrap();
+            assert_eq!(computed.w, width, "{name}, {direction:?}");
+            // To the end, where the caret is.
+            let scroll = node.get_constraints(&ctx).unwrap().scroll.x;
+            let end = computed.content_w - computed.w;
+            assert!(end > 100.0, "{name}, {direction:?}: {end}");
+            assert!(
+                (scroll - end).abs() < 1.5,
+                "{name}, {direction:?}: {scroll} {end}"
+            );
+            view.teardown(&mut ctx, &mut element);
+        }
     }
 }

@@ -256,6 +256,7 @@ where
         let measure_text = &mut *self.measure_text;
         let style = engine.taffy.styles.get(id).expect("leaf has a taffy style");
         let texts = &mut engine.texts;
+        let text_width = engine.text_widths.get(id).copied();
         // Taffy also passes heights it derived from an earlier measurement of the
         // same text: only a height the node's style sets is a real constraint.
         let style_sets_height = engine
@@ -283,7 +284,7 @@ where
                 let metrics =
                     LayoutEngine::measure_text_cached(texts, id, avail_w, avail_h, measure_text);
                 taffy::Size {
-                    width: known.width.unwrap_or(metrics.width),
+                    width: known.width.or(text_width).unwrap_or(metrics.width),
                     height: known.height.unwrap_or(metrics.height),
                 }
             },

@@ -25,6 +25,8 @@ pub struct LayoutEngine {
     pub computed: SparseSet<Computed>,
     pub dirties: SparseSet<()>,
     pub texts: SparseSet<TextNode>,
+    /// See [`LayoutEngine::set_text_width`].
+    pub(crate) text_widths: SparseSet<f32>,
     pub grids: SparseSet<GridTemplate>,
     /// Each transformed node's own transform (see [`LayoutEngine::set_transform`]).
     pub transforms: SparseSet<NodeTransform>,
@@ -72,6 +74,7 @@ impl LayoutEngine {
             computed: SparseSet::new(),
             dirties: SparseSet::new(),
             texts: SparseSet::new(),
+            text_widths: SparseSet::new(),
             grids: SparseSet::new(),
             transforms: SparseSet::new(),
             world_transforms: SparseSet::new(),
@@ -155,6 +158,7 @@ impl LayoutEngine {
         self.computed.remove(node);
         self.dirties.remove(node);
         self.texts.remove(node);
+        self.text_widths.remove(node);
         self.grids.remove(node);
         self.transforms.remove(node);
         self.world_transforms.remove(node);
@@ -591,6 +595,29 @@ impl LayoutEngine {
                 self.set_dirty(node);
             }
         }
+    }
+
+    /// Makes the text of `node` count as `width` logical pixels wide when the
+    /// node is sized from it, however wide it is: for a field that scrolls
+    /// through its text. `None` goes back to the text's own width.
+    pub fn set_text_width(&mut self, node: NodeId, width: Option<f32>) {
+        if !self.is_valid(node) || self.text_widths.get(node).copied() == width {
+            return;
+        }
+        match width {
+            Some(width) => {
+                self.text_widths.insert(node, width);
+            }
+            None => {
+                self.text_widths.remove(node);
+            }
+        }
+        self.set_dirty(node);
+    }
+
+    /// See [`LayoutEngine::set_text_width`].
+    pub fn text_width(&self, node: NodeId) -> Option<f32> {
+        self.text_widths.get(node).copied()
     }
 
     pub fn unset_text(&mut self, node: NodeId) {
