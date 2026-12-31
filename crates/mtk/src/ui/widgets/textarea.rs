@@ -9,6 +9,9 @@ use crate::{AccessibleInfo, Context, Node, TextRenderInfo, TextStyle};
 use winit::event::Ime;
 use winit::keyboard::{Key, NamedKey};
 
+/// How wide a text area is, without its padding, when nothing else says so.
+const DEFAULT_WIDTH: f32 = 180.0;
+
 /// A multi-line text area widget with full multiline cursor navigation, selection, line wrapping,
 /// mouse-wheel & drag scrolling, automatic shadow overlay scrollbars, and IME composition support.
 ///
@@ -271,6 +274,7 @@ impl View<String> for TextArea {
         node.update_constraints(ctx, |c| {
             c.overflow = Overflow::Scroll;
         });
+        ctx.layout.set_text_width(node.0, Some(DEFAULT_WIDTH));
 
         self.apply_custom_style(ctx, node);
 
@@ -848,6 +852,51 @@ mod tests {
             let end = computed.content_h - computed.h;
             assert!((area.scroll() - end).abs() < 1.5, "{} {end}", area.scroll());
             assert_eq!(area.element.editor.cursor(), area.text.len());
+        }
+    }
+
+    /// However a text area is sized, a long line leaves its width alone: it
+    /// scrolls in it, or wraps.
+    #[test]
+    fn a_long_line_does_not_widen_it() {
+        use crate::style::FlexDirection::{self, Column, Row};
+        let base = || Style::new().padding(Edges::symmetric(6.0, 0.0));
+        let setups: [(&str, FlexDirection, Style, f32); 5] = [
+            ("unset", Row, base(), 192.0),
+            ("unset", Column, base(), 192.0),
+            ("grow", Row, base().flex_grow(1.0), 260.0),
+            ("fill", Column, base().width(Size::Fill), 260.0),
+            ("fixed", Row, base().width(Size::px(80.0)), 80.0),
+        ];
+        let text = "words that go on and on ".repeat(10);
+        for (name, direction, style, width) in setups {
+            for wrap in [false, true] {
+                let mut ctx = Context::new();
+                let root = ctx.create_node();
+                Style::new()
+                    .width(Size::px(260.0))
+                    .height(Size::px(400.0))
+                    .align_items(crate::style::AlignItems::Start)
+                    .flex_direction(direction)
+                    .apply_to_node(&mut ctx, root);
+                ctx.root_attach(root);
+                let style = style.clone().set_text_style(TextStyle::new().wrap(wrap));
+                let view = text_area().style(style);
+                let mut element = view.build(&mut ctx);
+                root.append(&mut ctx, element.node);
+                view.handle_event(&mut element, &text, Event::Tick { dt: 0.01 }, &mut ctx);
+                ctx.compute_layout(400.0, 400.0);
+                let c = element.node.get_computed(&ctx).unwrap();
+                let case = format!("{name}, {direction:?}, wrap {wrap}");
+                assert_eq!(c.w, width, "{case}");
+                if wrap {
+                    // As tall as its lines at that width.
+                    assert!(c.h > 40.0 && c.content_h <= c.h + 1.0, "{case}: {c:?}");
+                } else {
+                    assert!(c.content_w > c.w + 100.0, "{case}: {c:?}");
+                }
+                view.teardown(&mut ctx, &mut element);
+            }
         }
     }
 
