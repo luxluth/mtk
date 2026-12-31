@@ -3884,3 +3884,92 @@ fn test_kept_scene_damage_matches_uncached() {
     // Or this tests nothing.
     assert!(small >= 6, "{small}");
 }
+
+/// What moves inside a box or a clip that stays put is drawn again.
+#[test]
+fn test_content_moving_in_place_is_redrawn() {
+    use crate::style::{Edges, Overflow};
+    use crate::ui::widgets::{input_text, text_area};
+    use crate::ui::{Event, View};
+
+    let (Some((d1, q1)), Some((d2, q2))) = (test_gpu(), test_gpu()) else {
+        return;
+    };
+    let (w, h) = (240u32, 160u32);
+    let mut cached = OffscreenReferencePipe::new(d1, q1, w, h, false);
+    let mut uncached = OffscreenReferencePipe::new(d2, q2, w, h, true);
+    let mut ctx = Context::new();
+    let root = white_page(&mut ctx, w, h);
+    let sized = |w: f32, h: f32| Style::new().width(Size::px(w)).height(Size::px(h));
+
+    let words = "words that do not fit in the box they are in, by far. ".repeat(6);
+    let field = input_text().style(sized(120.0, 24.0));
+    let mut field_element = field.build(&mut ctx);
+    let input = field.get_node(&field_element);
+    root.append(&mut ctx, input);
+    let _ = field.handle_event(
+        &mut field_element,
+        &words,
+        Event::Tick { dt: 0.01 },
+        &mut ctx,
+    );
+    let field = text_area().style(sized(120.0, 40.0));
+    let mut field_element = field.build(&mut ctx);
+    let area = field.get_node(&field_element);
+    root.append(&mut ctx, area);
+    let _ = field.handle_event(
+        &mut field_element,
+        &words,
+        Event::Tick { dt: 0.01 },
+        &mut ctx,
+    );
+    // A gradient larger than the clip it is seen through.
+    let clip = put_box(
+        &mut ctx,
+        root,
+        [130.0, 0.0, 60.0, 60.0],
+        Style::new().overflow(Overflow::Scroll).no_scrollbar(),
+    );
+    put_box(
+        &mut ctx,
+        clip,
+        [0.0, 0.0, 60.0, 300.0],
+        Style::new().bg_gradient(crate::LinearGradient::angled(
+            180.0,
+            Color::red,
+            Color::blue,
+        )),
+    );
+    let label = label(&mut ctx, root, [130.0, 80.0], 16.0, "padded");
+    label.update_constraints(&mut ctx, |c| {
+        c.width = Size::px(100.0);
+        c.height = Size::px(30.0);
+    });
+
+    let mut check = |ctx: &mut Context, name: &str, last: &mut Vec<[u8; 4]>| {
+        let (effects, texts) = (ctx.dirty_effects.clone(), ctx.dirty_text.clone());
+        let a = cached.render(ctx).0;
+        ctx.dirty_effects = effects;
+        ctx.dirty_text = texts;
+        let b = uncached.render(ctx).0;
+        let worst = largest_difference(&a, &b);
+        assert!(worst <= 1, "{name}: {worst}");
+        if !last.is_empty() {
+            assert!(largest_difference(&a, last) > 20, "{name} changed nothing");
+        }
+        *last = a;
+    };
+    let mut last = Vec::new();
+    check(&mut ctx, "start", &mut Vec::new());
+    check(&mut ctx, "start", &mut last);
+    input.update_constraints(&mut ctx, |c| c.scroll.x = 33.0);
+    check(&mut ctx, "input", &mut last);
+    area.update_constraints(&mut ctx, |c| c.scroll.x = 21.0);
+    check(&mut ctx, "text area", &mut last);
+    clip.update_constraints(&mut ctx, |c| c.scroll.y = 120.0);
+    check(&mut ctx, "gradient", &mut last);
+    label.update_constraints(&mut ctx, |c| {
+        c.padding = crate::style::LengthEdges::from(Edges::all(0.0).left(20.0));
+    });
+    check(&mut ctx, "padding", &mut last);
+}

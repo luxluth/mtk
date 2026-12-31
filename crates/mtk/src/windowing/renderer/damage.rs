@@ -6,6 +6,7 @@ use crate::render::{RenderCommand, RenderCommandKind};
 use crate::style::Rect;
 use foldhash::fast::FixedState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 /// Physical-pixel damage rectangle (`x, y, w, h`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,6 +70,9 @@ struct Painted {
     key: Key,
     /// Where, in physical pixels (x0, y0, x1, y1); `None` for nothing.
     rect: Option<[f32; 4]>,
+    /// A hash of what `rect` does not tell: how its box lies under its clip,
+    /// and its text in the box. 0 for a scrollbar.
+    geometry: u64,
     /// How far a scrollbar is scrolled, and through how much.
     scroll: [f32; 2],
     /// See [`Change::layer`].
@@ -84,6 +88,7 @@ impl Painted {
             _ => false,
         };
         same_place
+            && self.geometry == other.geometry
             && close(self.scroll[0], other.scroll[0], 1e-4)
             && close(self.scroll[1], other.scroll[1], 0.01)
     }
@@ -165,10 +170,36 @@ impl Painter<'_> {
         };
         Painted {
             key: (cmd.node(), kind),
+            geometry: match (kind, rect) {
+                (RenderCommandKind::DrawQuad | RenderCommandKind::Text, Some(_)) => {
+                    self.geometry(cmd)
+                }
+                _ => 0,
+            },
             rect,
             scroll,
             layer,
         }
+    }
+
+    /// See [`Painted::geometry`].
+    fn geometry(&self, cmd: &RenderCommand<'_>) -> u64 {
+        let c = cmd.computed();
+        let t = cmd.transform();
+        let mut h = FixedState::default().build_hasher();
+        let mut add = |values: [f32; 4]| values.map(f32::to_bits).hash(&mut h);
+        add([c.x, c.y, c.w, c.h]);
+        add([t.a, t.b, t.c, t.d]);
+        add([t.e, t.f, 0.0, 0.0]);
+        for edges in [c.border, c.padding] {
+            add([edges.left, edges.top, edges.right, edges.bottom]);
+        }
+        if cmd.kind() == RenderCommandKind::Text
+            && let Some(c) = self.context.layout.get_constraints(cmd.node().0)
+        {
+            add([c.scroll.x, c.scroll.y, 0.0, 0.0]);
+        }
+        h.finish()
     }
 }
 

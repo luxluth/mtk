@@ -67,6 +67,26 @@ pub struct TextPrepareOutput {
     pub settled: Vec<crate::Node>,
 }
 
+/// Where a text was laid out: its glyphs stay while this does.
+#[derive(PartialEq)]
+struct TextPlace {
+    computed: crate::layout::Computed,
+    transform: crate::layout::Affine,
+    /// How far the text is scrolled in its own box.
+    scroll: Option<[f32; 2]>,
+}
+
+impl TextPlace {
+    fn of(context: &crate::Context, cmd: &crate::render::RenderCommand<'_>) -> Self {
+        let constraints = context.layout.get_constraints(cmd.node().0);
+        Self {
+            computed: cmd.computed(),
+            transform: cmd.transform(),
+            scroll: constraints.map(|c| [c.scroll.x, c.scroll.y]),
+        }
+    }
+}
+
 /// Manages glyph instance generation, text decorations (carets, selections, underlines),
 /// and the GPU instance storage buffer.
 pub struct TextBatch {
@@ -76,12 +96,7 @@ pub struct TextBatch {
     pub scratch_instances: Vec<TextInstance>,
     /// Retained per-command text metadata, indexed by command index in `render_list`.
     pub retained_ranges: HashMap<usize, RenderTextData>,
-    retained_text_cmds: Vec<(
-        usize,
-        crate::Node,
-        crate::layout::Computed,
-        crate::layout::Affine,
-    )>,
+    retained_text_cmds: Vec<(usize, crate::Node, TextPlace)>,
     retained_render_list_len: usize,
     pub last_uploaded_bytes: usize,
     last_focused_caret: Option<[f32; 4]>,
@@ -604,7 +619,7 @@ impl TextBatch {
                     .filter(|c| c.kind() == RenderCommandKind::Text)
                     .count();
                 if text_count == self.retained_text_cmds.len() {
-                    topology_ok = self.retained_text_cmds.iter().all(|&(ci, node, _, _)| {
+                    topology_ok = self.retained_text_cmds.iter().all(|&(ci, node, _)| {
                         context.render_command(ci).is_some_and(|c| {
                             c.kind() == RenderCommandKind::Text && c.node() == node
                         })
@@ -614,11 +629,11 @@ impl TextBatch {
 
             if topology_ok {
                 let mut dirty_cmds = Vec::new();
-                for &(cmd_index, node, ref prev_comp, prev_tf) in &self.retained_text_cmds {
+                for &(cmd_index, node, ref place) in &self.retained_text_cmds {
                     let geom_changed = gen_changed
-                        && context.render_command(cmd_index).is_some_and(|c| {
-                            c.computed() != *prev_comp || c.transform() != prev_tf
-                        });
+                        && context
+                            .render_command(cmd_index)
+                            .is_some_and(|c| TextPlace::of(context, &c) != *place);
                     let ancestor_effect_affects = has_changed_ancestor(context, node, &regrouped)
                         && match self.retained_ranges.get(&cmd_index) {
                             None => true,
@@ -663,8 +678,7 @@ impl TextBatch {
                     RenderTextData,
                     Vec<TextInstance>,
                     Option<[f32; 4]>,
-                    crate::layout::Computed,
-                    crate::layout::Affine,
+                    TextPlace,
                 )> = Vec::with_capacity(dirty_cmds.len());
 
                 {
@@ -719,8 +733,7 @@ impl TextBatch {
                             data,
                             patch_instances.clone(),
                             fcaret,
-                            cmd.computed(),
-                            cmd.transform(),
+                            TextPlace::of(context, &cmd),
                         ));
                     }
                 }
@@ -729,7 +742,7 @@ impl TextBatch {
                     let mut upload_ranges: Vec<(usize, usize)> =
                         Vec::with_capacity(patched_entries.len());
                     let mut actually_dirty_cmds = Vec::with_capacity(patched_entries.len());
-                    for (cmd_index, data, instances, fcaret, comp, tf) in patched_entries {
+                    for (cmd_index, data, instances, fcaret, place) in patched_entries {
                         let range = data.glyphs.clone();
                         let glyphs_changed = !instances.is_empty()
                             && bytemuck::cast_slice::<TextInstance, u8>(&instances)
@@ -762,13 +775,10 @@ impl TextBatch {
                             self.last_focused_caret = fcaret;
                         }
                         self.retained_ranges.insert(cmd_index, data);
-                        if let Some(entry) = self
-                            .retained_text_cmds
-                            .iter_mut()
-                            .find(|(ci, _, _, _)| *ci == cmd_index)
-                        {
-                            entry.2 = comp;
-                            entry.3 = tf;
+                        // In the order of the commands.
+                        let texts = &mut self.retained_text_cmds;
+                        if let Ok(at) = texts.binary_search_by_key(&cmd_index, |text| text.0) {
+                            texts[at].2 = place;
                         }
                     }
 
@@ -863,8 +873,7 @@ impl TextBatch {
                         self.retained_text_cmds.push((
                             cmd_index,
                             cmd.node(),
-                            cmd.computed(),
-                            cmd.transform(),
+                            TextPlace::of(context, &cmd),
                         ));
                         self.retained_ranges.insert(cmd_index, data);
                     }
@@ -917,11 +926,7 @@ impl TextBatch {
         self.last_scale_factor = scale_factor;
         self.last_render_list_gen = render_list_gen;
         self.retained_valid = !no_cache;
-        let dirty_cmds = self
-            .retained_text_cmds
-            .iter()
-            .map(|(i, _, _, _)| *i)
-            .collect();
+        let dirty_cmds = self.retained_text_cmds.iter().map(|(i, _, _)| *i).collect();
         TextPrepareOutput {
             focused_caret,
             decorations_changed: true,
