@@ -418,28 +418,8 @@ pub(super) fn group_local_signature(
                             info.cursor.hash(&mut h);
                             info.selection.hash(&mut h);
                             info.preedit_range.hash(&mut h);
-                            info.spans.len().hash(&mut h);
-                            for sp in &info.spans {
-                                sp.range.hash(&mut h);
-                                match sp.style.color {
-                                    Some(col) => {
-                                        1u8.hash(&mut h);
-                                        hash_color(&mut h, col);
-                                    }
-                                    None => 0u8.hash(&mut h),
-                                }
-                                sp.style
-                                    .font_weight
-                                    .map(|fw| fw.value().to_bits())
-                                    .hash(&mut h);
-                                sp.style
-                                    .font_style
-                                    .map(|fs| std::mem::discriminant(&fs))
-                                    .hash(&mut h);
-                                sp.style.font_size.map(f32::to_bits).hash(&mut h);
-                                sp.style.underline.hash(&mut h);
-                                sp.style.strikethrough.hash(&mut h);
-                            }
+                            let spans = crate::text::SpansRef::from(&info.spans);
+                            spans.hash().hash(&mut h);
                         } else if let Some(ts) =
                             node.get_text_userdata::<crate::style::TextStyle>(context)
                         {

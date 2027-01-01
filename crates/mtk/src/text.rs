@@ -1,9 +1,12 @@
 mod elide;
 mod paragraphs;
 mod shaping;
+mod spans;
 
 pub use paragraphs::{Paragraph, Paragraphs, PlacedLine};
 pub(crate) use paragraphs::{common_prefix, common_suffix};
+pub(crate) use spans::hash_spans;
+pub use spans::{Spans, SpansRef};
 
 use crate::Node;
 use crate::colors::Color;
@@ -241,37 +244,6 @@ impl<Id> TextSpan<Id> {
     }
 }
 
-pub(crate) fn hash_spans(spans: &[TextSpan<()>]) -> u64 {
-    if spans.is_empty() {
-        return 0;
-    }
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for span in spans {
-        span.range.start.hash(&mut hasher);
-        span.range.end.hash(&mut hasher);
-        if let Some(c) = span.style.color {
-            c.as_u32().hash(&mut hasher);
-        }
-        if let Some(w) = span.style.font_weight {
-            w.value().to_bits().hash(&mut hasher);
-        }
-        if let Some(s) = span.style.font_style {
-            match s {
-                FontStyle::Normal => 0u8.hash(&mut hasher),
-                FontStyle::Italic => 1u8.hash(&mut hasher),
-                FontStyle::Oblique(_) => 2u8.hash(&mut hasher),
-            }
-        }
-        if let Some(sz) = span.style.font_size {
-            sz.to_bits().hash(&mut hasher);
-        }
-        span.style.underline.hash(&mut hasher);
-        span.style.strikethrough.hash(&mut hasher);
-    }
-    hasher.finish()
-}
-
 use hashbrown::Equivalent;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -395,6 +367,9 @@ pub struct TextLayoutCacheEntry {
     pub actual_text_height: f32,
     /// What was left out to make the text fit, when something was.
     elision: Option<elide::Elision>,
+    /// The spans of a text that belongs to its node, to compare with those of
+    /// the next.
+    spans: Spans,
 }
 
 impl TextLayoutCacheEntry {
@@ -541,14 +516,15 @@ impl TextContext {
     ///
     /// A long text belongs to the `node` that shows it, for each edit not to
     /// leave a layout behind. Short ones are shared.
-    pub fn get_or_create_layout(
+    pub fn get_or_create_layout<'a>(
         &mut self,
         node: Option<Node>,
         text: &str,
         text_style: &TextStyle,
         avail_w: f32,
-        spans: &[TextSpan<()>],
+        spans: impl Into<SpansRef<'a>>,
     ) -> Arc<TextLayoutCacheEntry> {
+        let spans = spans.into();
         let font_style_u8 = match text_style.font_style {
             FontStyle::Normal => 0,
             FontStyle::Italic => 1,
@@ -578,7 +554,7 @@ impl TextContext {
             u32::MAX
         };
 
-        let spans_hash = hash_spans(spans);
+        let spans_hash = spans.hash();
 
         let lookup_key = TextLayoutLookupKey {
             text,
@@ -635,7 +611,7 @@ impl TextContext {
             .unwrap_or_default();
         let entry = Arc::new(match (ellipsis, natural) {
             (Some(at), Some(natural)) => {
-                self.elide(&natural.layout, text, text_style, at, avail_w, spans)
+                self.elide(&natural.layout, text, text_style, at, avail_w, &spans)
             }
             _ => {
                 let max_advance = wraps.then_some(avail_w + WRAP_ROOM);
@@ -644,17 +620,19 @@ impl TextContext {
                     .filter(|(key, entry)| lookup_key.same_shape(key) && !entry.is_elided())
                     .map(|(key, entry)| Old {
                         text: &key.text,
+                        spans: &entry.spans,
                         layout: &entry.layout,
                         same_room: key.inner_w_bits == inner_w_bits,
                     })
                     .collect();
                 old.sort_by_key(|old| !old.same_room);
-                let layout = self.lay_out(text, text_style, max_advance, spans, &old);
+                let layout = self.lay_out(text, text_style, max_advance, &spans, &old);
                 TextLayoutCacheEntry {
                     actual_text_width: layout.width,
                     actual_text_height: layout.height,
                     layout,
                     elision: None,
+                    spans: owner.map_or_else(Spans::default, |_| spans.to_shared()),
                 }
             }
         });
@@ -690,14 +668,14 @@ impl Default for TextContext {
 pub type SharedTextContext = Arc<Mutex<TextContext>>;
 
 /// The size of `text`, shown by `node` if there is one yet.
-pub fn measure_text(
+pub fn measure_text<'a>(
     node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
     avail_w: f32,
     _avail_h: f32,
     shared_ctx: &SharedTextContext,
-    spans: &[TextSpan<()>],
+    spans: impl Into<SpansRef<'a>>,
 ) -> TextComputedOutput {
     let mut ctx_guard = shared_ctx.lock().unwrap();
     // Text that can be shortened asks for its full width, up to what there is:
@@ -722,7 +700,7 @@ pub fn measure_text(
     }
 }
 
-pub fn hit_test_text(
+pub fn hit_test_text<'a>(
     node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
@@ -731,7 +709,7 @@ pub fn hit_test_text(
     x: f32,
     y: f32,
     shared_ctx: &SharedTextContext,
-    spans: &[TextSpan<()>],
+    spans: impl Into<SpansRef<'a>>,
 ) -> usize {
     let mut ctx_guard = shared_ctx.lock().unwrap();
     let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
@@ -842,7 +820,7 @@ pub(crate) fn horizontal_offset(style: &TextStyle, layout: &Paragraphs, avail_w:
 
 /// Returns the bounding rectangles (in local text coordinates `[x, y, w, h]`) of a byte range in the text.
 #[allow(clippy::too_many_arguments)]
-pub fn get_range_geometry(
+pub fn get_range_geometry<'a>(
     node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
@@ -850,7 +828,7 @@ pub fn get_range_geometry(
     avail_h: f32,
     range: std::ops::Range<usize>,
     shared_ctx: &SharedTextContext,
-    spans: &[TextSpan<()>],
+    spans: impl Into<SpansRef<'a>>,
 ) -> Vec<[f32; 4]> {
     let mut ctx_guard = shared_ctx.lock().unwrap();
     let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
@@ -952,7 +930,7 @@ pub struct TextRenderInfo {
     pub cursor: Option<usize>,
     pub selection: Option<(usize, usize)>,
     pub preedit_range: Option<(usize, usize)>,
-    pub spans: Vec<TextSpan<()>>,
+    pub spans: Spans,
 }
 
 impl TextRenderInfo {
@@ -962,7 +940,7 @@ impl TextRenderInfo {
             cursor: None,
             selection: None,
             preedit_range: None,
-            spans: Vec::new(),
+            spans: Spans::default(),
         }
     }
 }

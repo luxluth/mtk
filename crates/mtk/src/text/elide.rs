@@ -257,6 +257,7 @@ impl TextContext {
                     actual_text_height: layout.height,
                     layout,
                     elision: Some(elision),
+                    spans: Default::default(),
                 };
             }
             if room <= 0.0 {

@@ -211,7 +211,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
             cursor: None,
             selection: None,
             preedit_range: None,
-            spans: untyped_spans,
+            spans: untyped_spans.into(),
         };
         node.set_text_with_userdata(ctx, &self.text, render_info);
 
@@ -256,7 +256,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                 cursor: None,
                 selection: None,
                 preedit_range: None,
-                spans: untyped_spans,
+                spans: untyped_spans.into(),
             };
             element
                 .node
@@ -352,7 +352,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                                     cursor: None,
                                     selection: None,
                                     preedit_range: None,
-                                    spans: untyped.clone(),
+                                    spans: untyped.clone().into(),
                                 };
                                 element.node.set_text_with_userdata(
                                     ctx,
@@ -432,7 +432,7 @@ impl<State, Msg: 'static, Id: Clone + PartialEq + 'static> View<State> for RichT
                             cursor: None,
                             selection: None,
                             preedit_range: None,
-                            spans: untyped_spans,
+                            spans: untyped_spans.into(),
                         };
                         element.node.set_text_with_userdata(
                             ctx,

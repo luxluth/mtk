@@ -166,7 +166,7 @@ impl InputText {
             } else {
                 element.editor.preedit_range()
             },
-            spans: Vec::new(),
+            spans: Default::default(),
         };
 
         element

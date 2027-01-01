@@ -4320,7 +4320,7 @@ fn test_selected_letters_change_colour() {
                     info.selection = Some(range);
                 } else {
                     let span = crate::text::TextSpan::new(range.0..range.1);
-                    info.spans = vec![span.color(Color::red)];
+                    info.spans = vec![span.color(Color::red)].into();
                 }
                 node.set_text_with_userdata(&mut ctx, text, info);
                 ctx.compute_layout(300.0, 40.0);

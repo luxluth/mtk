@@ -250,6 +250,7 @@ fn an_edit_is_as_a_new_text() {
         let mut kept = cx.lay_out(&text, &style, room, &spans, &[]);
         for edit in 0..25 {
             let before = text.clone();
+            let spans_before = spans.clone();
             let (a, b) = (random.place(&text), random.place(&text));
             // Mostly small ones.
             let next = text[a.min(b)..].chars().next().map_or(0, char::len_utf8);
@@ -261,13 +262,28 @@ fn an_edit_is_as_a_new_text() {
             let count = if edit % 5 == 1 { 0 } else { random.below(4) };
             let with = random.text(WORDS, count);
             text.replace_range(a.min(b)..end, &with);
-            if has_spans && edit % 3 == 0 {
+            // Those after the edit move with it, as a highlighter would have
+            // it; at times without, or all of them are others.
+            let by = |at: usize| {
+                if at >= end {
+                    at + with.len() - (end - a.min(b))
+                } else {
+                    at
+                }
+            };
+            if edit % 4 != 3 {
+                for span in &mut spans {
+                    span.range = by(span.range.start)..by(span.range.end).max(by(span.range.start));
+                }
+            }
+            if has_spans && edit % 6 == 0 {
                 spans = random.spans(&text);
             }
             spans.retain(|s| text.get(s.range.clone()).is_some());
             kept = {
                 let old = Old {
                     text: &before,
+                    spans: &spans_before,
                     layout: &kept,
                     same_room: true,
                 };
@@ -337,6 +353,7 @@ fn another_width_is_as_a_new_text() {
             room = [None, Some(20.0 + random.below(300) as f32)][random.below(4).min(1)];
             let old = Old {
                 text: &text,
+                spans: &spans,
                 layout: &kept,
                 same_room: false,
             };
@@ -408,6 +425,7 @@ fn typing_at_the_end_is_as_a_new_text() {
     for step in steps.windows(2) {
         let old = Old {
             text: step[0],
+            spans: &[],
             layout: &kept,
             same_room: true,
         };
@@ -416,5 +434,67 @@ fn typing_at_the_end_is_as_a_new_text() {
         assert_eq!(kept.line_count(), anew.line_count(), "{step:?}");
         assert_eq!(kept.height, anew.height, "{step:?}");
         assert_eq!(drawn_paragraphs(&kept), drawn_paragraphs(&anew), "{step:?}");
+    }
+}
+
+/// Spans that change without the text, or not as it does, are seen; the
+/// paragraphs they do not touch are kept.
+#[test]
+fn changed_spans_are_as_a_new_text() {
+    let mut cx = TextContext::new();
+    let style = TextStyle::default();
+    let red = |range| TextSpan::new(range).color(clr!(red));
+    let big = |range| TextSpan::new(range).font_size(30.0);
+    let text = "aaa\nbbb\nccc\nddd\n";
+    let longer = "aaa\nbbb\ncxxcc\nddd\n";
+    // The text and spans before, those after, and the paragraphs kept.
+    let cases = [
+        // Another style, at the same place.
+        (text, vec![red(5..7)], text, vec![big(5..7)], [0, 2, 3]),
+        // It moves with the text, but starts before the edit.
+        (text, vec![big(4..12)], longer, vec![big(6..14)], [0, 3, 3]),
+        // One comes, and one goes.
+        (text, vec![], text, vec![big(9..10)], [0, 1, 3]),
+        (text, vec![big(1..2)], text, vec![], [1, 2, 3]),
+        // Others stay where they are.
+        (
+            text,
+            vec![red(0..2), red(13..14)],
+            longer,
+            vec![red(0..2), red(15..16)],
+            [0, 1, 3],
+        ),
+    ];
+    for (i, (before, old_spans, after, spans, kept)) in cases.into_iter().enumerate() {
+        let layout = cx.lay_out(before, &style, None, &old_spans, &[]);
+        let old = Old {
+            text: before,
+            spans: &old_spans,
+            layout: &layout,
+            same_room: true,
+        };
+        let edited = cx.lay_out(after, &style, None, &spans, &[old]);
+        let anew = cx.lay_out(after, &style, None, &spans, &[]);
+        assert_eq!(
+            drawn_paragraphs(&edited),
+            drawn_paragraphs(&anew),
+            "case {i}"
+        );
+        let brushes = |text: &Paragraphs| -> Vec<Color> {
+            let lines = text
+                .lines()
+                .flat_map(|l| l.line.items().collect::<Vec<_>>());
+            lines
+                .filter_map(|item| match item {
+                    PositionedLayoutItem::GlyphRun(run) => Some(run.style().brush),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(brushes(&edited), brushes(&anew), "case {i}");
+        for at in kept {
+            let same = Arc::ptr_eq(&edited.all[at].layout, &layout.all[at].layout);
+            assert!(same, "case {i}: paragraph {at} is shaped again");
+        }
     }
 }

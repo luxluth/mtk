@@ -112,7 +112,7 @@ impl TextArea {
                 None
             },
             preedit_range: element.editor.preedit_range(),
-            spans: Vec::new(),
+            spans: Default::default(),
         };
         element
             .node

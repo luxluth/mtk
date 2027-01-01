@@ -242,6 +242,7 @@ impl TextBatch {
         let inner_h = (computed.h - computed.padding.top - computed.padding.bottom).max(0.0);
 
         let default_style = TextStyle::default();
+        let none = crate::text::Spans::default();
         let (text_style, cursor, selection, preedit_range, spans) =
             if let Some(info) = node.get_text_userdata::<TextRenderInfo>(context) {
                 (
@@ -249,12 +250,12 @@ impl TextBatch {
                     info.cursor,
                     info.selection,
                     info.preedit_range,
-                    &info.spans[..],
+                    &info.spans,
                 )
             } else if let Some(style) = node.get_text_userdata::<TextStyle>(context) {
-                (style, None, None, None, &[][..])
+                (style, None, None, None, &none)
             } else {
-                (&default_style, None, None, None, &[][..])
+                (&default_style, None, None, None, &none)
             };
 
         let layout_entry =
@@ -314,7 +315,10 @@ impl TextBatch {
         let phase = (base_quarters as i64).rem_euclid(4) as u8;
         let pixel_x = (base_quarters - phase as f32) * 0.25;
 
-        let needed = shown::needed(cmd, [text_x, text_y], text, text_style, spans, blur, &units);
+        let facts = crate::text::SpansRef::from(spans).facts();
+        let origin = [text_x, text_y];
+        let largest = facts.largest_font.max(text_style.font_px(&units));
+        let needed = shown::needed(cmd, origin, text, largest, blur);
         let area = match (needed, node_glyphs.get(&node)) {
             (None, _) => None,
             (
@@ -457,8 +461,8 @@ impl TextBatch {
             .caret
             .map(|(_, [x, y, w, h])| [text_x + x, text_y + y, w, h]);
 
-        let need_strike = text_style.strikethrough || spans.iter().any(|s| s.style.strikethrough);
-        let need_under = text_style.underline || spans.iter().any(|s| s.style.underline);
+        let need_strike = text_style.strikethrough || facts.strikethrough;
+        let need_under = text_style.underline || facts.underline;
         let mut strikethroughs: Vec<DecorationLine> = Vec::new();
         let mut underlines: Vec<DecorationLine> = Vec::new();
         if need_strike || need_under {

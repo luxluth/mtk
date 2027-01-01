@@ -2,8 +2,8 @@
 //! the GPU.
 
 use crate::render::RenderCommand;
-use crate::style::{Rect, TextStyle, UnitContext};
-use crate::text::{Paragraphs, PlacedLine, TextSpan};
+use crate::style::Rect;
+use crate::text::{Paragraphs, PlacedLine};
 
 /// Bytes from which a text is worth looking for what shows of it.
 const LONG: usize = 2048;
@@ -51,10 +51,8 @@ pub(super) fn needed(
     cmd: &RenderCommand<'_>,
     origin: [f32; 2],
     text: &str,
-    style: &TextStyle,
-    spans: &[TextSpan<()>],
+    largest_font: f32,
     blur: f32,
-    units: &UnitContext,
 ) -> Option<Area> {
     if text.len() < LONG {
         return None;
@@ -66,9 +64,7 @@ pub(super) fn needed(
     let Rect { x, y, w, h } = cmd.transform().inverse()?.bounds(cmd.clip());
     // Letters are drawn past their line and their advance, and a blur brings in
     // what is around.
-    let sizes = spans.iter().filter_map(|span| span.style.font_size);
-    let largest = sizes.fold(style.font_px(units), f32::max);
-    let around = 2.0 * largest + 3.0 * blur;
+    let around = 2.0 * largest_font + 3.0 * blur;
     Some(Area {
         x0: x - origin[0] - around,
         y0: y - origin[1] - around,

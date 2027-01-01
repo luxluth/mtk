@@ -456,13 +456,13 @@ impl Node {
         };
 
         let default_style = crate::TextStyle::default();
-        let (style, spans) =
+        let (style, spans): (_, crate::text::SpansRef) =
             if let Some(info) = self.get_text_userdata::<crate::TextRenderInfo>(ctx) {
-                (&info.style, &info.spans[..])
+                (&info.style, (&info.spans).into())
             } else if let Some(style) = self.get_text_userdata::<crate::TextStyle>(ctx) {
-                (style, &[][..])
+                (style, (&[]).into())
             } else {
-                (&default_style, &[][..])
+                (&default_style, (&[]).into())
             };
 
         let computed = self.get_computed(ctx).unwrap_or_default();

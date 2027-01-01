@@ -128,7 +128,6 @@ impl PlacedLine<'_> {
 pub struct Paragraphs {
     /// Never empty: a text without a letter has an empty one.
     all: Vec<Paragraph>,
-    has_spans: bool,
     pub width: f32,
     pub height: f32,
 }
@@ -302,6 +301,7 @@ pub(crate) fn common_suffix(a: &[u8], b: &[u8]) -> usize {
 /// A text laid out before, shaped in the same way.
 pub(super) struct Old<'a> {
     pub text: &'a str,
+    pub spans: &'a [TextSpan<()>],
     pub layout: &'a Paragraphs,
     /// Whether its lines are as wide as those asked for.
     pub same_room: bool,
@@ -343,9 +343,12 @@ impl<'a> Known<'a> {
 
     /// How many paragraphs both texts start with, and from which one of the old
     /// they are the same up to the end.
-    fn ends(&self, text: &str) -> (usize, usize) {
+    fn ends(&self, text: &str, spans: &[TextSpan<()>]) -> (usize, usize) {
         let all = &self.old.layout.all;
-        let mut head = all.partition_point(|p| p.follows && p.range.end <= self.prefix);
+        let changed = self.changed_spans(spans);
+        let prefix = self.prefix.min(changed.start);
+        let suffix = self.suffix.max(changed.end);
+        let mut head = all.partition_point(|p| p.follows && p.range.end <= prefix);
         // The last one is not like those before it.
         if head > 0 && all[head - 1].range.end == text.len() {
             head -= 1;
@@ -353,13 +356,43 @@ impl<'a> Known<'a> {
         let head_end = head.checked_sub(1).map_or(0, |i| all[i].range.end);
         // Where one starts in the new text.
         let start = |p: &Paragraph| p.range.start.checked_add_signed(-self.shift);
-        let mut tail = all.partition_point(|p| start(p).is_none_or(|at| at < self.suffix));
+        let mut tail = all.partition_point(|p| start(p).is_none_or(|at| at < suffix));
         while let Some(at) = all.get(tail).and_then(start)
             && (at < head_end || (at > 0 && text.as_bytes()[at - 1] != b'\n'))
         {
             tail += 1;
         }
         (head, tail)
+    }
+
+    /// The bytes of the new text around every span that is not in both.
+    fn changed_spans(&self, new: &[TextSpan<()>]) -> Range<usize> {
+        let old = self.old.spans;
+        let same = |old: &TextSpan<()>, new: &TextSpan<()>, by: isize| {
+            new.range.start.checked_add_signed(by) == Some(old.range.start)
+                && new.range.end.checked_add_signed(by) == Some(old.range.end)
+                && old.style == new.style
+        };
+        let head = old
+            .iter()
+            .zip(new)
+            .take_while(|(old, new)| new.range.end <= self.prefix && same(old, new, 0))
+            .count();
+        let (old, new) = (&old[head..], &new[head..]);
+        let tail = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take_while(|(old, new)| new.range.start >= self.suffix && same(old, new, self.shift))
+            .count();
+        let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
+        let starts = old.iter().chain(new).map(|span| span.range.start);
+        let ends = old.iter().map(|span| {
+            let end = span.range.end.checked_add_signed(-self.shift);
+            end.unwrap_or(0)
+        });
+        let ends = ends.chain(new.iter().map(|span| span.range.end));
+        starts.min().unwrap_or(usize::MAX)..ends.max().unwrap_or(0)
     }
 
     fn find(&mut self, range: &Range<usize>, spans_hash: u64) -> Option<&'a Paragraph> {
@@ -382,9 +415,9 @@ impl<'a> Known<'a> {
 }
 
 /// The part of the spans in each paragraph, from its first byte.
-fn spans_by_paragraph(
+fn spans_by_paragraph<'a>(
     ranges: &[Range<usize>],
-    spans: &[TextSpan<()>],
+    spans: impl Iterator<Item = &'a TextSpan<()>>,
 ) -> Vec<(usize, TextSpan<()>)> {
     let mut parts = Vec::new();
     for span in spans {
@@ -423,11 +456,10 @@ impl TextContext {
     ) -> Paragraphs {
         let mut known: Vec<_> = old.iter().map(|old| Known::new(old, text)).collect();
         // Most of an edited text is taken as it is: only what is between both
-        // ends is looked at. With spans, each paragraph has its own to compare.
-        let same_room = known.iter().find(|known| known.old.same_room);
-        let kept = same_room.filter(|k| spans.is_empty() && !k.old.layout.has_spans);
+        // ends is looked at.
+        let kept = known.iter().find(|known| known.old.same_room);
         let (head, tail, shift) = kept.map_or((&[][..], &[][..], 0), |known| {
-            let (head, tail) = known.ends(text);
+            let (head, tail) = known.ends(text, spans);
             let all = &known.old.layout.all;
             (&all[..head], &all[tail..], -known.shift)
         });
@@ -448,7 +480,8 @@ impl TextContext {
         }
 
         let count = ranges.len();
-        let parts = spans_by_paragraph(&ranges, spans);
+        let inside = |span: &&TextSpan<()>| span.range.start < end && span.range.end > first;
+        let parts = spans_by_paragraph(&ranges, spans.iter().filter(inside));
         let mut parts = parts.into_iter().peekable();
         let mut all = Vec::with_capacity(count);
         // Those to lay out, and which ones each is for.
@@ -544,7 +577,6 @@ impl TextContext {
         }
         Paragraphs {
             all,
-            has_spans: !spans.is_empty(),
             width,
             height: y as f32,
         }

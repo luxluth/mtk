@@ -187,14 +187,14 @@ where
 
         ctx.set_text_sizing_func(move |ctx, node, text, userdata, avail_w, avail_h| {
             let default_style = TextStyle::default();
-            let (style, spans) = if let Some(info) =
+            let (style, spans): (_, crate::text::SpansRef) = if let Some(info) =
                 userdata.and_then(|u| u.downcast_ref::<crate::TextRenderInfo>())
             {
-                (&info.style, &info.spans[..])
+                (&info.style, (&info.spans).into())
             } else if let Some(style) = userdata.and_then(|u| u.downcast_ref::<TextStyle>()) {
-                (style, &[][..])
+                (style, (&[]).into())
             } else {
-                (&default_style, &[][..])
+                (&default_style, (&[]).into())
             };
 
             let text_ctx = ctx.text_context.clone();
