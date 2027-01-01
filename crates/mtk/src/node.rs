@@ -354,15 +354,50 @@ impl Node {
     }
 
     /// Set text along with arbitrary userdata.
+    ///
+    /// The text is copied and the page laid out at each call. For a text that is
+    /// edited, see [`sync_text_info`](Self::sync_text_info).
     pub fn set_text_with_userdata<T: 'static>(&self, ctxt: &mut Context, text: &str, userdata: T) {
         ctxt.layout
             .set_text(self.0, text.to_string(), Some(Box::new(userdata)));
         ctxt.dirty_text.insert(*self);
     }
 
-    /// Shows `text` with `info`, and does no more than what changed calls for:
-    /// a caret that moves does not lay the page out again.
-    pub(crate) fn sync_text_info(
+    /// Shows `text` with a caret, a selection and spans, for widgets that edit
+    /// it. Call it as often as you like: it only does what the changes call for.
+    ///
+    /// - Nothing changed: nothing is done.
+    /// - The caret, the selection or a colour of `info.style` changed: the text
+    ///   is drawn again, without a layout of the page.
+    /// - The text, its spans or its size changed: the page is laid out again.
+    ///
+    /// The text is shared, not copied, and the one already shown is known at
+    /// once. Keep the same `Arc` while the text does not change, as
+    /// [`Editor::display_text`](crate::ui::widgets::Editor::display_text) does.
+    /// Keep the same [`Spans`](crate::text::Spans) too: a list made again has to
+    /// be compared.
+    ///
+    /// It locks the [text context](Context::text_context): do not hold it.
+    ///
+    /// ```
+    /// use mtk::text::{TextRenderInfo, TextSpan};
+    /// use mtk::ui::widgets::Editor;
+    /// use mtk::{Color, Context, TextStyle};
+    ///
+    /// let mut ctx = Context::new();
+    /// let node = ctx.create_node();
+    /// let mut editor = Editor::new();
+    /// editor.insert("let x = 1;");
+    ///
+    /// let mut info = TextRenderInfo::new(TextStyle::new());
+    /// info.cursor = Some(editor.display_cursor());
+    /// info.selection = editor.selection();
+    /// info.preedit_range = editor.preedit_range();
+    /// info.spans = vec![TextSpan::new(0..3).color(Color::red)].into();
+    /// node.sync_text_info(&mut ctx, &editor.display_text(), info);
+    /// assert_eq!(node.get_text(&ctx), Some("let x = 1;"));
+    /// ```
+    pub fn sync_text_info(
         &self,
         ctxt: &mut Context,
         text: &Arc<String>,

@@ -215,6 +215,7 @@ impl TextAreaInner {
             aim,
             lines,
             &ctx.text_context,
+            &[],
         );
         let anchor = self.editor.selection_anchor().unwrap_or(from);
         self.editor.set_selection_anchor(extend.then_some(anchor));
@@ -239,6 +240,7 @@ impl TextAreaInner {
             w,
             self.editor.cursor(),
             &ctx.text_context,
+            &[],
         );
         let lines = (h / line.max(1.0)).floor().max(1.0) as isize;
         if !self.move_by_lines(if down { lines } else { -lines }, extend, ctx) {
@@ -732,6 +734,7 @@ impl View<String> for TextArea {
                 inner_w,
                 cursor_after,
                 &ctx.text_context,
+                &[],
             );
 
             let measured = crate::text::measure_text(
@@ -1079,6 +1082,7 @@ mod tests {
                         width,
                         at,
                         &ctx.text_context,
+                        &[],
                     )
                 };
                 let lines = {

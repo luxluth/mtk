@@ -675,6 +675,7 @@ impl View<String> for InputText {
                 f32::INFINITY,
                 cursor_after,
                 &ctx.text_context,
+                &[],
             );
 
             let measured = crate::text::measure_text(

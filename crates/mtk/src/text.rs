@@ -742,13 +742,46 @@ pub fn hit_test_text<'a>(
     entry.full_index(layout.index_at(rel_x, rel_y))
 }
 
-/// Where a caret goes from the byte `from`, `lines` lines down, or up when
-/// negative, as they are drawn. It aims for `x`, where it was before it went
-/// through shorter lines, or else where it is. Returns the byte, and `x`.
+/// Where a caret at the byte `from` goes when it moves `lines` lines down, or
+/// up when negative. Lines are those drawn: text that wraps has several for
+/// each of its own.
 ///
-/// None when there is no line there.
+/// `x` is where the caret aims for, from the left of the text. Give `None` for
+/// a first move, then the one returned for those that follow: the caret comes
+/// back to its column after a shorter line. Forget it once the caret moves in
+/// any other way.
+///
+/// Returns the byte to go to, with that `x`, or `None` when the caret is on the
+/// last line already, or on the first when it goes up. A move past them stops
+/// there.
+///
+/// `avail_w` is the width inside the padding of the node, and the style and the
+/// spans are those it shows, for the lines to be the same.
+///
+/// ```
+/// use mtk::text::move_by_lines;
+/// use mtk::ui::widgets::Editor;
+/// use mtk::{Context, TextStyle};
+///
+/// let ctx = Context::new();
+/// let style = TextStyle::new();
+/// let mut editor = Editor::new();
+/// editor.insert("a long line\nshort\nanother long line");
+/// editor.set_cursor(9);
+///
+/// let mut aim = None;
+/// for _ in 0..2 {
+///     let (text, from) = (editor.text(), editor.cursor());
+///     let to = move_by_lines(None, text, &style, 300.0, from, aim, 1, &ctx.text_context(), &[]);
+///     if let Some((byte, x)) = to {
+///         editor.set_cursor(byte);
+///         aim = Some(x);
+///     }
+/// }
+/// assert!(editor.cursor() > 18, "on the last line, not at its start");
+/// ```
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn move_by_lines(
+pub fn move_by_lines<'a>(
     node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
@@ -757,9 +790,10 @@ pub(crate) fn move_by_lines(
     x: Option<f32>,
     lines: isize,
     shared_ctx: &SharedTextContext,
+    spans: impl Into<SpansRef<'a>>,
 ) -> Option<(usize, f32)> {
     let mut ctx_guard = shared_ctx.lock().unwrap();
-    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, &[]);
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
     let layout = &entry.layout;
     let [caret_x, y, _, h] = layout.caret(from);
     let x = x.unwrap_or(caret_x);
@@ -868,18 +902,25 @@ pub fn get_range_geometry<'a>(
     rects
 }
 
-pub fn get_cursor_geometry(
+/// The place of a caret at the byte `cursor_index`, from the top left of the
+/// text: its `x`, its `y` and its height.
+///
+/// `avail_w` is the width inside the padding of the node, and the style and the
+/// spans are those it shows.
+#[allow(clippy::too_many_arguments)]
+pub fn get_cursor_geometry<'a>(
     node: Option<Node>,
     text: &str,
     text_style: &TextStyle,
     avail_w: f32,
     cursor_index: usize,
     shared_ctx: &SharedTextContext,
+    spans: impl Into<SpansRef<'a>>,
 ) -> (f32, f32, f32) {
     // The very layout that is drawn and clicked on: laid out in any other way,
     // the caret would be told to be on another line.
     let mut ctx_guard = shared_ctx.lock().unwrap();
-    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, &[]);
+    let entry = ctx_guard.get_or_create_layout(node, text, text_style, avail_w, spans);
     let layout = &entry.layout;
 
     let horizontal_offset = horizontal_offset(text_style, layout, avail_w);
@@ -1054,7 +1095,7 @@ mod tests {
         let (one, two) = (height(1.0).computed_height, height(2.0).computed_height);
         assert_eq!(two, one * 2.0);
 
-        let (_, y, _) = get_cursor_geometry(None, "a\nb\nc", &tall(2.0), 100., 4, &cx);
+        let (_, y, _) = get_cursor_geometry(None, "a\nb\nc", &tall(2.0), 100., 4, &cx, &[]);
         let index = hit_test_text(
             None,
             "a\nb\nc",
@@ -1088,6 +1129,27 @@ mod tests {
         }
         ctx.destroy_node(node);
         assert_eq!(ctx.text_context.lock().unwrap().cached_layout_count(), 0);
+    }
+
+    /// The caret is found in the text with its spans, as it is drawn, and no
+    /// other layout is made.
+    #[test]
+    fn carets_follow_spans() {
+        let mut ctx = crate::Context::new();
+        let node = ctx.create_node();
+        let style = TextStyle::default();
+        let text = "wide words\n".repeat(200);
+        let spans: Spans = vec![TextSpan::new(0..text.len()).font_size(40.0)].into();
+        let cx = ctx.text_context();
+        let size = measure_text(Some(node), &text, &style, 900.0, 900.0, &cx, &spans);
+        let caret = |at| get_cursor_geometry(Some(node), &text, &style, 900.0, at, &cx, &spans);
+        let (x, y, h) = caret(10);
+        assert!((x - size.computed_width).abs() < 1.5 && y.abs() < 2.0 && h > 40.0);
+        let (to, aim) =
+            move_by_lines(Some(node), &text, &style, 900.0, 10, None, 1, &cx, &spans).unwrap();
+        assert_eq!((to, aim), (21, x));
+        assert!(caret(to).1 > 40.0);
+        assert_eq!(cx.lock().unwrap().cached_layout_count(), 1);
     }
 
     /// Shared layouts are bounded by how much text they are of.
